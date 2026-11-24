@@ -7,18 +7,20 @@ git 改动查看与提交工具，布局和交互参照 VS Code 的源代码管�
 - **欢迎页**：未打开文件夹时显示，「最近」列出最近打开的仓库（最多保存 50 个，默认显示 10 个）。
 - **源代码管理侧栏**：提交信息（⌘Enter 提交）；输入框下方的操作按钮和 VS Code 一样随仓库状态变化：有改动时是带下拉菜单的「提交」（提交 / 提交(修改) / 提交并推送 / 提交并同步），没有改动时是「同步更改 N↓ M↑」或「发布分支」，合并或变基停在冲突上时是「继续」；「合并更改」「暂存的更改」「更改」三组文件，文件行悬停时可打开、暂存、取消暂存、放弃更改。
 - **编辑区**：点击文件显示这个文件完整的左右对照 diff（不折叠未改动的行）；长行在每栏内裁切、两栏同步横向滚动；可切换并排 / 内联，跳到上一处 / 下一处更改。和 VS Code 一样画缩进参考线和括号配对参考线（在代码里点一下，当前缩进块和当前括号对会高亮），最右侧是改动标记条（左道删除、右道新增，灰色滑块是当前可见范围，可点击、拖动、滚动）。
-- **状态栏**：分支名（有改动时带 `*`），点击打开「签出到」；`↓ ↑` 待拉取 / 待推送提交数，点击同步；分支没有上游时显示「发布分支」；分离头指针时不显示同步入口。
+- **状态栏**：分支名（有改动时带 `*`），点击打开「签出到」；`↓ ↑` 待拉取 / 待推送提交数，点击同步；分支没有上游时显示「发布分支」；分离头指针时不显示同步入口。右侧是光标所在行的 blame 和行列号。
+- **Git blame**（同 VS Code 的 git 扩展，行尾灰字默认打开）：在 git 跟踪的文件里，每个光标所在行的行尾向右 50px 显示 `标题, 作者 (多久前)`；有改动尚未提交的行在光标移动后显示「尚未提交」或「尚未提交(暂存)」。状态栏显示主光标行的 `作者 (多久前)`，点击打开该提交。悬停在两者上显示提交详情：作者和时间、共同创作者、完整提交信息、改动的文件数和增删行数，以及打开提交、复制哈希、打开 blame 设置的链接。文件按 HEAD 的版本 blame 一次，编辑器里的行用进程内的行 diff 对应到 HEAD 的行，所以移动光标和打字都不跑 git；blame（20 个文件）和提交详情（100 个）在 HEAD 移动前一直缓存。
+- **提交标签**：一个提交相对第一个父提交的全部改动，每个文件一节、带节头（同 VS Code `git.viewCommit` 的多文件 diff 编辑器），打开时滚动到发起时所在的文件。
 - **「…」菜单**（VS Code 的结构）：拉取、推送、签出到...、抓取，以及「提交」「更改」「拉取，推送」「分支」四个子菜单。
 - **分支**：VS Code 式的快速选择框（窗口顶部居中，可输入过滤）。签出分支 / 远程分支 / 标记（远程分支自动建立本地跟踪分支），签出被本地改动挡住时可「储藏并签出 / 迁移更改 / 强制签出」；创建分支、从指定起点创建、签出已分离；重命名、删除本地 / 远程分支；合并、变基，冲突解决并暂存后点「继续」，也可中止合并 / 变基；发布分支（多个远程时选择推到哪个）。
 - **⌘J 在终端中打开**：用 Ghostty 新开一个窗口或标签，工作目录是当前仓库根目录（也在「文件」菜单里）；需要本机装有 Ghostty。
-- **设置**（⌘, 或「Whit → 首选项 → 设置」，没打开文件夹时也能用）：VS Code 的设置编辑器，以标签打开，可搜索（含 `@modified`），只有「用户」页签，`{}` 按钮打开 `settings.json`。只列出 Whit 真正生效的设置：`workbench.activityBar.location`（`default`、`top`、`bottom`、`hidden`；没有活动栏时用 ⇧⌘E、⌃⇧G 切换视图）、`git.confirmSync`、`git.enableSmartCommit`、`git.suggestSmartCommit`。
+- **设置**（⌘, 或「Whit → 首选项 → 设置」，没打开文件夹时也能用）：VS Code 的设置编辑器，以标签打开，可搜索（含 `@modified`），只有「用户」页签，`{}` 按钮打开 `settings.json`。只列出 Whit 真正生效的设置：`workbench.activityBar.location`（`default`、`top`、`bottom`、`hidden`；没有活动栏时用 ⇧⌘E、⌃⇧G 切换视图）、`git.confirmSync`、`git.enableSmartCommit`、`git.suggestSmartCommit`，以及 6 个 `git.blame.*` 设置（`git.blame.editorDecoration.enabled` 默认为 `true`，VS Code 默认为 `false`）。
 
 窗口重新获得焦点、按 cmd-R、以及每次写操作之后都会自动刷新。
 
 ## 写操作的注意事项
 
 - 暂存、提交、拉取、推送都直接调用本机 `git`，遵循你自己的 git 配置，会执行仓库的钩子（pre-commit 等）和提交签名，和在终端里执行一样。
-- 打开、浏览仓库不会执行仓库配置里的外部程序（读取时关闭了 fsmonitor、外部 diff 和 textconv）。
+- 打开、浏览仓库不会执行仓库配置里的外部程序（读取时关闭了 fsmonitor、外部 diff 和 textconv，blame 也一样）。
 - 远程认证只用本机已配置的凭据（ssh-agent、钥匙串、凭据助手）。需要输入密码或口令时操作会直接失败并提示，请在终端里配置好认证后重试。
 - 放弃未跟踪文件会永久删除它，执行前会二次确认。
 - 签出时选「强制签出」会丢掉全部未提交的改动并删除未跟踪文件；删除未完全合并的分支前会再确认一次。
@@ -94,6 +96,8 @@ cargo run --release -- <仓库路径>
 - diff 的未改动行折叠条始终显示 `chevrons-up-down` 图标，Whit 把它画成 VS Code 的 `unfold` codicon（VS Code 在这里不论是否已部分展开都显示 `$(unfold)`）；上游在部分展开之前显示 `chevron-down`。
 
 前两处存成 `patches/gpui-component-split-scroll.patch`，第三处存成 `patches/gpui-component-highlight-locals.patch`，第四处存成 `patches/gpui-component-command-search-icon.patch`，第五处存成 `patches/gpui-component-jsx-highlights.patch`，第六处存成 `patches/gpui-component-vscode-editor.patch`（要在第五处之后打），第七处存成 `patches/gpui-component-vscode-popups.patch`。最后再打 `patches/gpui-component-modification-notices.patch`：按 Apache 2.0 的要求，在每个改过的文件开头注明已修改。第八处 `patches/gpui-component-language-for-path.patch` 和第九处 `patches/gpui-component-unfold-icon.patch` 最后打。升级 gpui-kit 时：把新版 gpui-component 复制到 `vendor/gpui-component`，在该目录依次执行 `patch -p1 < ../../patches/<补丁文件>`，冲突时手动合并，然后跑 `cargo test` 和组件自己的 diff 测试（`cargo test --lib diff::`；组件的单测引用了上游仓库里的图标和主题文件，单独跑时需要按上游仓库的目录结构摆放）。
+
+`vendor/gpui-base` 是 gpui-base 0.9.1 的副本（同为 Apache 2.0，见 `vendor/gpui-base/LICENSE-APACHE`），用同样的方式替换上游，有两处修改。第一处 `patches/gpui-base-undo-version.patch` 照 VS Code 的 `alternativeVersionId` 给编辑器的撤销栈编版本号：每次编辑产生新版本，撤销 / 重做回到那一步的版本，当前版本等于上次保存时的版本就没有未保存修改，编辑后又撤销回去也一样。它新增了 `InputBaseState::version`、`break_undo_coalescing`（保存时调用，之后的输入能撤销回保存时的版本）和 `apply_edits`（重新加载磁盘上被改动的文件时作为一步撤销，并让光标留在原来的文字上；组件自带的批量编辑会在每处编辑放一个光标）。第二处 `patches/gpui-base-line-end-renderer.patch`（在第一处之后打）给 git blame 用：`set_line_end_renderer` 在每个可见、未折叠的行的文字之后画调用方返回的元素（排版方式同折叠占位符，不占文字的位置，点击会落到文字上），`cursor_offsets` 返回每个选区的光标位置。升级时把新版 gpui-base 复制到 `vendor/gpui-base`，在该目录用 `patch -p1` 依次打这两个补丁。它的测试需要上游的目录结构：复制到 `<目录>/crates/base`，新建空的 `<目录>/README.md`，在其中运行 `cargo test --features test-support --lib -- input::`。
 
 ## 许可证
 

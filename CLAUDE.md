@@ -39,6 +39,7 @@ python3 scripts/file_icons.py               # VS Code 或 vscode-icons 升级后
 - git：一律调用本机 `git` 命令（不用 gix/git2），所有命令都在 `src/git/mod.rs` 构造：只读命令带 `--no-optional-locks`、关 fsmonitor，不执行仓库配置里的外部程序；写命令（`write.rs`、`branches.rs`）按用户配置跑 hooks 和签名。`LC_ALL=C` 是因为错误分类读 git 的英文信息。`read.rs` 一次刷新产出一个 `Snapshot`（分支状态 + 按「合并更改 / 暂存的更改 / 更改」分组的文件及各自 patch）。
 - 刷新：替换 `refresh_task` 即取消在途刷新，只有最新一次能更新视图；同一时间只跑一个 `Operation`。`src/watcher.rs` 用 notify（FSEvents）攒批次后交给窗口，照 Zed worktree 的做法。
 - diff 展示用 gpui-component 的只读 `Diff` 组件（输入是 unified patch 文本）。所有 diff 标签共用一个 `DiffState`；patch 文本没变就不要重新 `set_files`（会重置滚动、折叠和选区）。`Diff` 必须始终挂载：gpui 在绘制阶段收到的 notify 会被吞，按需挂载会偶发整片空白。
+- git blame（`workbench/git_blame.rs`、`blame_hover.rs`）：每个仓库一个 `BlameStore` 缓存 blame 和提交详情，当前文件标签一个 `GitBlame`（由 `sync_blame` 创建和销毁），只对 HEAD 的版本跑 `git blame`，编辑器里的行用 `similar` 行 diff 对应过去；行尾灰字靠 gpui-base 补丁的 `set_line_end_renderer` 画，卡片是 gpui 的 `hoverable_tooltip`。提交标签（`TabKey::Commit`）和 diff 标签共用 `DiffState`。
 - 分支等多步流程（`workbench/branches.rs`）写成一个 async 函数，按顺序 `await` Quick Input 的回答，像 VS Code 的 `await showQuickPick(...)`。
 - 设置（`src/settings.rs`）：`~/Library/Application Support/Whit/settings.json` 是唯一记录，用 VS Code 的设置名，jsonc 读、按键增量写回并保留注释和格式；`SettingsStore` 是全局，视图观察它。
 

@@ -1,6 +1,7 @@
+// Modified by Whit; its patches/ folder holds the changes.
 use std::{ops::Range, rc::Rc, sync::Arc};
 
-use gpui::{AnyElement, Context, HighlightStyle, Hsla, SharedString, Window};
+use gpui::{AnyElement, App, Context, HighlightStyle, Hsla, SharedString, Window};
 use ropey::Rope;
 
 use super::{EditorState, FoldRange, InputEdit};
@@ -77,6 +78,8 @@ pub type InputHighlighterFactory = Rc<dyn Fn(&str) -> Option<Box<dyn InputHighli
 pub type SharedHighlightStyleResolver = Arc<dyn HighlightStyleResolver>;
 pub type FoldIconRenderer = Rc<dyn Fn(usize, bool) -> AnyElement>;
 pub type FoldPlaceholderRenderer = Rc<dyn Fn(usize) -> AnyElement>;
+/// What to draw after a buffer line's text, if anything.
+pub type LineEndRenderer = Rc<dyn Fn(usize, &mut Window, &mut App) -> Option<AnyElement>>;
 
 /// Where in the syntax tree an offset sits, for editing decisions.
 ///

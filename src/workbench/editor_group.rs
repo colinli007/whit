@@ -24,6 +24,9 @@ pub(crate) enum TabKey {
         group: ChangeGroup,
         path: SharedString,
     },
+    /// One commit's changes against its first parent, read-only, by its
+    /// full hash; one per commit.
+    Commit { hash: SharedString },
     /// The settings page; one in the window.
     Settings,
 }
@@ -172,6 +175,7 @@ mod tests {
             .map(|tab| match tab {
                 TabKey::File(path) => display_path(path, Some(Path::new("/repo")), None),
                 TabKey::Diff { path, .. } => format!("{path} (diff)"),
+                TabKey::Commit { hash } => format!("{hash} (commit)"),
                 TabKey::Settings => "settings".to_owned(),
             })
             .collect()

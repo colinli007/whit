@@ -32,7 +32,7 @@ impl Harness {
         })
     }
 
-    fn open_file(&self, path: &str, cx: &mut TestAppContext) {
+    pub(super) fn open_file(&self, path: &str, cx: &mut TestAppContext) {
         let view = self.view.clone();
         let key = self.file_tab(path);
         self.update(cx, |window, cx| {

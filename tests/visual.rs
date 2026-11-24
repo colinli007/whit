@@ -42,6 +42,9 @@ fn main() {
         ("settings_follow_the_file", settings_follow_the_file),
         ("activity_bar_locations", activity_bar_locations),
         ("settings_page", settings_page),
+        ("blame_line_end", blame_line_end),
+        ("blame_hover_and_commit_tab", blame_hover_and_commit_tab),
+        ("blame_in_whit_itself", blame_in_whit_itself),
     ];
     for (name, scenario) in scenarios {
         println!("visual: {name}");
@@ -835,8 +838,29 @@ fn settings_page() {
     visual.press("cmd-,");
     assert!(visual.has("tab-settings"));
     assert!(visual.has("settings-toc"));
-    visual.hover("setting-git.confirmSync");
+    // The first Git setting, now that blame's sort before `confirmSync`.
+    visual.hover("setting-git.blame.editorDecoration.disableHover");
     visual.shot("36-settings");
+    // Further down: the template boxes, 420px wide.
+    let template = visual.window(|window, cx| {
+        window.render_frame(cx);
+        window.scroll(
+            "settings-list",
+            ScrollDelta::Pixels(point(px(0.), px(-260.))),
+            cx,
+        );
+        window.render_frame(cx);
+        window.find("setting-git.blame.editorDecoration.template-control").bounds()
+    });
+    assert_eq!(template.size.width, px(420.), "VS Code's text setting width");
+    visual.shot("36b-settings-templates");
+    visual.window(|window, cx| {
+        window.scroll(
+            "settings-list",
+            ScrollDelta::Pixels(point(px(0.), px(10_000.))),
+            cx,
+        )
+    });
 
     visual.type_text("@modified");
     visual.wait(Duration::from_millis(100));
@@ -854,4 +878,179 @@ fn settings_page() {
     welcome.press("cmd-,");
     assert!(welcome.has("tab-settings"));
     welcome.shot("38-settings-without-a-folder");
+}
+
+/// A repository whose `main.rs` was written in "first" and its second line
+/// changed in "Answer the question".
+fn blamed_repository() -> TempDir {
+    let repository = tempfile::tempdir().expect("temporary directory");
+    let path = repository.path();
+    git(path, &["init", "--quiet", "--initial-branch=main"]);
+    git(path, &["config", "user.name", "Li Fei"]);
+    git(path, &["config", "user.email", "li@example.com"]);
+    git(path, &["config", "commit.gpgsign", "false"]);
+    std::fs::write(path.join("main.rs"), "fn main() {\n    let answer = 0;\n    println!(\"{answer}\");\n}\n").unwrap();
+    git(path, &["add", "--all"]);
+    git(path, &["commit", "--quiet", "--message", "first"]);
+    std::fs::write(path.join("main.rs"), "fn main() {\n    let answer = 42;\n    println!(\"{answer}\");\n}\n").unwrap();
+    git(path, &["commit", "--quiet", "--all", "--message", "Answer the question"]);
+    repository
+}
+
+/// The blame of the cursor's line, 50px past its end in
+/// `editorInlayHint.foreground`, as VS Code draws it with
+/// `git.blame.editorDecoration.enabled`.
+fn blame_line_end() {
+    let repository = blamed_repository();
+    let mut visual = Visual::open(repository.path());
+    visual.click("activity-explorer");
+    visual.click("explorer-main.rs");
+    // Opened for good with the keyboard in the editor; then a line down.
+    visual.press("cmd-down");
+    visual.press("down");
+    let (label, bounds) = visual.window(|window, cx| {
+        window.render_frame(cx);
+        let element = window.find(("blame-line-end", 1usize));
+        (element.label().map(str::to_owned), element.bounds())
+    });
+    assert_eq!(label.as_deref(), Some("Answer the question, Li Fei (刚刚)"));
+    visual.shot("39-blame-line-end");
+
+    let image = visual.cx.capture_screenshot(visual.handle).expect("render to an image");
+    let scale = image.width() as f32 / 1280.;
+    let at = |x: f32, y: f32| *image.get_pixel((x * scale) as u32, (y * scale) as u32);
+    let middle = bounds.center().y.into();
+    let start: f32 = bounds.origin.x.into();
+    let end: f32 = (bounds.origin.x + bounds.size.width).into();
+    // The 50px before the text are the line's background, whatever is drawn
+    // left of them.
+    let background = at(start - 2., middle);
+    for x in 0..46 {
+        let x = start - 48. + x as f32;
+        for y in [middle - 4., middle, middle + 4.] {
+            assert_eq!(at(x, y), background, "nothing drawn in the margin at ({x}, {y})");
+        }
+    }
+    // The brightest pixel of the text is the color itself, gray #969696.
+    let brightest = (((start * scale) as u32)..((end * scale) as u32))
+        .flat_map(|x| {
+            let top = f32::from(bounds.origin.y * scale) as u32;
+            let bottom = f32::from((bounds.origin.y + bounds.size.height) * scale) as u32;
+            (top..bottom).map(move |y| (x, y))
+        })
+        .map(|(x, y)| *image.get_pixel(x, y))
+        .max_by_key(|pixel| pixel.0[0] as u32 + pixel.0[1] as u32 + pixel.0[2] as u32)
+        .expect("text pixels");
+    let [r, g, b, _] = brightest.0;
+    println!("  brightest text pixel: #{r:02X}{g:02X}{b:02X}");
+    for channel in [r, g, b] {
+        assert!((0x90..=0x9C).contains(&channel), "gray #969696, got #{r:02X}{g:02X}{b:02X}");
+    }
+}
+
+/// The hover of a blamed line, then its commit in a tab of its own: three
+/// files, one of them renamed, each under its header.
+fn blame_hover_and_commit_tab() {
+    let repository = blamed_repository();
+    let path = repository.path();
+    std::fs::write(path.join("util.rs"), "pub fn helper() {}\n").unwrap();
+    std::fs::write(path.join("old.rs"), "pub const NAME: &str = \"whit\";\npub const KEEP: u8 = 1;\n").unwrap();
+    git(path, &["add", "--all"]);
+    git(path, &["commit", "--quiet", "--message", "helpers"]);
+    std::fs::write(path.join("main.rs"), "fn main() {\n    let answer = 43;\n    println!(\"{answer}\");\n}\n").unwrap();
+    std::fs::write(path.join("util.rs"), "pub fn helper() -> u8 {\n    1\n}\n").unwrap();
+    git(path, &["mv", "old.rs", "new.rs"]);
+    git(
+        path,
+        &[
+            "commit", "--quiet", "--all", "--message",
+            "数字人和声音\n\nTune the answer and tidy the helpers.\n\nCo-authored-by: Zhang San <zhang@example.com>",
+        ],
+    );
+
+    let mut visual = Visual::open(path);
+    visual.click("activity-explorer");
+    visual.click("explorer-main.rs");
+    visual.press("cmd-down");
+    visual.press("down");
+    visual.window(|window, cx| {
+        window.render_frame(cx);
+        window.hover(("blame-line-end", 1usize), cx);
+    });
+    visual.wait(Duration::from_millis(400));
+    assert!(visual.has("blame-hover"), "the hover opens after VS Code's delay");
+    assert_eq!(
+        visual.label("blame-hover-stats").as_deref(),
+        Some("已更改 3 个文件, 4 行插入(+), 2 行删除(-)")
+    );
+    visual.shot("40-blame-hover");
+
+    let output = Command::new("git")
+        .current_dir(path)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .expect("git should run");
+    let hash = String::from_utf8(output.stdout).expect("utf-8").trim().to_owned();
+    visual.click("blame-hover-open-commit");
+    visual.wait(Duration::from_millis(200));
+    let tab = format!("tab-commit-{hash}");
+    let title = visual.window(|window, cx| {
+        window.render_frame(cx);
+        window.find(SharedString::from(tab)).label().map(str::to_owned)
+    });
+    assert_eq!(title, Some(format!("{} - 数字人和声音", &hash[..7])));
+    let drawn = visual.drawn_code_pixels();
+    println!("  commit tab pixels: {drawn}");
+    assert!(drawn > 10_000, "the commit's changes are drawn");
+    visual.shot("41-commit-tab");
+}
+
+/// Blame on Whit's own repository: a file of real history, its hover, its
+/// commit, and an edited line. Nothing is saved: the edit stays in the
+/// editor and the repository is left as it was.
+fn blame_in_whit_itself() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let mut visual = Visual::open(&root);
+    visual.click("activity-explorer");
+    visual.click("explorer-src");
+    visual.click("explorer-src/git");
+    visual.click("explorer-src/git/refs.rs");
+    visual.press("cmd-down");
+    for _ in 0..3 {
+        visual.press("down");
+    }
+    let line_end = |visual: &mut Visual| {
+        visual.window(|window, cx| {
+            window.render_frame(cx);
+            window
+                .try_find(("blame-line-end", 3usize))
+                .and_then(|element| element.label().map(str::to_owned))
+        })
+    };
+    let blamed = line_end(&mut visual).expect("the cursor's line has blame");
+    assert!(!blamed.starts_with("尚未提交"), "{blamed}");
+    assert!(visual.label("status-blame").is_some());
+    visual.shot("42-whit-blame");
+
+    visual.window(|window, cx| {
+        window.render_frame(cx);
+        window.hover(("blame-line-end", 3usize), cx);
+    });
+    visual.wait(Duration::from_millis(400));
+    assert!(visual.has("blame-hover"));
+    visual.shot("43-whit-blame-hover");
+    visual.click("blame-hover-open-commit");
+    visual.wait(Duration::from_millis(300));
+    assert!(visual.drawn_code_pixels() > 10_000, "the commit's changes are drawn");
+    visual.shot("44-whit-commit");
+
+    // Back on the file: an edit, then the cursor away and back.
+    visual.click("explorer-src/git/refs.rs");
+    visual.press("cmd-down");
+    visual.type_text("x");
+    visual.wait(Duration::from_millis(300));
+    visual.press("down");
+    visual.press("up");
+    assert_eq!(line_end(&mut visual).as_deref(), Some("尚未提交"));
+    visual.shot("45-whit-uncommitted");
 }

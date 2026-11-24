@@ -118,11 +118,11 @@ async fn the_page_follows_a_dialog_s_write_and_keeps_the_search(cx: &mut TestApp
     harness.press("cmd-,", cx);
     cx.run_until_parked();
     harness.type_text("git", cx);
-    assert_eq!(harness.count(cx).as_deref(), Some("找到 3 个设置"));
+    assert_eq!(harness.count(cx).as_deref(), Some("找到 9 个设置"));
 
     // As 「确定，且不再显示」 does.
     assert!(harness.write_setting("git.confirmSync", false, cx));
     assert!(harness.shows_element("setting-git.confirmSync-modified", cx));
     assert!(!harness.is_selected("setting-git.confirmSync-control", cx), "unchecked");
-    assert_eq!(harness.count(cx).as_deref(), Some("找到 3 个设置"), "the search stays");
+    assert_eq!(harness.count(cx).as_deref(), Some("找到 9 个设置"), "the search stays");
 }

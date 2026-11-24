@@ -13,11 +13,11 @@ use gpui_kit::component::diff::{DiffFile, DiffFileStatus};
 use super::{GitError, git_command, run};
 
 /// Git's well-known empty tree, used as the diff base before the first commit.
-const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+pub(super) const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 
 /// The viewer folds unchanged lines itself, so the patch carries whole files to
 /// let every fold expand to the full source.
-const DIFF_ARGS: &[&str] = &[
+pub(super) const DIFF_ARGS: &[&str] = &[
     "--no-color",
     // External diff and textconv programs come from repository configuration
     // and must not run just because a folder was opened.
@@ -106,9 +106,17 @@ pub struct Upstream {
 pub struct BranchStatus {
     pub head: Head,
     pub upstream: Option<Upstream>,
-    pub has_commits: bool,
+    /// The commit HEAD points at; `None` before the first commit. A new value
+    /// means HEAD moved (commit, checkout, pull, rebase…).
+    pub head_oid: Option<String>,
     /// Whether the index or the working tree differ from HEAD.
     pub dirty: bool,
+}
+
+impl BranchStatus {
+    pub fn has_commits(&self) -> bool {
+        self.head_oid.is_some()
+    }
 }
 
 #[derive(Clone)]
@@ -157,7 +165,7 @@ pub fn load_snapshot(root: &Path, shown: Option<&str>) -> Result<Option<Snapshot
         &[0],
     )?;
     let status = parse_status(&String::from_utf8_lossy(&status_output));
-    let base = if status.branch.has_commits {
+    let base = if status.branch.has_commits() {
         "HEAD"
     } else {
         EMPTY_TREE
@@ -452,7 +460,7 @@ fn parse_status(output: &str) -> Status {
             _ => {}
         }
     }
-    let has_commits = oid.as_deref().is_some_and(|oid| oid != "(initial)");
+    let head_oid = oid.clone().filter(|oid| oid != "(initial)");
     let head = match head.as_deref() {
         Some("(detached)") | None => Head::Detached(
             oid.as_deref()
@@ -473,7 +481,7 @@ fn parse_status(output: &str) -> Status {
         branch: BranchStatus {
             head,
             upstream,
-            has_commits,
+            head_oid,
             dirty,
         },
         untracked,
@@ -642,7 +650,8 @@ mod tests {
                 (Changes, "untracked.txt".into(), "U", 2, 0),
             ]
         );
-        assert!(!snapshot.branch.has_commits);
+        assert!(!snapshot.branch.has_commits());
+        assert_eq!(snapshot.branch.head_oid, None);
         assert_eq!(snapshot.branch.head, Head::Branch("main".into()));
         assert!(snapshot.branch.dirty);
     }
@@ -863,7 +872,8 @@ mod tests {
                 behind: 0
             })
         );
-        assert!(status.branch.has_commits && status.branch.dirty);
+        assert!(status.branch.has_commits() && status.branch.dirty);
+        assert_eq!(status.branch.head_oid.as_deref(), Some("0123456789abcdef"));
         // The rename's original path is not mistaken for another entry.
         assert_eq!(status.untracked, ["dir/untracked file.txt"]);
         assert_eq!(status.unmerged, ["conflict file.txt"]);

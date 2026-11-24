@@ -54,6 +54,32 @@ impl Harness {
         })
     }
 
+    /// Scrolls the settings list until `id` is on screen; the Git settings
+    /// run past the bottom of the test window.
+    fn reveal(&self, id: impl Into<ElementId>, cx: &mut TestAppContext) {
+        let id = id.into();
+        let scroll = |dy: f32, cx: &mut TestAppContext| {
+            self.update(cx, |window, cx| {
+                window.render_frame(cx);
+                window.scroll("settings-list", ScrollDelta::Pixels(point(px(0.), px(dy))), cx);
+            })
+        };
+        scroll(100_000., cx);
+        for _ in 0..50 {
+            let shown = self.update(cx, |window, cx| {
+                window.render_frame(cx);
+                window.try_find(id.clone()).is_some_and(|element| element.visible())
+            });
+            if shown {
+                // Clear of the bottom edge, so a click at its center lands.
+                scroll(-100., cx);
+                return;
+            }
+            scroll(-150., cx);
+        }
+        panic!("{id:?} never came into view");
+    }
+
 }
 
 fn setting(id: &str) -> String {
@@ -129,6 +155,7 @@ async fn a_change_writes_the_file_and_marks_the_setting(cx: &mut TestAppContext)
     let smart = setting("git.enableSmartCommit");
     assert!(!harness.shows_element(format!("{smart}-modified"), cx));
 
+    harness.reveal(format!("{smart}-control"), cx);
     harness.click(format!("{smart}-control"), cx);
     cx.run_until_parked();
     assert_eq!(
@@ -139,6 +166,7 @@ async fn a_change_writes_the_file_and_marks_the_setting(cx: &mut TestAppContext)
     assert!(harness.is_selected(format!("{smart}-control"), cx), "checked");
 
     let location = setting("workbench.activityBar.location");
+    harness.reveal(format!("{location}-control"), cx);
     harness.click(format!("{location}-control"), cx);
     cx.run_until_parked();
     harness.click_menu_item("top", cx);
@@ -150,6 +178,7 @@ async fn a_change_writes_the_file_and_marks_the_setting(cx: &mut TestAppContext)
     });
     assert!(harness.shows_element(format!("{location}-modified"), cx));
 
+    harness.reveal(format!("{location}-control"), cx);
     harness.click(format!("{location}-control"), cx);
     cx.run_until_parked();
     harness.click_menu_item("default", cx);
@@ -164,6 +193,7 @@ async fn the_gear_menu_resets_and_copies(cx: &mut TestAppContext) {
     harness.open_settings(cx);
     let sync = setting("git.confirmSync");
 
+    harness.reveal(format!("{sync}-more"), cx);
     harness.click(format!("{sync}-more"), cx);
     cx.run_until_parked();
     harness.click_menu_item("复制设置 id", cx);
@@ -172,6 +202,7 @@ async fn the_gear_menu_resets_and_copies(cx: &mut TestAppContext) {
         Some("git.confirmSync")
     );
 
+    harness.reveal(format!("{sync}-more"), cx);
     harness.click(format!("{sync}-more"), cx);
     cx.run_until_parked();
     harness.click_menu_item("将设置复制为 JSON 文本", cx);
@@ -180,6 +211,7 @@ async fn the_gear_menu_resets_and_copies(cx: &mut TestAppContext) {
         Some("\"git.confirmSync\": false")
     );
 
+    harness.reveal(format!("{sync}-more"), cx);
     harness.click(format!("{sync}-more"), cx);
     cx.run_until_parked();
     harness.click_menu_item("重置此设置", cx);
@@ -252,4 +284,103 @@ async fn the_json_button_opens_and_if_need_be_makes_the_file(cx: &mut TestAppCon
     let key = TabKey::File(crate::json_file::real_path(&harness.settings_file()).into());
     assert_eq!(harness.active_tab(cx), Some(key.clone()));
     assert_eq!(harness.tabs(cx), [TabKey::Settings, key]);
+}
+
+#[gpui_kit::test]
+async fn the_git_settings_are_listed_by_id(cx: &mut TestAppContext) {
+    let harness = open_window(None, cx);
+    harness.open_settings(cx);
+    let ids = [
+        "git.blame.editorDecoration.disableHover",
+        "git.blame.editorDecoration.enabled",
+        "git.blame.editorDecoration.template",
+        "git.blame.ignoreWhitespace",
+        "git.blame.statusBarItem.enabled",
+        "git.blame.statusBarItem.template",
+        "git.confirmSync",
+        "git.enableSmartCommit",
+        "git.suggestSmartCommit",
+    ];
+    let tops: Vec<Pixels> = harness.update(cx, |window, cx| {
+        window.render_frame(cx);
+        ids.iter()
+            .map(|id| window.find(setting(id)).bounds().origin.y)
+            .collect()
+    });
+    assert!(tops.is_sorted(), "{tops:?}");
+    // Checked: on by default, Whit's line-end blame included.
+    for (id, checked) in [
+        ("git.blame.editorDecoration.enabled", true),
+        ("git.blame.statusBarItem.enabled", true),
+        ("git.blame.editorDecoration.disableHover", false),
+        ("git.blame.ignoreWhitespace", false),
+    ] {
+        assert_eq!(
+            harness.is_selected(format!("{}-control", setting(id)), cx),
+            checked,
+            "{id}"
+        );
+    }
+}
+
+/// A template is written once typing pauses for a second; typed back to the
+/// default, the key goes (`settings-editor`「修改模板」「模板改回默认值」).
+#[gpui_kit::test]
+async fn a_template_is_written_once_typing_pauses(cx: &mut TestAppContext) {
+    let harness = open_window(None, cx);
+    harness.write_settings("{}", cx);
+    harness.open_settings(cx);
+    let template = setting("git.blame.statusBarItem.template");
+    let replace = |text: &str, cx: &mut TestAppContext| {
+        harness.reveal(format!("{template}-control"), cx);
+        harness.click(format!("{template}-control"), cx);
+        harness.update(cx, |window, cx| {
+            window.press("cmd-a", cx);
+            window.input(text, cx);
+        });
+    };
+
+    replace("${authorName}", cx);
+    cx.executor().advance_clock(Duration::from_millis(900));
+    cx.run_until_parked();
+    assert_eq!(harness.settings_text(), "{}", "not while typing");
+    cx.executor().advance_clock(Duration::from_millis(100));
+    cx.run_until_parked();
+    assert_eq!(
+        harness.settings_text(),
+        "{\n    \"git.blame.statusBarItem.template\": \"${authorName}\"\n}"
+    );
+    assert!(harness.shows_element(format!("{template}-modified"), cx));
+    cx.read(|cx| {
+        assert_eq!(
+            SettingsStore::global(cx).values().blame_status_bar_template.as_ref(),
+            "${authorName}"
+        )
+    });
+
+    replace("${authorName} (${authorDateAgo})", cx);
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    assert!(!harness.settings_text().contains("statusBarItem.template"));
+    assert!(!harness.shows_element(format!("{template}-modified"), cx));
+}
+
+#[gpui_kit::test]
+async fn a_setting_id_prefix_finds_every_setting_under_it(cx: &mut TestAppContext) {
+    let harness = open_window(None, cx);
+    harness.open_settings(cx);
+    harness.type_text("git.blame", cx);
+    assert_eq!(harness.count(cx).as_deref(), Some("找到 6 个设置"));
+    assert!(!harness.shows_element(setting("git.confirmSync"), cx));
+
+    // The blame hover's gear opens the page with the same search.
+    harness.press("cmd-w", cx);
+    cx.run_until_parked();
+    let view = harness.view.clone();
+    harness.update(cx, |window, cx| {
+        view.update(cx, |view, cx| view.open_settings_with_query("git.blame", window, cx))
+    });
+    cx.run_until_parked();
+    assert_eq!(harness.active_tab(cx), Some(TabKey::Settings));
+    assert_eq!(harness.count(cx).as_deref(), Some("找到 6 个设置"));
 }

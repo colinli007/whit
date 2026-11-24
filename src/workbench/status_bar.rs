@@ -1,13 +1,18 @@
 //! The status bar: the branch, and the sync entry with its incoming and
-//! outgoing commit counts.
+//! outgoing commit counts; on the right the blame of the cursor's line and
+//! the cursor's position.
 use gpui_kit::component::{ActiveTheme as _, Icon, h_flex};
 use gpui_kit::{
     Animation, TestSupportExt as _, Transformation, percentage, prelude::FluentBuilder as _, *,
 };
 use std::time::Duration;
 
-use super::{Repository, Workbench};
-use crate::{codicons::Codicon, git::Head};
+use super::{
+    Repository, Workbench,
+    blame_hover::uncommitted_tooltip,
+    git_blame::LineBlame,
+};
+use crate::{codicons::Codicon, git::Head, settings::SettingsStore};
 
 impl Workbench {
     pub(super) fn render_status_bar(
@@ -89,6 +94,36 @@ impl Workbench {
                     })
             });
 
+        // VS Code's `git.blame` status bar item, left of the cursor's: the
+        // main cursor's line, opening its commit when clicked.
+        let values = SettingsStore::global(cx).values();
+        let blame = repository
+            .blame
+            .as_ref()
+            .filter(|_| values.blame_status_bar_enabled)
+            .and_then(|active| {
+                let blame = active.blame.read(cx);
+                let line = blame.primary(cx)?;
+                let label: SharedString = line.text(&values.blame_status_bar_template).into();
+                let item = item("status-blame")
+                    .aria_label(label.clone())
+                    .child(Icon::new(Codicon::GitCommit).size(px(14.)))
+                    .child(label);
+                Some(match line {
+                    LineBlame::Commit(commit) => {
+                        let hover = blame.hover(commit.clone());
+                        let hash: SharedString = commit.hash.clone().into();
+                        let path = blame.path().clone();
+                        item.cursor_pointer()
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_commit(hash.clone(), Some(path.clone()), window, cx)
+                            }))
+                            .hoverable_tooltip(hover.builder())
+                    }
+                    LineBlame::Uncommitted | LineBlame::Staged => item.tooltip(uncommitted_tooltip),
+                })
+            });
+
         // VS Code's「行 12，列 5」for the editor with the cursor.
         let cursor = self
             .editors
@@ -113,6 +148,7 @@ impl Workbench {
             .children(branch)
             .children(sync)
             .child(div().flex_1())
+            .children(blame)
             .children(cursor)
     }
 }

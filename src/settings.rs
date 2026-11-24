@@ -52,7 +52,7 @@ impl ActivityBarLocation {
 }
 
 /// The settings in effect.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Values {
     pub activity_bar_location: ActivityBarLocation,
     /// With nothing staged, commit every change without asking.
@@ -61,9 +61,19 @@ pub struct Values {
     pub suggest_smart_commit: bool,
     /// Ask before pulling and pushing.
     pub confirm_sync: bool,
+    /// Blame at the end of each line with a cursor.
+    pub blame_decoration_enabled: bool,
+    pub blame_decoration_template: SharedString,
+    /// No hover on the line-end blame; the status bar's still has one.
+    pub blame_decoration_disable_hover: bool,
+    pub blame_status_bar_enabled: bool,
+    pub blame_status_bar_template: SharedString,
+    /// `git blame -w`.
+    pub blame_ignore_whitespace: bool,
 }
 
-/// VS Code 1.117's defaults.
+/// VS Code 1.117's defaults, except that the line-end blame is on: Whit shows
+/// it unless turned off, where VS Code needs it turned on.
 impl Default for Values {
     fn default() -> Self {
         Self {
@@ -71,6 +81,12 @@ impl Default for Values {
             enable_smart_commit: false,
             suggest_smart_commit: true,
             confirm_sync: true,
+            blame_decoration_enabled: true,
+            blame_decoration_template: "${subject}, ${authorName} (${authorDateAgo})".into(),
+            blame_decoration_disable_hover: false,
+            blame_status_bar_enabled: true,
+            blame_status_bar_template: "${authorName} (${authorDateAgo})".into(),
+            blame_ignore_whitespace: false,
         }
     }
 }
@@ -109,6 +125,8 @@ pub enum Kind {
     Bool,
     /// The values in order, each with what it does.
     Enum(&'static [(&'static str, &'static str)]),
+    /// A line of text.
+    Text,
 }
 
 /// One setting: how it is listed, and how its value moves between the
@@ -150,6 +168,29 @@ fn bool_value(value: &Value, field: &mut bool) -> bool {
     value.as_bool().map(|value| *field = value).is_some()
 }
 
+fn text_value(value: &Value, field: &mut SharedString) -> bool {
+    value
+        .as_str()
+        .map(|value| *field = value.to_owned().into())
+        .is_some()
+}
+
+/// The variables both blame templates take, in the language pack's words;
+/// `hashShort`'s mentions `git.commitShortHashLength`, which Whit does not
+/// have, so it says what Whit does instead.
+macro_rules! blame_template_variables {
+    () => {
+        "支持的变量:\n\
+         • “hash”: 提交哈希\n\
+         • “hashShort”：提交哈希的前 7 个字符\n\
+         • “subject”: 提交消息的第一行\n\
+         • “authorName”: 作者姓名\n\
+         • “authorEmail”: 作者电子邮件地址\n\
+         • “authorDate”: 作者日期\n\
+         • “authorDateAgo”: 现在和作者日期之间的时间差"
+    };
+}
+
 /// Every setting Whit has, in the order the settings page lists them.
 pub static SETTINGS: &[SettingItem] = &[
     SettingItem {
@@ -171,6 +212,60 @@ pub static SETTINGS: &[SettingItem] = &[
                 .map(|location| values.activity_bar_location = location)
                 .is_some()
         },
+    },
+    SettingItem {
+        id: "git.blame.editorDecoration.disableHover",
+        category: Category::Git,
+        title: ("Git › Blame › Editor Decoration", "Disable Hover"),
+        description: "控制是否禁用追溯信息编辑器修饰悬停。",
+        kind: Kind::Bool,
+        get: |values| values.blame_decoration_disable_hover.into(),
+        set: |values, value| bool_value(value, &mut values.blame_decoration_disable_hover),
+    },
+    SettingItem {
+        id: "git.blame.editorDecoration.enabled",
+        category: Category::Git,
+        title: ("Git › Blame › Editor Decoration", "Enabled"),
+        description: "控制是否使用编辑器修饰在编辑器中显示追溯信息。",
+        kind: Kind::Bool,
+        get: |values| values.blame_decoration_enabled.into(),
+        set: |values, value| bool_value(value, &mut values.blame_decoration_enabled),
+    },
+    SettingItem {
+        id: "git.blame.editorDecoration.template",
+        category: Category::Git,
+        title: ("Git › Blame › Editor Decoration", "Template"),
+        description: concat!("追溯信息编辑器修饰的模板。", blame_template_variables!()),
+        kind: Kind::Text,
+        get: |values| values.blame_decoration_template.as_ref().into(),
+        set: |values, value| text_value(value, &mut values.blame_decoration_template),
+    },
+    SettingItem {
+        id: "git.blame.ignoreWhitespace",
+        category: Category::Git,
+        title: ("Git › Blame", "Ignore Whitespace"),
+        description: "控制在计算追溯信息时是否忽略空白字符的更改。",
+        kind: Kind::Bool,
+        get: |values| values.blame_ignore_whitespace.into(),
+        set: |values, value| bool_value(value, &mut values.blame_ignore_whitespace),
+    },
+    SettingItem {
+        id: "git.blame.statusBarItem.enabled",
+        category: Category::Git,
+        title: ("Git › Blame › Status Bar Item", "Enabled"),
+        description: "控制是否在状态栏中显示追溯信息。",
+        kind: Kind::Bool,
+        get: |values| values.blame_status_bar_enabled.into(),
+        set: |values, value| bool_value(value, &mut values.blame_status_bar_enabled),
+    },
+    SettingItem {
+        id: "git.blame.statusBarItem.template",
+        category: Category::Git,
+        title: ("Git › Blame › Status Bar Item", "Template"),
+        description: concat!("追溯信息状态栏项的模板。", blame_template_variables!()),
+        kind: Kind::Text,
+        get: |values| values.blame_status_bar_template.as_ref().into(),
+        set: |values, value| text_value(value, &mut values.blame_status_bar_template),
     },
     SettingItem {
         id: "git.confirmSync",
@@ -490,6 +585,19 @@ mod tests {
             defaults,
             [
                 ("workbench.activityBar.location", Value::from("default")),
+                // The one default that differs from VS Code's `false`.
+                ("git.blame.editorDecoration.disableHover", Value::from(false)),
+                ("git.blame.editorDecoration.enabled", Value::from(true)),
+                (
+                    "git.blame.editorDecoration.template",
+                    Value::from("${subject}, ${authorName} (${authorDateAgo})")
+                ),
+                ("git.blame.ignoreWhitespace", Value::from(false)),
+                ("git.blame.statusBarItem.enabled", Value::from(true)),
+                (
+                    "git.blame.statusBarItem.template",
+                    Value::from("${authorName} (${authorDateAgo})")
+                ),
                 ("git.confirmSync", Value::from(true)),
                 ("git.enableSmartCommit", Value::from(false)),
                 ("git.suggestSmartCommit", Value::from(true)),
@@ -521,6 +629,27 @@ mod tests {
         // Named in the file, so it shows as modified and can be reset.
         assert!(store.is_configured("git.confirmSync"));
         assert!(!store.is_configured("git.enableSmartCommit"));
+    }
+
+    #[test]
+    fn templates_are_text_and_a_wrong_type_keeps_the_default() {
+        let mut store = store(Path::new("/nowhere"));
+        store.reload(Some(
+            r#"{ "git.blame.statusBarItem.template": 42, "git.blame.editorDecoration.template": "${authorName}" }"#
+                .into(),
+        ));
+        let defaults = Values::default();
+        assert_eq!(
+            store.values().blame_status_bar_template,
+            defaults.blame_status_bar_template
+        );
+        assert_eq!(store.values().blame_decoration_template.as_ref(), "${authorName}");
+        let item = item("git.blame.editorDecoration.template").expect("item");
+        assert_eq!(item.value(store.values()), Value::from("${authorName}"));
+        assert_eq!(
+            item.json_text(store.values()),
+            r#""git.blame.editorDecoration.template": "${authorName}""#
+        );
     }
 
     #[test]

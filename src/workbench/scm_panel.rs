@@ -166,7 +166,7 @@ impl MoreMenuState {
         let branch = repository.branch();
         Self {
             busy: repository.is_busy(),
-            has_commits: branch.is_some_and(|branch| branch.has_commits),
+            has_commits: branch.is_some_and(|branch| branch.has_commits()),
             on_branch: branch.is_some_and(|branch| matches!(branch.head, Head::Branch(_))),
             has_upstream: branch.is_some_and(|branch| branch.upstream.is_some()),
             in_progress: repository
@@ -404,7 +404,7 @@ impl Workbench {
     /// The button under the commit message, as [`ActionButton`] picks it.
     fn render_action_button(&self, repository: &Repository, cx: &mut Context<Self>) -> AnyElement {
         let busy = repository.is_busy();
-        let has_commits = repository.branch().is_some_and(|branch| branch.has_commits);
+        let has_commits = repository.branch().is_some_and(|branch| branch.has_commits());
         let focus = self.focus_handle.clone();
         match ActionButton::of(repository, SettingsStore::global(cx).values()) {
             ActionButton::Commit { can_commit } => {

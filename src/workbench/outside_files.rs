@@ -34,7 +34,7 @@ impl Workbench {
             .iter()
             .filter_map(|key| match key {
                 TabKey::File(path) => Some(path),
-                TabKey::Diff { .. } | TabKey::Settings => None,
+                TabKey::Diff { .. } | TabKey::Commit { .. } | TabKey::Settings => None,
             })
             .filter(|path| root.is_none_or(|root| !path.starts_with(root)))
             .filter_map(|path| path.parent().map(ToOwned::to_owned))

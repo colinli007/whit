@@ -409,7 +409,7 @@ impl Workbench {
                 Some(path) => path,
                 None => return,
             },
-            Some(TabKey::Settings) | None => return,
+            Some(TabKey::Commit { .. } | TabKey::Settings) | None => return,
         };
         let ignored = repository
             .snapshot

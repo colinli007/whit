@@ -1,7 +1,9 @@
 //! Runs the local `git`. Reading lives in [`read`], changes to the repository
 //! in [`write`]; every command is built here so they share the same
 //! environment and error classification.
+mod blame;
 mod branches;
+mod commits;
 mod read;
 mod refs;
 mod write;
@@ -12,6 +14,8 @@ use std::{
     process::{Command, Output, Stdio},
 };
 
+pub use blame::{Blame, BlameCommit, blame, revisions};
+pub use commits::{CommitDetails, CommitPatch, Person, commit_details, commit_patch};
 pub use branches::{
     checkout, checkout_detached, checkout_tracking, create_branch, delete_branch,
     delete_remote_branch, discard_everything, merge, merge_abort, rebase, rebase_abort,

@@ -205,6 +205,12 @@ pub mod colors {
     pub fn widget_shadow() -> Hsla {
         rgba(0x0000005C).into()
     }
+
+    /// `git.blame.editorDecorationForeground`, which is
+    /// `editorInlayHint.foreground`; Monokai Dimmed sets neither.
+    pub fn blame_decoration() -> Hsla {
+        rgb(0x969696).into()
+    }
 }
 
 #[cfg(test)]

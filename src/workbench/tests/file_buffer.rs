@@ -1,6 +1,6 @@
 //! A file open for editing: unsaved edits, saving and following the file on
 //! disk (`file-editor` and `file-watching`).
-use std::{fs, os::unix::fs::PermissionsExt as _};
+use std::{cell::RefCell, fs, os::unix::fs::PermissionsExt as _, rc::Rc};
 
 use gpui_kit::component::input::{Editor, EditorState, RopeExt as _};
 
@@ -431,4 +431,75 @@ impl Render for PlainHost {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         Editor::new(&self.0).size_full()
     }
+}
+
+/// What the editor draws after a line's text sits right after it, and a
+/// click on it lands in the text, at the end of that line.
+#[gpui_kit::test]
+async fn a_line_end_element_follows_the_text_and_lets_clicks_through(cx: &mut TestAppContext) {
+    let opened = open(&[("a.txt", b"one\nthree three\n")], "a.txt", cx);
+    let editor = opened.editor(cx);
+    let asked = Rc::new(RefCell::new(Vec::new()));
+    // Where each line's element was painted.
+    type Painted = Rc<RefCell<Vec<(usize, Bounds<Pixels>)>>>;
+    let painted: Painted = Rc::default();
+    opened.update(cx, |window, cx| {
+        let (asked, painted) = (asked.clone(), painted.clone());
+        editor.update(cx, |editor, cx| {
+            editor.set_line_end_renderer(
+                move |line, _, _| {
+                    asked.borrow_mut().push(line);
+                    let painted = painted.clone();
+                    (line < 2).then(|| {
+                        canvas(
+                            move |bounds, _, _| painted.borrow_mut().push((line, bounds)),
+                            |_, _, _, _| {},
+                        )
+                        .w(px(40.))
+                        .h(px(10.))
+                        .into_any_element()
+                    })
+                },
+                cx,
+            )
+        });
+        window.render_frame(cx);
+    });
+    assert_eq!(asked.borrow().iter().max(), Some(&2), "every visible row is asked");
+
+    let bounds = |line| {
+        painted
+            .borrow()
+            .iter()
+            .rev()
+            .find(|(painted, _)| *painted == line)
+            .map(|(_, bounds)| *bounds)
+            .expect("painted")
+    };
+    let (first, second) = (bounds(0), bounds(1));
+    assert!(second.origin.y > first.origin.y);
+    assert!(
+        second.origin.x > first.origin.x,
+        "the longer line's element starts further right: {first:?} {second:?}"
+    );
+
+    let mut cx = VisualTestContext::from_window(opened.handle, cx);
+    cx.simulate_mouse_down(second.center(), MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_up(second.center(), MouseButton::Left, Modifiers::default());
+    assert_eq!(opened.cursor(&cx), "one\nthree three".len());
+    assert_eq!(opened.text(&cx), "one\nthree three\n");
+}
+
+#[gpui_kit::test]
+async fn every_cursor_offset_is_reported(cx: &mut TestAppContext) {
+    let opened = open(&[("a.txt", b"one\ntwo\nthree\n")], "a.txt", cx);
+    let editor = opened.editor(cx);
+    opened.update(cx, |_, cx| {
+        editor.update(cx, |editor, cx| {
+            editor.set_selected_range(1..1, cx);
+            editor.add_selection(9..9, cx);
+        })
+    });
+    let offsets = editor.read_with(cx, |editor, _| editor.cursor_offsets());
+    assert_eq!(offsets, [1, 9]);
 }

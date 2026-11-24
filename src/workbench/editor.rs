@@ -11,7 +11,7 @@ use gpui_kit::component::{
 use gpui_kit::{TestSupportExt as _, prelude::FluentBuilder as _, *};
 
 use super::{
-    LoadState, Repository, Workbench,
+    CommitView, LoadState, Repository, Workbench, git_blame,
     editor_group::{TabKey, display_path, home_dir},
     file_buffer::{Content, FileBuffer},
     scm_panel::{TITLE_ACTION_SIZE, icon_button},
@@ -53,9 +53,18 @@ impl Workbench {
             let theme = cx.theme();
             (theme.danger, theme.muted_foreground, theme.background)
         };
+        // A commit that could not be read says why, as a failed load does.
+        let commit_error = match &active {
+            Some(TabKey::Commit { hash }) => match self.editors.commits.get(hash) {
+                Some(CommitView { patch: Some(Err(error)), .. }) => Some(error.clone()),
+                _ => None,
+            },
+            _ => None,
+        };
         let message = repository.and_then(|repository| {
             match (&repository.load_state, &active) {
                 (_, Some(TabKey::File(_) | TabKey::Settings)) => None,
+                (_, Some(TabKey::Commit { .. })) => commit_error.map(|error| (error, danger)),
                 (LoadState::Failed(message), _) => Some((message.clone(), danger)),
                 (LoadState::Loading, _) if repository.snapshot.is_none() => {
                     Some(("正在读取改动…".into(), muted))
@@ -71,6 +80,9 @@ impl Workbench {
             .editors
             .active_buffer()
             .map(|buffer| render_file(buffer, cx));
+        // A commit shows each file under its header, as VS Code's multi-diff
+        // editor does; a diff tab holds one file and needs none.
+        let headers = matches!(active, Some(TabKey::Commit { .. }));
         let settings = matches!(active, Some(TabKey::Settings))
             .then(|| self.editors.settings.as_ref())
             .flatten()
@@ -81,8 +93,8 @@ impl Workbench {
             .bg(background)
             .when_some(active, |this, active| {
                 let path = self.tab_path(&active);
-                // The settings page has no path to show.
-                let breadcrumbs = !matches!(active, TabKey::Settings);
+                // The settings page and a commit have no path to show.
+                let breadcrumbs = !matches!(active, TabKey::Settings | TabKey::Commit { .. });
                 this.child(self.render_tab_bar(&active, cx))
                     .when(breadcrumbs, |this| this.child(render_breadcrumbs(&path, cx)))
             })
@@ -100,7 +112,7 @@ impl Workbench {
                         this.child(
                             Diff::new(&repository.diff)
                                 .size_full()
-                                .header_visible(false)
+                                .header_visible(headers)
                                 .hunk_separator(DiffHunkSeparator::LineInfo)
                                 .change_colors(theme::colors::diff())
                                 // VS Code's macOS line height: the font size times 1.5.
@@ -128,6 +140,7 @@ impl Workbench {
     fn tab_path(&self, key: &TabKey) -> SharedString {
         match key {
             TabKey::Diff { path, .. } => path.clone(),
+            TabKey::Commit { hash } => self.commit_title(hash),
             TabKey::Settings => "设置".into(),
             TabKey::File(path) => {
                 let root = self.repository.as_ref().map(|repository| repository.root.as_path());
@@ -150,7 +163,7 @@ impl Workbench {
             })
             .collect();
         let tools = match active {
-            TabKey::Diff { .. } => self
+            TabKey::Diff { .. } | TabKey::Commit { .. } => self
                 .repository
                 .as_ref()
                 .map(|repository| self.render_diff_tools(repository, cx)),
@@ -196,6 +209,7 @@ impl Workbench {
         let path = self.tab_path(key);
         let icon = match key {
             TabKey::Settings => Icon::new(Codicon::Settings).size(px(16.)).into_any_element(),
+            TabKey::Commit { .. } => Icon::new(Codicon::DiffMultiple).size(px(16.)).into_any_element(),
             _ => img(file_icons::icon_for(&path))
                 .size(px(16.))
                 .flex_none()
@@ -313,6 +327,7 @@ impl Workbench {
             let name = path.rsplit('/').next().unwrap_or_default().to_owned();
             match key {
                 TabKey::File(_) | TabKey::Settings => name.into(),
+                TabKey::Commit { .. } => path,
                 TabKey::Diff { group, .. } => {
                     let side = match group {
                         ChangeGroup::Staged => "索引",
@@ -345,7 +360,7 @@ impl Workbench {
                 false,
                 false,
             ),
-            TabKey::Settings => (None, false, false),
+            TabKey::Settings | TabKey::Commit { .. } => (None, false, false),
             TabKey::File(path) => {
                 let buffer = self.editors.buffers.get(path).map(|open| open.buffer.read(cx));
                 (
@@ -361,6 +376,16 @@ impl Workbench {
             letter,
             dirty,
             deleted,
+        }
+    }
+
+    /// A commit tab's title, VS Code's `<short hash> - <subject>`; the hash
+    /// alone until the commit is read.
+    pub(super) fn commit_title(&self, hash: &SharedString) -> SharedString {
+        let short = git_blame::short_hash(hash);
+        match self.editors.commits.get(hash).and_then(|view| view.details.as_ref()) {
+            Some(details) => format!("{short} - {}", details.subject()).into(),
+            None => short.to_owned().into(),
         }
     }
 
@@ -438,6 +463,7 @@ pub(super) fn tab_id(key: &TabKey) -> SharedString {
     match key {
         TabKey::File(path) => format!("tab-file-{}", path.display()).into(),
         TabKey::Diff { group, path } => format!("tab-{}-{path}", group.key()).into(),
+        TabKey::Commit { hash } => format!("tab-commit-{hash}").into(),
         TabKey::Settings => "tab-settings".into(),
     }
 }

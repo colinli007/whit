@@ -2,12 +2,14 @@
 //! Source Control layout — the side bar, the diff editor and the status bar.
 //! Each area renders from its own file; they share this one state.
 mod activity_bar;
+mod blame_hover;
 mod branches;
 mod editor;
 mod editor_group;
 mod explorer;
 mod explorer_panel;
 mod file_buffer;
+mod git_blame;
 mod outside_files;
 mod quick_input;
 mod relative_time;
@@ -46,9 +48,10 @@ use crate::{
     CommitAndPush, CommitAndSync, CreateBranch, CreateBranchFrom, DeleteBranch, DeleteRemoteBranch,
     DiscardAll, Fetch, MergeBranch, OpenFolder, OpenTerminal, PublishBranch, Pull, Push,
     RebaseBranch, Refresh, RenameBranch, Save, StageAll, Sync, UnstageAll,
-    git::{self, BranchStatus, ChangeGroup, ChangedFile, GitError, Head, Snapshot},
+    git::{self, BranchStatus, ChangeGroup, ChangedFile, GitError, Head, Snapshot, StatusLetter},
     workbench::{
         editor_group::{EditorGroup, Opened, TabKey},
+        git_blame::{BlameStore, GitBlame},
         explorer::{Decorations, Explorer},
         file_buffer::{FileBuffer, FileBufferEvent, SaveError},
     },
@@ -129,10 +132,30 @@ struct Repository {
     /// Replacing this task cancels a refresh still in flight, so only the
     /// latest refresh can ever update the view.
     refresh_task: Task<()>,
+    /// The blames and commit details read so far.
+    blame_store: Entity<BlameStore>,
+    /// The blame of the active file tab, when it is a file git tracks.
+    blame: Option<ActiveBlame>,
     /// Owns the file watcher and takes in its batches; dropped with the
     /// repository, which stops the watching.
     _watching: Task<()>,
     _diff_observation: Subscription,
+}
+
+/// What the active file tab's blame follows.
+struct BlameTarget {
+    editor: Entity<gpui_kit::component::input::EditorState>,
+    /// Relative to the root.
+    path: SharedString,
+    head: String,
+    /// The file's staged patch, which changes with its index version.
+    staged: Option<Arc<str>>,
+}
+
+struct ActiveBlame {
+    blame: Entity<GitBlame>,
+    /// The status bar follows the cursor's blame.
+    _observation: Subscription,
 }
 
 /// The tabs of the editor area and what its file tabs hold.
@@ -147,6 +170,18 @@ struct Editors {
     tab_scroll: ScrollHandle,
     /// The settings page, while its tab is open.
     settings: Option<OpenSettingsEditor>,
+    /// What each commit tab shows, by the commit's hash.
+    commits: HashMap<SharedString, CommitView>,
+}
+
+/// A commit tab's commit, read once: a commit does not change.
+struct CommitView {
+    details: Option<Arc<git::CommitDetails>>,
+    /// Its changes, or why they could not be read.
+    patch: Option<Result<Arc<git::CommitPatch>, SharedString>>,
+    /// The file to scroll to once the changes are shown.
+    reveal: Option<SharedString>,
+    _load: Task<()>,
 }
 
 struct OpenSettingsEditor {
@@ -164,7 +199,7 @@ impl Editors {
     fn active_buffer(&self) -> Option<&Entity<FileBuffer>> {
         match self.group.active()? {
             TabKey::File(path) => self.buffers.get(path).map(|open| &open.buffer),
-            TabKey::Diff { .. } | TabKey::Settings => None,
+            TabKey::Diff { .. } | TabKey::Commit { .. } | TabKey::Settings => None,
         }
     }
 
@@ -181,6 +216,9 @@ impl Editors {
                 self.buffers.remove(path);
             }
             TabKey::Settings => self.settings = None,
+            TabKey::Commit { hash } => {
+                self.commits.remove(hash);
+            }
             TabKey::Diff { .. } => {}
         }
         if self.hovered_tab.as_ref() == Some(key) {
@@ -302,7 +340,7 @@ impl Repository {
     fn diff_of(&self, active: Option<&TabKey>) -> Option<&ChangedFile> {
         match active? {
             TabKey::Diff { group, path } => self.file(*group, path),
-            TabKey::File(_) | TabKey::Settings => None,
+            TabKey::File(_) | TabKey::Commit { .. } | TabKey::Settings => None,
         }
     }
 
@@ -339,7 +377,7 @@ impl Repository {
     /// already. A file tab leaves the diff as it is, so switching back to the
     /// diff tab finds it where it was.
     fn show_active_diff(&mut self, active: Option<&TabKey>, cx: &mut App) {
-        if matches!(active, Some(TabKey::File(_) | TabKey::Settings)) {
+        if matches!(active, Some(TabKey::File(_) | TabKey::Commit { .. } | TabKey::Settings)) {
             return;
         }
         let active = self.diff_of(active);
@@ -353,6 +391,22 @@ impl Repository {
             .collect();
         self.diff.update(cx, |diff, cx| diff.set_files(files, cx));
         self.shown_patch = patch;
+    }
+
+    /// Puts a commit's files in the diff, unless they are there already,
+    /// and scrolls to the file it was opened for.
+    fn show_commit(&mut self, view: &mut CommitView, cx: &mut App) {
+        let Some(Ok(commit)) = &view.patch else {
+            return;
+        };
+        if self.shown_patch.as_ref() != Some(&commit.patch) {
+            let files = commit.files.clone();
+            self.diff.update(cx, |diff, cx| diff.set_files(files, cx));
+            self.shown_patch = Some(commit.patch.clone());
+        }
+        if let Some(path) = view.reveal.take() {
+            self.diff.update(cx, |diff, cx| diff.scroll_to_file(&path, cx));
+        }
     }
 }
 
@@ -424,6 +478,14 @@ impl Workbench {
                 window,
                 |this, window, cx| {
                     this.settings_error_changed(window, cx);
+                    if let Some(repository) = &this.repository {
+                        // `git.blame.ignoreWhitespace` makes every blame stale.
+                        let head = repository.branch().and_then(|branch| branch.head_oid.clone());
+                        repository
+                            .blame_store
+                            .update(cx, |store, cx| store.set_head(head, cx));
+                    }
+                    this.sync_blame(cx);
                     cx.notify();
                 },
             ),
@@ -678,7 +740,7 @@ impl Workbench {
             .tabs()
             .iter()
             .filter(|key| match key {
-                TabKey::Diff { .. } => true,
+                TabKey::Diff { .. } | TabKey::Commit { .. } => true,
                 TabKey::File(path) => path.starts_with(&repository.root),
                 TabKey::Settings => false,
             })
@@ -705,6 +767,7 @@ impl Workbench {
                 .placeholder(commit_placeholder(None))
         });
         let diff_observation = cx.observe(&diff, |_, _, cx| cx.notify());
+        let blame_store = cx.new(|cx| BlameStore::new(root.as_path().into(), cx));
         let watching = Self::watch(root.clone(), window, cx);
         self.repository = Some(Repository {
             root,
@@ -721,6 +784,8 @@ impl Workbench {
             collapsed_groups: Vec::new(),
             operation: None,
             refresh_task: Task::ready(()),
+            blame_store,
+            blame: None,
             _watching: watching,
             _diff_observation: diff_observation,
         });
@@ -818,6 +883,10 @@ impl Workbench {
                 }
                 repository.load_state = LoadState::Loaded;
                 repository.decorations = Decorations::of(&snapshot);
+                let head = snapshot.branch.head_oid.clone();
+                repository
+                    .blame_store
+                    .update(cx, |store, cx| store.set_head(head, cx));
                 repository.snapshot = Some(snapshot);
                 if placeholder_changed {
                     let placeholder = commit_placeholder(repository.branch());
@@ -833,7 +902,7 @@ impl Workbench {
                     .iter()
                     .filter(|key| match key {
                         TabKey::Diff { group, path } => repository.file(*group, path).is_none(),
-                        TabKey::File(_) | TabKey::Settings => false,
+                        TabKey::File(_) | TabKey::Commit { .. } | TabKey::Settings => false,
                     })
                     .cloned()
                     .collect();
@@ -864,11 +933,96 @@ impl Workbench {
     }
 
     /// Shows the active tab's content and scrolls its tab into view.
-    fn show_active_tab(&mut self, cx: &mut App) {
+    fn show_active_tab(&mut self, cx: &mut Context<Self>) {
         if let Some(repository) = self.repository.as_mut() {
-            repository.show_active_diff(self.editors.group.active(), cx);
+            match self.editors.group.active() {
+                Some(TabKey::Commit { hash }) => {
+                    if let Some(view) = self.editors.commits.get_mut(hash) {
+                        repository.show_commit(view, cx);
+                    }
+                }
+                active => repository.show_active_diff(active, cx),
+            }
         }
         self.editors.scroll_to_active();
+        self.sync_blame(cx);
+    }
+
+    /// Follows the active tab with blame: made for a file git tracks, kept
+    /// up to date with the snapshot while it stays active, dropped otherwise
+    /// (`git-blame`「适用范围」).
+    fn sync_blame(&mut self, cx: &mut Context<Self>) {
+        let target = self.blame_target(cx);
+        let Some(repository) = self.repository.as_mut() else {
+            return;
+        };
+        let Some(BlameTarget {
+            editor,
+            path,
+            head,
+            staged,
+        }) = target
+        else {
+            repository.blame = None;
+            return;
+        };
+        if let Some(active) = &repository.blame
+            && active.blame.read(cx).editor() == &editor
+        {
+            active
+                .blame
+                .update(cx, |blame, cx| blame.set_repository(head, staged, cx));
+            return;
+        }
+        let store = repository.blame_store.clone();
+        let workbench = cx.entity().downgrade();
+        let blame =
+            cx.new(|cx| GitBlame::new(store, workbench, editor.clone(), path, head, staged, cx));
+        let drawn = blame.downgrade();
+        editor.update(cx, |editor, cx| {
+            editor.set_line_end_renderer(
+                move |row, _, cx| drawn.upgrade()?.read(cx).line_end(row, cx),
+                cx,
+            )
+        });
+        let observation = cx.observe(&blame, |_, _, cx| cx.notify());
+        repository.blame = Some(ActiveBlame {
+            blame,
+            _observation: observation,
+        });
+    }
+
+    /// The active file tab's editor, path, HEAD and staged patch, when it
+    /// takes blame: a text file git tracks, in a repository with commits,
+    /// with the line-end or the status bar blame turned on.
+    fn blame_target(&self, cx: &App) -> Option<BlameTarget> {
+        let values = SettingsStore::global(cx).values();
+        if !values.blame_decoration_enabled && !values.blame_status_bar_enabled {
+            return None;
+        }
+        let repository = self.repository.as_ref()?;
+        let snapshot = repository.snapshot.as_ref()?;
+        let head = snapshot.branch.head_oid.clone()?;
+        let TabKey::File(abs_path) = self.editors.group.active()? else {
+            return None;
+        };
+        let path = repository.relative(abs_path)?;
+        let untracked = repository
+            .file(ChangeGroup::Changes, &path)
+            .is_some_and(|changed| changed.letter == StatusLetter::Untracked);
+        if untracked || snapshot.is_ignored(&path) {
+            return None;
+        }
+        let editor = self.editors.active_buffer()?.read(cx).editor()?.clone();
+        let staged = repository
+            .file(ChangeGroup::Staged, &path)
+            .map(|changed| changed.patch.clone());
+        Some(BlameTarget {
+            editor,
+            path: path.into(),
+            head,
+            staged,
+        })
     }
 
     /// The changed file of the active tab, when that is a diff tab.
@@ -890,6 +1044,62 @@ impl Workbench {
         }
     }
 
+    /// VS Code's `git.viewCommit`: `hash` against its first parent in a
+    /// commit tab, scrolled to `reveal` (relative to the root) when given.
+    pub(super) fn open_commit(
+        &mut self,
+        hash: SharedString,
+        reveal: Option<SharedString>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(repository) = self.repository.as_ref() else {
+            return;
+        };
+        match self.editors.commits.get_mut(&hash) {
+            Some(view) => view.reveal = reveal,
+            None => {
+                let root = repository.root.clone();
+                let commit = hash.clone();
+                let read = cx.background_spawn(async move {
+                    let details = git::commit_details(&root, &commit)?;
+                    let parent = details.parents.first().map(String::as_str);
+                    let patch = git::commit_patch(&root, &commit, parent)?;
+                    Ok::<_, GitError>((details, patch))
+                });
+                let loaded = hash.clone();
+                let load = cx.spawn(async move |this, cx| {
+                    let read = read.await;
+                    this.update(cx, |this, cx| {
+                        let Some(view) = this.editors.commits.get_mut(&loaded) else {
+                            return;
+                        };
+                        match read {
+                            Ok((details, patch)) => {
+                                view.details = Some(Arc::new(details));
+                                view.patch = Some(Ok(Arc::new(patch)));
+                            }
+                            Err(error) => view.patch = Some(Err(error.to_string().into())),
+                        }
+                        this.show_active_tab(cx);
+                        cx.notify();
+                    })
+                    .ok();
+                });
+                self.editors.commits.insert(
+                    hash.clone(),
+                    CommitView {
+                        details: None,
+                        patch: None,
+                        reveal,
+                        _load: load,
+                    },
+                );
+            }
+        }
+        self.open_tab(TabKey::Commit { hash }, false, window, cx);
+    }
+
     /// Opens `key` in a tab, as a preview tab or for good, and shows it.
     fn open_tab(&mut self, key: TabKey, preview: bool, window: &mut Window, cx: &mut Context<Self>) {
         if let TabKey::File(path) = &key
@@ -898,7 +1108,11 @@ impl Workbench {
             let buffer = FileBuffer::open(path.clone(), window, cx);
             let pinned = key.clone();
             let subscriptions = [
-                cx.observe(&buffer, |_, _, cx| cx.notify()),
+                // A file read in becomes text, which blame follows.
+                cx.observe(&buffer, |this, _, cx| {
+                    this.sync_blame(cx);
+                    cx.notify();
+                }),
                 // VS Code keeps a preview tab once its file has unsaved edits.
                 cx.subscribe(&buffer, move |this, _, event, cx| match event {
                     FileBufferEvent::Dirtied => {
@@ -955,7 +1169,9 @@ impl Workbench {
                     window.focus(&focus, cx);
                 }
             }
-            Some(TabKey::Diff { .. }) | None => window.focus(&self.focus_handle, cx),
+            Some(TabKey::Diff { .. } | TabKey::Commit { .. }) | None => {
+                window.focus(&self.focus_handle, cx)
+            }
         }
     }
 
@@ -1075,7 +1291,7 @@ impl Workbench {
                 .get(path)
                 .is_some_and(|open| open.buffer.read(cx).is_dirty(cx))
                 .then(|| path.clone()),
-            TabKey::Diff { .. } | TabKey::Settings => None,
+            TabKey::Diff { .. } | TabKey::Commit { .. } | TabKey::Settings => None,
         };
         let Some(path) = dirty else {
             self.close_tab(&key, window, cx);
@@ -1102,7 +1318,7 @@ impl Workbench {
             .iter()
             .filter_map(|key| match key {
                 TabKey::File(path) => Some(path),
-                TabKey::Diff { .. } | TabKey::Settings => None,
+                TabKey::Diff { .. } | TabKey::Commit { .. } | TabKey::Settings => None,
             })
             .filter(|path| within.is_none_or(|within| path.starts_with(within)))
             .filter(|path| {
@@ -1290,7 +1506,7 @@ impl Workbench {
             .repository
             .as_ref()
             .and_then(|repository| repository.branch())
-            .map(|branch| branch.has_commits)
+            .map(|branch| branch.has_commits())
         else {
             return;
         };
@@ -1422,7 +1638,7 @@ impl Workbench {
         }
         // Nothing staged: VS Code commits everything, asks first, or, told
         // never to ask, commits nothing.
-        let settings = *SettingsStore::global(cx).values();
+        let settings = SettingsStore::global(cx).values().clone();
         if settings.enable_smart_commit {
             self.start_commit(message, false, true, after, window, cx);
             return;

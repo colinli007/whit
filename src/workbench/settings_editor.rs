@@ -5,7 +5,7 @@
 //! changes, which may be refused (`Workbench::write_setting`).
 //!
 //! Sizes are VS Code's `settings-editor` styles. The settings are a static
-//! table walked on every render; there are four, so no virtual list.
+//! table walked on every render; there are ten, so no virtual list.
 use gpui_kit::component::{
     ActiveTheme as _, Icon, Sizable as _,
     button::{Button, ButtonVariants as _},
@@ -16,11 +16,12 @@ use gpui_kit::component::{
 };
 use gpui_kit::{TestSupportExt as _, prelude::FluentBuilder as _, *};
 use serde_json::Value;
+use std::time::Duration;
 
 use crate::{
     FocusSettingsSearch,
     codicons::Codicon,
-    settings::{Category, Kind, SETTINGS, SettingItem, SettingsStore},
+    settings::{self, Category, Kind, SETTINGS, SettingItem, SettingsStore},
     theme::colors,
 };
 
@@ -42,6 +43,11 @@ const GEAR_SIZE: f32 = 22.;
 /// `.setting-item-enum select` is 320px wide, 26px tall.
 const SELECT_WIDTH: f32 = 320.;
 const SELECT_HEIGHT: f32 = 26.;
+/// `.setting-item-text .setting-item-control`.
+const TEXT_WIDTH: f32 = 420.;
+/// `SettingsEditor2.SETTING_UPDATE_SLOW_DEBOUNCE`: a text setting is written
+/// once typing pauses this long.
+const TEXT_WRITE_DELAY: Duration = Duration::from_millis(1000);
 
 pub(crate) enum SettingsEditorEvent {
     /// The user changed a setting; the window writes it.
@@ -65,7 +71,12 @@ pub(crate) struct SettingsEditor {
     hovered: Option<&'static str>,
     /// The row last clicked: VS Code's focused row.
     focused_row: Option<&'static str>,
-    _subscriptions: [Subscription; 2],
+    /// The input box of each text setting, built once.
+    text_inputs: Vec<(&'static str, Entity<InputState>)>,
+    /// A text setting typed into and not written yet, with the write that
+    /// waits for typing to pause.
+    pending_text: Option<(&'static str, Task<()>)>,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl EventEmitter<SettingsEditorEvent> for SettingsEditor {}
@@ -77,6 +88,9 @@ impl Focusable for SettingsEditor {
 }
 
 struct SearchEntry {
+    /// The whole setting ID, lowercased: `git.blame` finds every setting
+    /// under it, as the hover's settings button searches.
+    id: String,
     words: Vec<String>,
     description: String,
 }
@@ -97,6 +111,7 @@ impl SearchEntry {
                 .map(str::to_lowercase),
         );
         Self {
+            id: item.id.to_lowercase(),
             words,
             description: item.description.to_lowercase(),
         }
@@ -105,7 +120,8 @@ impl SearchEntry {
     /// Whether `word` starts one of the words; Chinese has no spaces to
     /// find words by, so it is looked for anywhere in the description.
     fn matches(&self, word: &str) -> bool {
-        self.words.iter().any(|own| own.starts_with(word))
+        self.id.starts_with(word)
+            || self.words.iter().any(|own| own.starts_with(word))
             || (!word.is_ascii() && self.description.contains(word))
     }
 }
@@ -129,7 +145,7 @@ fn camel_words(text: &str) -> Vec<String> {
 impl SettingsEditor {
     pub(crate) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("搜索设置"));
-        let subscriptions = [
+        let mut subscriptions = vec![
             cx.subscribe(&search, |this, search, event, cx| {
                 if matches!(event, InputEvent::Change) {
                     this.query = search.read(cx).value().to_lowercase();
@@ -137,8 +153,33 @@ impl SettingsEditor {
                     cx.notify();
                 }
             }),
-            cx.observe_global::<SettingsStore>(|_, cx| cx.notify()),
+            cx.observe_global_in::<SettingsStore>(window, |this, window, cx| {
+                this.sync_text_inputs(window, cx);
+                cx.notify();
+            }),
         ];
+        let values = SettingsStore::global(cx).values().clone();
+        let text_inputs: Vec<_> = SETTINGS
+            .iter()
+            .filter(|item| matches!(item.kind, Kind::Text))
+            .map(|item| {
+                let text = item.value(&values).as_str().unwrap_or_default().to_owned();
+                let input = cx.new(|cx| InputState::new(window, cx).default_value(text));
+                (item.id, input)
+            })
+            .collect();
+        for (id, input) in &text_inputs {
+            let id = *id;
+            subscriptions.push(cx.subscribe_in(
+                input,
+                window,
+                move |this, input, event, window, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        this.text_typed(id, input.clone(), window, cx);
+                    }
+                },
+            ));
+        }
         Self {
             focus_handle: cx.focus_handle(),
             search,
@@ -149,7 +190,60 @@ impl SettingsEditor {
             picked: None,
             hovered: None,
             focused_row: None,
+            text_inputs,
+            pending_text: None,
             _subscriptions: subscriptions,
+        }
+    }
+
+    /// Typing in a text setting's box: writes it once typing pauses. Setting
+    /// a box's value from the store is not typing and comes here too, so a
+    /// value equal to the store's writes nothing.
+    fn text_typed(
+        &mut self,
+        id: &'static str,
+        input: Entity<InputState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(item) = settings::item(id) else {
+            return;
+        };
+        let typed = input.read(cx).value().to_string();
+        let stored = item.value(SettingsStore::global(cx).values());
+        if stored.as_str() == Some(typed.as_str()) {
+            self.pending_text.take_if(|(pending, _)| *pending == id);
+            return;
+        }
+        let task = cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(TEXT_WRITE_DELAY).await;
+            this.update_in(cx, |this, window, cx| {
+                this.pending_text = None;
+                this.write(id, Value::String(typed), cx);
+                // A refused write leaves the store as it was: the box goes
+                // back to it, as a checkbox does.
+                cx.defer_in(window, |this, window, cx| this.sync_text_inputs(window, cx));
+            })
+            .ok();
+        });
+        self.pending_text = Some((id, task));
+    }
+
+    /// Puts what the store holds in every text box that is not waiting to
+    /// write what was typed in it.
+    fn sync_text_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let values = SettingsStore::global(cx).values().clone();
+        let pending = self.pending_text.as_ref().map(|(id, _)| *id);
+        for (id, input) in &self.text_inputs {
+            let Some(item) = settings::item(id).filter(|_| pending != Some(*id)) else {
+                continue;
+            };
+            let stored = item.value(&values);
+            let stored = stored.as_str().unwrap_or_default();
+            if input.read(cx).value().as_ref() != stored {
+                let stored = stored.to_owned();
+                input.update(cx, |input, cx| input.set_value(stored, window, cx));
+            }
         }
     }
 
@@ -163,7 +257,7 @@ impl SettingsEditor {
 
     /// Replaces the search text. Setting it is not typing, so the search
     /// box tells nothing: the query follows here.
-    fn set_query(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn set_query(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
         self.query = text.to_lowercase();
         self.picked = None;
         self.search
@@ -456,6 +550,7 @@ impl SettingsEditor {
                     .into_any_element()
             }
             Kind::Enum(options) => self.render_select(item, &value, options, cx),
+            Kind::Text => self.render_text(item),
         };
 
         v_flex()
@@ -506,12 +601,14 @@ impl SettingsEditor {
             .child(self.render_gear(item, configured, hovered || focused, cx))
             .child(title)
             .when(!is_bool, |this| {
+                // A description of several lines, such as a template's
+                // variables, shows them one per line.
                 this.child(
-                    div()
+                    v_flex()
                         .text_color(foreground)
                         .opacity(0.9)
                         .pb(px(8.))
-                        .child(item.description),
+                        .children(item.description.lines()),
                 )
             })
             .child(control)
@@ -562,10 +659,8 @@ impl SettingsEditor {
                         .item(
                             PopupMenuItem::new("将设置复制为 JSON 文本").on_click(
                                 move |_, _, cx| {
-                                    let values = *SettingsStore::global(cx).values();
-                                    cx.write_to_clipboard(ClipboardItem::new_string(
-                                        item.json_text(&values),
-                                    ))
+                                    let text = item.json_text(SettingsStore::global(cx).values());
+                                    cx.write_to_clipboard(ClipboardItem::new_string(text))
                                 },
                             ),
                         )
@@ -576,6 +671,31 @@ impl SettingsEditor {
 
     /// An enum setting's drop-down: the value now, and the values with what
     /// each does when open.
+    /// A text setting's box, `.setting-item-text`: 420px wide, as tall as
+    /// the dropdowns.
+    fn render_text(&self, item: &'static SettingItem) -> AnyElement {
+        let input = self
+            .text_inputs
+            .iter()
+            .find(|(id, _)| *id == item.id)
+            .map(|(_, input)| input)
+            .expect("every text setting has a box");
+        div()
+            .id(SharedString::from(format!("setting-{}-control", item.id)))
+            .test_support()
+            .aria_label(item.id)
+            .w(px(TEXT_WIDTH))
+            .child(
+                Input::new(input)
+                    .h(px(SELECT_HEIGHT))
+                    .rounded(px(2.))
+                    .bg(colors::settings_control())
+                    .border_color(colors::settings_control())
+                    .text_color(colors::settings_control_foreground()),
+            )
+            .into_any_element()
+    }
+
     fn render_select(
         &self,
         item: &'static SettingItem,

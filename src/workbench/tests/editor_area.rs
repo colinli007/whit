@@ -18,7 +18,7 @@ impl Harness {
         cx.run_until_parked();
     }
 
-    fn shows(&self, id: impl Into<ElementId>, cx: &mut TestAppContext) -> bool {
+    pub(super) fn shows(&self, id: impl Into<ElementId>, cx: &mut TestAppContext) -> bool {
         let id = id.into();
         self.update(cx, |window, cx| {
             window.render_frame(cx);

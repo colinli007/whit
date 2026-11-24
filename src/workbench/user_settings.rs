@@ -169,6 +169,30 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let editor = self.show_settings_editor(window, cx);
+        editor.update(cx, |editor, cx| editor.focus_search(window, cx));
+    }
+
+    /// The settings page with `query` in its search box, as VS Code's
+    /// `workbench.action.openSettings` with a query (the blame hover's gear).
+    pub(super) fn open_settings_with_query(
+        &mut self,
+        query: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let editor = self.show_settings_editor(window, cx);
+        editor.update(cx, |editor, cx| {
+            editor.set_query(query.to_owned(), window, cx);
+            editor.focus_search(window, cx);
+        });
+    }
+
+    fn show_settings_editor(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<SettingsEditor> {
         let editor = match &self.editors.settings {
             Some(open) => open.editor.clone(),
             None => {
@@ -190,7 +214,7 @@ impl Workbench {
             }
         };
         self.open_tab(TabKey::Settings, false, window, cx);
-        editor.update(cx, |editor, cx| editor.focus_search(window, cx));
+        editor
     }
 
     /// Opens `settings.json` in a file tab for good.

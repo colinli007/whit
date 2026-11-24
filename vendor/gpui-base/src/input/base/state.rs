@@ -5,7 +5,7 @@
 //! https://github.com/zed-industries/zed/blob/main/crates/gpui/examples/input.rs
 use gpui::TextAlign;
 use gpui::{
-    Action, App, AppContext, Bounds, ClipboardItem, Context, Edges, Entity, EntityInputHandler,
+    Action, AnyElement, App, AppContext, Bounds, ClipboardItem, Context, Edges, Entity, EntityInputHandler,
     EventEmitter, FocusHandle, Focusable, Hsla, InteractiveElement as _, IntoElement, KeyBinding,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _, Pixels, Point,
     Render, ScrollEvent, ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _,
@@ -24,6 +24,7 @@ use unicode_segmentation::*;
 
 use super::{
     DiagnosticSet, DisplayMap, FoldPlaceholderRenderer, InputContextMenuCapabilities,
+    LineEndRenderer,
     InputEditorStyle, InputHighlighterFactory, MASK_CHAR, MaskPattern, NativeMenu, NumberStep,
     WrappingIndent,
     blink_cursor::BlinkCursor,
@@ -556,6 +557,7 @@ pub struct InputBaseState<M: InputModeKind> {
     /// freeze in a different place.
     projected_editor_style: InputEditorStyle,
     pub(super) fold_placeholder_renderer: Option<FoldPlaceholderRenderer>,
+    pub(super) line_end_renderer: Option<LineEndRenderer>,
     pub(super) fold_background: Option<Hsla>,
     accessibility: Option<InputAccessibility>,
     /// What paints in place of Base's editor scrollbar, when a consumer
@@ -1046,6 +1048,7 @@ impl<M: InputModeKind> InputBaseState<M> {
             editor_style: InputEditorStyle::default(),
             projected_editor_style: InputEditorStyle::default(),
             fold_placeholder_renderer: None,
+            line_end_renderer: None,
             fold_background: None,
             accessibility: None,
             scrollbar_renderer: None,
@@ -1152,6 +1155,18 @@ impl<M: InputModeKind> InputBaseState<M> {
         cx: &mut Context<Self>,
     ) {
         self.fold_placeholder_renderer = renderer;
+        cx.notify();
+    }
+
+    /// Draws what `renderer` returns for a buffer line right after its text,
+    /// for each visible line that is not folded, as VS Code's `after`
+    /// decorations do. It is asked again on every draw.
+    pub fn set_line_end_renderer(
+        &mut self,
+        renderer: impl Fn(usize, &mut Window, &mut App) -> Option<AnyElement> + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        self.line_end_renderer = Some(Rc::new(renderer));
         cx.notify();
     }
 
@@ -3573,6 +3588,17 @@ impl<M: InputModeKind> InputBaseState<M> {
         }
 
         self.selections.active().cursor_offset()
+    }
+
+    /// The byte offset of every cursor, one per selection, in document order.
+    pub fn cursor_offsets(&self) -> Vec<usize> {
+        if let Some(ime_marked_range) = &self.ime_marked_range {
+            return vec![ime_marked_range.end];
+        }
+        self.selections
+            .iter()
+            .map(|selection| selection.cursor_offset())
+            .collect()
     }
 
     /// Returns the active selection.

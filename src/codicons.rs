@@ -20,6 +20,8 @@ pub(crate) struct CodiconAssets;
 /// A codicon, named as VS Code names it.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Codicon {
+    /// Who wrote a commit, in the blame hover.
+    Account,
     Add,
     ArrowDown,
     ArrowUp,
@@ -30,7 +32,11 @@ pub(crate) enum Codicon {
     Cloud,
     CloudUpload,
     CollapseAll,
+    /// The blame hover's copy of the hash.
+    Copy,
     DebugDisconnect,
+    /// The commit tab, VS Code's multi-diff editor.
+    DiffMultiple,
     Discard,
     Ellipsis,
     Files,
@@ -38,7 +44,11 @@ pub(crate) enum Codicon {
     FolderOpened,
     Gear,
     GitBranch,
+    /// Blame's commit, in the status bar and the hover.
+    GitCommit,
     GoToFile,
+    /// When a commit was made, in the blame hover.
+    History,
     Refresh,
     Remove,
     /// The settings editor's tab.
@@ -57,6 +67,7 @@ pub(crate) enum Codicon {
 impl Codicon {
     fn name(self) -> &'static str {
         match self {
+            Self::Account => "account",
             Self::Add => "add",
             Self::ArrowDown => "arrow-down",
             Self::ArrowUp => "arrow-up",
@@ -67,7 +78,9 @@ impl Codicon {
             Self::Cloud => "cloud",
             Self::CloudUpload => "cloud-upload",
             Self::CollapseAll => "collapse-all",
+            Self::Copy => "copy",
             Self::DebugDisconnect => "debug-disconnect",
+            Self::DiffMultiple => "diff-multiple",
             Self::Discard => "discard",
             Self::Ellipsis => "ellipsis",
             Self::Files => "files",
@@ -75,7 +88,9 @@ impl Codicon {
             Self::FolderOpened => "folder-opened",
             Self::Gear => "gear",
             Self::GitBranch => "git-branch",
+            Self::GitCommit => "git-commit",
             Self::GoToFile => "go-to-file",
+            Self::History => "history",
             Self::Refresh => "refresh",
             Self::Remove => "remove",
             Self::Settings => "settings",
@@ -147,6 +162,7 @@ mod tests {
     fn every_codicon_is_bundled() {
         use Codicon::*;
         let named = [
+            Account,
             Add,
             ArrowDown,
             ArrowUp,
@@ -157,7 +173,9 @@ mod tests {
             Cloud,
             CloudUpload,
             CollapseAll,
+            Copy,
             DebugDisconnect,
+            DiffMultiple,
             Discard,
             Ellipsis,
             Files,
@@ -165,7 +183,9 @@ mod tests {
             FolderOpened,
             Gear,
             GitBranch,
+            GitCommit,
             GoToFile,
+            History,
             Refresh,
             Remove,
             Settings,

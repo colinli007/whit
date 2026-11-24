@@ -1,3 +1,4 @@
+// Modified by Whit; its patches/ folder holds the changes.
 use crate::input::{DisplayMap, FoldRange, InputExtras as _, InputModeKind, OverviewRulerLane};
 use gpui::Corners;
 use gpui::Half;
@@ -738,6 +739,47 @@ fn empty_bottom_height(
 struct FoldedLines {
     backgrounds: Vec<PaintQuad>,
     placeholders: Vec<AnyElement>,
+}
+
+/// Where a visible line is: its buffer line, the top of its first row, how
+/// many rows it wraps to, and where its text ends.
+struct LineEnd {
+    buffer_line: usize,
+    top: Pixels,
+    rows: usize,
+    end: Pixels,
+}
+
+/// The end of every visible line. Rows below `ghost_rows.0` move down by the
+/// inline completion's ghost lines, `ghost_rows.1` tall, as the text does.
+fn line_ends(
+    last_layout: &LastLayout,
+    ghost_rows: Option<(usize, Pixels)>,
+) -> impl Iterator<Item = LineEnd> + '_ {
+    let line_height = last_layout.line_height;
+    let mut offset_y = last_layout.visible_top;
+    last_layout
+        .lines
+        .iter()
+        .zip(last_layout.visible_buffer_lines.iter())
+        .filter_map(move |(line, &buffer_line)| {
+            let rows = line.wrapped_lines.len();
+            let top = offset_y;
+            offset_y += rows * line_height;
+            if let Some((row, height)) = ghost_rows
+                && row == buffer_line
+            {
+                offset_y += height;
+            }
+            let last = line.wrapped_lines.last()?;
+            let indent = if rows > 1 { line.wrap_indent } else { px(0.) };
+            Some(LineEnd {
+                buffer_line,
+                top,
+                rows,
+                end: last_layout.alignment_offset(line.longest_width) + indent + last.width,
+            })
+        })
 }
 
 /// Layout information for fold icons.
@@ -1887,31 +1929,9 @@ impl<M: InputModeKind> TextElement<M> {
                 return folded_lines;
             }
 
-            // Each folded line on screen, the top of its first row, how many
-            // rows it wraps to, and where its text ends.
-            let mut folded = Vec::new();
-            let mut offset_y = last_layout.visible_top;
-            for (line, &buffer_line) in last_layout
-                .lines
-                .iter()
-                .zip(last_layout.visible_buffer_lines.iter())
-            {
-                let rows = line.wrapped_lines.len();
-                if state.display_map.is_folded_at(buffer_line)
-                    && let Some(last) = line.wrapped_lines.last()
-                {
-                    let indent = if rows > 1 { line.wrap_indent } else { px(0.) };
-                    let end =
-                        last_layout.alignment_offset(line.longest_width) + indent + last.width;
-                    folded.push((buffer_line, offset_y, rows, end));
-                }
-                offset_y += rows * line_height;
-                if let Some((row, height)) = ghost_rows
-                    && row == buffer_line
-                {
-                    offset_y += height;
-                }
-            }
+            let folded: Vec<LineEnd> = line_ends(last_layout, ghost_rows)
+                .filter(|end| state.display_map.is_folded_at(end.buffer_line))
+                .collect();
             (
                 state.fold_background,
                 state.fold_placeholder_renderer.clone(),
@@ -1920,7 +1940,13 @@ impl<M: InputModeKind> TextElement<M> {
         };
 
         let origin = bounds.origin + point(last_layout.line_number_width, px(0.));
-        for (buffer_line, top, rows, end) in folded {
+        for LineEnd {
+            buffer_line,
+            top,
+            rows,
+            end,
+        } in folded
+        {
             if let Some(color) = background {
                 let bounds = Bounds::new(
                     point(original_x, bounds.origin.y + top),
@@ -1962,6 +1988,60 @@ impl<M: InputModeKind> TextElement<M> {
             folded_lines.placeholders.push(placeholder);
         }
         folded_lines
+    }
+
+    /// What `set_line_end_renderer` draws right after the text of each visible
+    /// line that is not folded (a folded line shows its placeholder there),
+    /// as VS Code's `after` decorations and Zed's inline blame
+    /// (`crates/editor/src/element.rs`) do; this is a rewrite. The element is
+    /// laid out on its own: it takes no room from the text, and the pointer
+    /// passes through it to the text unless it handles the event itself.
+    fn layout_line_ends(
+        &self,
+        bounds: &Bounds<Pixels>,
+        last_layout: &LastLayout,
+        ghost_rows: Option<(usize, Pixels)>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Vec<AnyElement> {
+        let line_height = last_layout.line_height;
+        let (render, ends) = {
+            let state = self.state.read(cx);
+            let Some(render) = state.line_end_renderer.clone() else {
+                return Vec::new();
+            };
+            let ends: Vec<LineEnd> = line_ends(last_layout, ghost_rows)
+                .filter(|end| !state.display_map.is_folded_at(end.buffer_line))
+                .collect();
+            (render, ends)
+        };
+        let origin = bounds.origin + point(last_layout.line_number_width, px(0.));
+        let mut elements = Vec::new();
+        for LineEnd {
+            buffer_line,
+            top,
+            rows,
+            end,
+        } in ends
+        {
+            let Some(element) = render(buffer_line, window, cx) else {
+                continue;
+            };
+            let mut element = gpui::div()
+                .h(line_height)
+                .flex()
+                .items_center()
+                .child(element)
+                .into_any_element();
+            element.prepaint_as_root(
+                origin + point(end, top + (rows - 1) * line_height),
+                size(gpui::AvailableSpace::MinContent, line_height.into()),
+                window,
+                cx,
+            );
+            elements.push(element);
+        }
+        elements
     }
 
     /// Paint fold icons using prepaint hitboxes.
@@ -2926,6 +3006,7 @@ pub(super) struct PrepaintState {
     /// Fold icon layout data
     fold_icon_layout: FoldIconLayout,
     folded_lines: FoldedLines,
+    line_ends: Vec<AnyElement>,
     // Inline completion rendering data
     /// Shaped ghost lines to paint after cursor row (completion lines 2+)
     ghost_lines: Vec<ShapedLine>,
@@ -3652,6 +3733,13 @@ impl<M: InputModeKind> Element for TextElement<M> {
             window,
             cx,
         );
+        let line_ends = self.layout_line_ends(
+            &bounds,
+            &last_layout,
+            current_row.map(|row| (row, ghost_lines_height)),
+            window,
+            cx,
+        );
         let ghost_rows = current_row.filter(|_| !ghost_lines.is_empty()).map(|row| {
             let display_map = &self.state.read(cx).display_map;
             let rows = display_map
@@ -3772,6 +3860,7 @@ impl<M: InputModeKind> Element for TextElement<M> {
             indent_guides_path,
             fold_icon_layout,
             folded_lines,
+            line_ends,
             ghost_first_line,
             ghost_lines,
             ghost_lines_height,
@@ -4025,6 +4114,9 @@ impl<M: InputModeKind> Element for TextElement<M> {
         }
         for placeholder in &mut prepaint.folded_lines.placeholders {
             placeholder.paint(window, cx);
+        }
+        for element in &mut prepaint.line_ends {
+            element.paint(window, cx);
         }
 
         // Paint blinking cursors (shared blink state for all carets)

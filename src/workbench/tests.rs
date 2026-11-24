@@ -1,7 +1,9 @@
 use super::*;
 
 mod activity_bar;
+mod blame;
 mod branches;
+mod commit_tab;
 mod editor_area;
 mod explorer;
 mod file_buffer;
