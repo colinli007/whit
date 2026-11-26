@@ -1,3 +1,4 @@
+// Modified by Whit; its patches/ folder holds the changes.
 use super::{DiffFile, DiffParseOptions, DiffSide};
 
 #[test]
@@ -285,4 +286,40 @@ fn empty_truncated_hunks_preserve_order_on_both_sides() {
     .unwrap();
     assert!(files[0].is_truncated());
     assert_eq!(files[0].line_number(DiffSide::Original, 0), 20);
+}
+
+/// A comparison of trimmed lines shown with the lines as they are.
+#[test]
+fn a_patch_of_altered_copies_shows_the_sources_as_they_are() {
+    let original = "fn a() {\n  x\n}\n";
+    let modified = "fn a() {\n    x\n    y\n}\n";
+    // `git diff` of the two with every line trimmed.
+    let patch = "--- a/a.rs\n+++ b/a.rs\n@@ -1,3 +1,4 @@\n fn a() {\n x\n+y\n }\n";
+    let file = DiffFile::parse_with_sources(patch, original, modified).unwrap();
+    let text = |side: DiffSide| -> Vec<(usize, String)> {
+        file.lines(side)
+            .iter()
+            .map(|line| (line.line_number(), line.text().to_string()))
+            .collect()
+    };
+    // Each side its own indentation, though the patch says `x` is unchanged.
+    assert_eq!(
+        text(DiffSide::Original),
+        [(1, "fn a() {".into()), (2, "  x".into()), (3, "}".into())]
+    );
+    assert_eq!(
+        text(DiffSide::Modified),
+        [
+            (1, "fn a() {".into()),
+            (2, "    x".into()),
+            (3, "    y".into()),
+            (4, "}".into())
+        ]
+    );
+    assert_eq!((file.additions(), file.deletions()), (1, 0));
+    assert_eq!(file.path().as_ref(), "a.rs");
+
+    // The patch does not cover the sources' lines: an error, not a guess.
+    assert!(DiffFile::parse_with_sources(patch, original, "fn a() {\n}\n").is_err());
+    assert!(DiffFile::parse_with_sources("", original, modified).is_err());
 }

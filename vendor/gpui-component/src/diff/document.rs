@@ -1,3 +1,4 @@
+// Modified by Whit; its patches/ folder holds the changes.
 use std::{ops::Range, sync::Arc};
 
 use gpui::SharedString;
@@ -413,6 +414,65 @@ impl DiffFile {
         super::parser::parse(patch, options)
     }
 
+    /// Parses a one-file patch made from altered copies of two sources, and
+    /// shows the sources as they are: the patch gives the hunks and which
+    /// lines pair, each line's text comes from its source by line number.
+    /// This is how a comparison that ignores something, such as VS Code's
+    /// `ignoreTrimWhitespace` comparing lines trimmed, still shows each side
+    /// its own text. Errors unless the patch has one file whose lines are
+    /// all of each source's lines.
+    pub fn parse_with_sources(
+        patch: &str,
+        original: &str,
+        modified: &str,
+    ) -> Result<Self, DiffParseError> {
+        let mut files = Self::parse(patch)?;
+        if files.len() != 1 {
+            return Err(DiffParseError::new(1, "expected a patch of one file"));
+        }
+        let file = files.remove(0);
+        let side = |side: DiffSide, text: &str| -> Result<FileSide, DiffParseError> {
+            let mismatch = || DiffParseError::new(1, "the patch's lines are not the source's");
+            let mut starts: Vec<usize> = text
+                .split_inclusive('\n')
+                .scan(0, |start, line| {
+                    let this = *start;
+                    *start += line.len();
+                    Some(this)
+                })
+                .collect();
+            let count = starts.len();
+            starts.push(text.len());
+            if file.lines_count(side) != count {
+                return Err(mismatch());
+            }
+            let lines = file
+                .lines(side)
+                .iter()
+                .map(|line| {
+                    let number = line.line_number;
+                    let start = *starts.get(number.checked_sub(1)?)?;
+                    Some((number, start..*starts.get(number)?))
+                })
+                .collect::<Option<Vec<_>>>()
+                .ok_or_else(mismatch)?;
+            Ok(FileSide::new(file.side_path(side).cloned(), text.to_owned(), lines))
+        };
+        let assembled = Self::new(
+            file.status(),
+            side(DiffSide::Original, original)?,
+            side(DiffSide::Modified, modified)?,
+            file.pairs().to_vec(),
+            file.hunks().to_vec(),
+            file.extended_headers().to_vec(),
+            file.is_binary(),
+        );
+        Ok(Self {
+            language: file.language.clone(),
+            ..assembled
+        })
+    }
+
     /// Assembles a parsed file, pairing counterpart lines and deriving its
     /// display path, change counts and line-number width.
     pub(crate) fn new(
@@ -467,6 +527,11 @@ impl DiffFile {
             }),
             language: None,
         }
+    }
+
+    /// Whether `other` is this very file, not a copy parsed again.
+    pub(crate) fn same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner) && self.language == other.language
     }
 
     /// Overrides the syntax language detected from the path, using a
@@ -611,7 +676,9 @@ impl DiffFile {
     pub(crate) fn lines(&self, side: DiffSide) -> &[SourceLine] {
         &self.side(side).lines
     }
-    pub(crate) fn source(&self, side: DiffSide) -> &str {
+    /// The text of `side` the patch supplies, its lines one after another:
+    /// the whole file for a patch with all its context.
+    pub fn source(&self, side: DiffSide) -> &str {
         &self.side(side).source
     }
 }

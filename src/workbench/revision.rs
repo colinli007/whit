@@ -5,7 +5,10 @@
 //! the image preview.
 use std::path::PathBuf;
 
-use gpui_kit::component::{diff::detected_language, input::EditorState};
+use gpui_kit::component::{
+    diff::{DiffRevealPosition, DiffTextPosition, detected_language},
+    input::EditorState,
+};
 use gpui_kit::*;
 
 use super::{
@@ -66,6 +69,31 @@ impl RevisionView {
     /// The editor, while the content is text.
     pub(crate) fn editor(&self) -> Option<&Entity<EditorState>> {
         matches!(self.content, Content::Text(_)).then_some(&self.editor)
+    }
+
+    /// Its selection and first visible line, for opening the file there.
+    pub(crate) fn reveal_position(&self, cx: &App) -> Option<DiffRevealPosition> {
+        let editor = self.editor()?.read(cx);
+        let text = editor.value();
+        let at = |offset: usize| {
+            let before = &text[..offset.min(text.len())];
+            let line_start = before.rfind('\n').map_or(0, |end| end + 1);
+            DiffTextPosition {
+                line: before.matches('\n').count() + 1,
+                offset: before.len() - line_start,
+            }
+        };
+        let range = editor.selected_range();
+        let first_visible_line = match editor.line_height() {
+            Some(height) if height > px(0.) => {
+                (-editor.scroll_offset().y / height).floor() as usize + 1
+            }
+            _ => 1,
+        };
+        Some(DiffRevealPosition {
+            selection: (at(range.start), at(range.end)),
+            first_visible_line,
+        })
     }
 
     pub(crate) fn focus(&self, window: &mut Window, cx: &mut App) {

@@ -13,6 +13,7 @@ mod parser_tests;
 mod presentation;
 mod selection;
 mod state;
+mod view_state;
 
 pub use conflict::{DiffConflict, DiffConflictResolution};
 pub use decoration::{DiffDecoration, DiffGutterMarker};
@@ -20,7 +21,8 @@ pub use document::{DiffFile, DiffFileStatus, DiffLinePosition, DiffLineRange, Di
 pub use guides::DiffGuideColors;
 pub use parser::{DiffParseError, DiffParseOptions};
 pub use presentation::{DiffInlineUnit, detected_language};
-pub use state::{DiffEvent, DiffState};
+pub use state::{DiffEvent, DiffRevealPosition, DiffState, DiffTextPosition};
+pub use view_state::{DiffView, DiffViewState};
 
 use std::{collections::HashMap, rc::Rc, sync::Arc};
 
@@ -578,7 +580,7 @@ fn render_diff(
     } else {
         px(0.)
     };
-    let mode = state.mode();
+    let mode = state.effective_mode();
     let soft_wrap = props.soft_wrap;
     let marker_lane = !props.gutter_markers.is_empty() && props.gutter_marker_content.is_some();
     let lane_width = if marker_lane { row_height } else { px(0.) };
@@ -655,6 +657,7 @@ fn render_diff(
             state.ruler_drag().clone(),
         )
     });
+    let overview_ruler = ruler.is_some();
     let code = Rc::new(CodePresentation {
         files: state.files().to_vec(),
         presentations: state.presentations().to_vec(),
@@ -860,8 +863,8 @@ fn render_diff(
             gpui::canvas(
                 {
                     let state = cx.entity();
-                    move |bounds, _, cx| {
-                        state.update(cx, |state, cx| {
+                    move |bounds, window, cx| {
+                        let changed = state.update(cx, |state, cx| {
                             // Runs after the list's prepaint, which drops
                             // every row height when its width changes.
                             let rehinted = state.keep_row_height_hint();
@@ -872,10 +875,29 @@ fn render_diff(
                             } else {
                                 state.geometry().borrow().painted_width()
                             };
-                            if state.record_paint(bounds.size, painted) || rehinted {
+                            // VS Code compares the diff editor's width, its
+                            // overview ruler included.
+                            let ruler = if overview_ruler {
+                                overview::RULER_WIDTH
+                            } else {
+                                px(0.)
+                            };
+                            let reshaped = state.record_width(bounds.size.width + ruler);
+                            let changed =
+                                state.record_paint(bounds.size, painted) || rehinted || reshaped;
+                            if changed {
                                 cx.notify();
                             }
+                            changed
                         });
+                        // A notify while drawing is dropped (`invalidate_view`
+                        // in a draw phase), and a scroll set now, such as a
+                        // change centered once the viewport has a height,
+                        // shows only in another frame: ask for one.
+                        if changed {
+                            let state = state.clone();
+                            window.on_next_frame(move |_, cx| state.update(cx, |_, cx| cx.notify()));
+                        }
                     }
                 },
                 |_, _, _, _| {},
@@ -2015,7 +2037,9 @@ fn code_line(
                     )
                     .to_string(),
                 )
-                .when(code.guide_colors.is_some(), |this| {
+                // The press moves this side's cursor, which the guides and
+                // change navigation follow.
+                .map(|this| {
                     let state = code.state.clone();
                     let geometry = code.geometry.clone();
                     let space_width = code.space_width;
@@ -2176,6 +2200,8 @@ mod header_tests;
 #[cfg(test)]
 mod newline_tests;
 #[cfg(test)]
+mod navigation_tests;
+#[cfg(test)]
 mod review_tests;
 #[cfg(test)]
 mod scroll_tests;
@@ -2183,3 +2209,5 @@ mod scroll_tests;
 mod selection_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod view_state_tests;

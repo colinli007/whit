@@ -94,6 +94,11 @@ pub mod colors {
     pub fn input_background() -> Hsla {
         rgb(0x3C3C3C).into()
     }
+    /// `actionBar.toggledBackground`: `inputOption.activeBackground`, which
+    /// is `focusBorder` at 40%, behind a title bar toggle that is on.
+    pub fn action_bar_toggled_background() -> Hsla {
+        rgba(0x3655B566).into()
+    }
     /// `icon.foreground`, VS Code's dark default, which Monokai Dimmed
     /// keeps: the color of every action bar icon.
     pub fn icon_foreground() -> Hsla {

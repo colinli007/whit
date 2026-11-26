@@ -25,7 +25,7 @@ pub use branches::{
 };
 pub use read::{
     BranchStatus, ChangeGroup, ChangedFile, Head, InProgress, Remote, Snapshot, StatusLetter,
-    head_commit, load_snapshot, remotes, unchanged,
+    head_commit, load_snapshot, remotes, trimmed, unchanged,
 };
 pub use refs::{RefKind, Reference, list_references, sanitize_branch_name};
 pub use write::{

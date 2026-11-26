@@ -837,7 +837,7 @@ impl Workbench {
                     cx.stop_propagation();
                     for target in this.scm_targets(&row) {
                         if target.letter != StatusLetter::Deleted {
-                            this.open_changed_file(target.file.path(), window, cx)
+                            this.open_changed_file(target.file.path(), super::OpenFrom::ScmRow, window, cx)
                         }
                     }
                 }))

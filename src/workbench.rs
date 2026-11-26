@@ -41,7 +41,7 @@ use futures_channel::oneshot;
 use gpui_kit::component::{
     ActiveTheme as _, WindowExt as _,
     button::Button,
-    diff::{DiffMode, DiffState},
+    diff::{DiffFile, DiffMode, DiffRevealPosition, DiffState, DiffView, DiffViewState},
     input::TextareaState,
     notification::Notification,
     h_flex,
@@ -112,6 +112,15 @@ pub struct Workbench {
     _recent_observation: Subscription,
 }
 
+/// Where 「打开文件」 was asked from, which decides where the keyboard goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OpenFrom {
+    /// A row of the changes list, its button or its menu.
+    ScmRow,
+    /// A diff or revision tab's title bar.
+    TitleBar,
+}
+
 /// The view the side bar shows, picked in the activity bar.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SideView {
@@ -129,11 +138,9 @@ struct Repository {
     /// The git colors of the explorer, from the latest snapshot.
     decorations: Decorations,
     /// Holds the file of one diff tab at a time, the active one's or the
-    /// last one shown; every diff tab shares it.
+    /// last one shown; every diff tab and commit tab shares it, as VS Code's
+    /// editor group has one diff editor that changes input.
     diff: Entity<DiffState>,
-    /// The patch in `diff` now. Putting the same patch in again would reset
-    /// its scroll position, expanded folds and selection.
-    shown_patch: Option<Arc<str>>,
     /// The versions of the image the active diff tab shows, or the last one
     /// shown, as `diff` holds one file.
     image_diff: Option<image_diff::ImageDiff>,
@@ -161,6 +168,9 @@ struct Repository {
     /// Replacing this task cancels a refresh still in flight, so only the
     /// latest refresh can ever update the view.
     refresh_task: Task<()>,
+    /// The trimmed comparison of a diff tab's patch being made, with the
+    /// tab and the patch.
+    trimming: Option<(TabKey, Arc<str>, Task<()>)>,
     /// The blames and commit details read so far.
     blame_store: Entity<BlameStore>,
     /// The blame of the active file tab, when it is a file git tracks.
@@ -203,6 +213,33 @@ struct Editors {
     commits: HashMap<SharedString, CommitView>,
     /// The stored version each revision tab shows, by its tab.
     revisions: HashMap<TabKey, Entity<RevisionView>>,
+    /// The diff or commit tab the repository's diff shows, with the patch
+    /// it shows it with.
+    diff_shown: Option<(TabKey, Arc<str>)>,
+    /// The view state of each diff and commit tab the diff left, with the
+    /// patch it was taken on. VS Code keeps one per input and drops it with
+    /// the input, so a tab closed and opened again starts fresh.
+    diff_views: HashMap<TabKey, (Arc<str>, DiffViewState)>,
+    /// With `diffEditor.ignoreTrimWhitespace` on, each diff tab's file
+    /// compared trimmed, by the patch it was made from.
+    trimmed: HashMap<TabKey, Trimmed>,
+}
+
+/// A diff tab's patch compared with its lines trimmed.
+struct Trimmed {
+    /// The patch it was made from; another one makes it stale.
+    patch: Arc<str>,
+    /// The trimmed patch and file, `None` for a file without two text sides.
+    shown: Option<(Arc<str>, DiffFile)>,
+}
+
+/// What a diff tab shows with `diffEditor.ignoreTrimWhitespace`.
+enum TrimmedDiff {
+    /// The setting is off, or the tab is not a text diff tab.
+    Off,
+    Ready(Option<(Arc<str>, DiffFile)>),
+    /// Being made: what the tab shows stays until it is ready.
+    Pending,
 }
 
 /// A commit tab's commit, read once: a commit does not change.
@@ -256,14 +293,21 @@ impl Editors {
             TabKey::Settings => self.settings = None,
             TabKey::Commit { hash } => {
                 self.commits.remove(hash);
+                self.diff_views.remove(key);
             }
             TabKey::Revision { .. } => {
                 self.revisions.remove(key);
             }
-            TabKey::Diff { .. } => {}
+            TabKey::Diff { .. } => {
+                self.diff_views.remove(key);
+                self.trimmed.remove(key);
+            }
         }
         if self.hovered_tab.as_ref() == Some(key) {
             self.hovered_tab = None;
+        }
+        if self.diff_shown.as_ref().is_some_and(|(shown, _)| shown == key) {
+            self.diff_shown = None;
         }
     }
 
@@ -429,10 +473,35 @@ impl Repository {
             .is_some_and(|running| running.operation.is_remote())
     }
 
-    /// Puts the active diff tab's file in the diff unless its patch is there
-    /// already. A file tab leaves the diff as it is, so switching back to the
-    /// diff tab finds it where it was.
-    fn show_active_diff(&mut self, active: Option<&TabKey>, cx: &mut App) {
+    /// Lays the diff out as the `diffEditor.*` settings say. Each setter
+    /// returns at once when its value is the same.
+    fn apply_diff_settings(&self, cx: &mut App) {
+        let values = SettingsStore::global(cx).values().clone();
+        self.diff.update(cx, |diff, cx| {
+            let mode = if values.diff_render_side_by_side {
+                DiffMode::Split
+            } else {
+                DiffMode::Unified
+            };
+            diff.set_mode(mode, cx);
+            // `renderSideBySideInlineBreakpoint`, at VS Code's default.
+            diff.set_inline_breakpoint(Some(px(900.)), cx);
+            diff.set_inline_when_narrow(values.diff_use_inline_view_when_space_is_limited, cx);
+            // `hideUnchangedRegions.contextLineCount`, at VS Code's default.
+            diff.set_context_lines(values.diff_hide_unchanged_regions.then_some(3), cx);
+        });
+    }
+
+    /// Shows the active diff tab's file in the diff; a file tab leaves the
+    /// diff as it is. The first time a tab shows, the diff goes to its first
+    /// change, VS Code's `revealFirstDiff`.
+    fn show_active_diff(
+        &mut self,
+        active: Option<&TabKey>,
+        trimmed: Option<(Arc<str>, DiffFile)>,
+        editors: &mut Editors,
+        cx: &mut App,
+    ) {
         if matches!(
             active,
             Some(
@@ -441,32 +510,79 @@ impl Repository {
         ) {
             return;
         }
-        let active = self.diff_of(active);
-        let patch = active.map(|changed| changed.patch.clone());
-        if patch == self.shown_patch {
-            return;
-        }
-        let files: Vec<_> = active
-            .map(|changed| changed.file.clone())
-            .into_iter()
-            .collect();
-        self.diff.update(cx, |diff, cx| diff.set_files(files, cx));
-        self.shown_patch = patch;
-    }
-
-    /// Puts a commit's files in the diff, unless they are there already,
-    /// and scrolls to the file it was opened for.
-    fn show_commit(&mut self, view: &mut CommitView, cx: &mut App) {
-        let Some(Ok(commit)) = &view.patch else {
+        let shown = active.and_then(|key| Some((key.clone(), self.diff_of(Some(key))?.clone())));
+        let Some((key, changed)) = shown else {
+            self.leave_diff(editors, cx);
+            self.diff
+                .update(cx, |diff, cx| diff.show(Vec::new(), DiffView::Fresh, cx));
             return;
         };
-        if self.shown_patch.as_ref() != Some(&commit.patch) {
-            let files = commit.files.clone();
-            self.diff.update(cx, |diff, cx| diff.set_files(files, cx));
-            self.shown_patch = Some(commit.patch.clone());
+        let (patch, file) = trimmed.unwrap_or_else(|| (changed.patch.clone(), changed.file.clone()));
+        let fresh = self.show_in_diff(key, &patch, || vec![file], editors, cx);
+        if fresh {
+            self.diff.update(cx, |diff, cx| diff.go_to_first_change(cx));
         }
-        if let Some(path) = view.reveal.take() {
+    }
+
+    /// Shows a commit tab's files in the diff, and scrolls to the file it
+    /// was opened for (`commit-diff`), on its first showing and whenever it
+    /// is asked for another file.
+    fn show_commit(&mut self, hash: &SharedString, editors: &mut Editors, cx: &mut App) {
+        let Some(Ok(commit)) = editors.commits.get(hash).and_then(|view| view.patch.clone()) else {
+            return;
+        };
+        let key = TabKey::Commit { hash: hash.clone() };
+        self.show_in_diff(key, &commit.patch, || commit.files.clone(), editors, cx);
+        if let Some(path) = editors.commits.get_mut(hash).and_then(|view| view.reveal.take()) {
             self.diff.update(cx, |diff, cx| diff.scroll_to_file(&path, cx));
+        }
+    }
+
+    /// Shows `patch`, the content of the tab `key`, as VS Code's diff editor
+    /// takes a new input: the tab left keeps its view state while it stays
+    /// open, a tab shown before gets its own back, moved with the text if
+    /// its patch changed meanwhile, and the same tab with a new patch updates
+    /// in place. Returns whether the tab starts fresh.
+    fn show_in_diff(
+        &mut self,
+        key: TabKey,
+        patch: &Arc<str>,
+        files: impl FnOnce() -> Vec<DiffFile>,
+        editors: &mut Editors,
+        cx: &mut App,
+    ) -> bool {
+        if let Some((shown, shown_patch)) = &editors.diff_shown
+            && *shown == key
+        {
+            if shown_patch != patch {
+                let saved = self.diff.read(cx).view_state(cx);
+                self.diff
+                    .update(cx, |diff, cx| diff.show(files(), DiffView::Restore(saved), cx));
+                editors.diff_shown = Some((key, patch.clone()));
+            }
+            return false;
+        }
+        self.leave_diff(editors, cx);
+        let (files, view) = match editors.diff_views.remove(&key) {
+            // The files it was taken with restore it exactly.
+            Some((saved_patch, saved)) if saved_patch == *patch => {
+                (saved.files().to_vec(), DiffView::Restore(saved))
+            }
+            Some((_, saved)) => (files(), DiffView::Restore(saved)),
+            None => (files(), DiffView::Fresh),
+        };
+        let fresh = matches!(view, DiffView::Fresh);
+        self.diff.update(cx, |diff, cx| diff.show(files, view, cx));
+        editors.diff_shown = Some((key, patch.clone()));
+        fresh
+    }
+
+    /// Keeps the view state of the tab the diff shows before the diff shows
+    /// something else; a closed tab is no longer the one shown.
+    fn leave_diff(&self, editors: &mut Editors, cx: &App) {
+        if let Some((shown, patch)) = editors.diff_shown.take() {
+            let saved = self.diff.read(cx).view_state(cx);
+            editors.diff_views.insert(shown, (patch, saved));
         }
     }
 }
@@ -643,6 +759,15 @@ impl Workbench {
                             .update(cx, |store, cx| store.set_head(head, cx));
                     }
                     this.sync_blame(cx);
+                    if let Some(repository) = &this.repository {
+                        repository.apply_diff_settings(cx);
+                    }
+                    // `diffEditor.ignoreTrimWhitespace` changes what diff
+                    // tabs show; the same content shows on unchanged.
+                    if !SettingsStore::global(cx).values().diff_ignore_trim_whitespace {
+                        this.editors.trimmed.clear();
+                    }
+                    this.show_active_tab(cx);
                     cx.notify();
                 },
             ),
@@ -916,9 +1041,14 @@ impl Workbench {
         window.set_window_title(&folder_name(&root));
         cx.update_global::<RecentFolders, _>(|recent, _| recent.record(&root));
         let diff = cx.new(|cx| {
+            // VS Code's `hideUnchangedRegions` folds no region shorter
+            // than 3 lines (`minimumLineCount`) and reveals 20 lines a click
+            // (`revealLineCount`).
             DiffState::new(Vec::new(), cx)
                 .with_mode(DiffMode::Split)
                 .with_context_lines(None)
+                .with_min_collapsed_lines(3)
+                .with_expansion_lines(20)
         });
         let message = cx.new(|cx| {
             TextareaState::new(window, cx)
@@ -936,7 +1066,6 @@ impl Workbench {
             explorer_collapsed: false,
             decorations: Decorations::default(),
             diff,
-            shown_patch: None,
             image_diff: None,
             unchanged: HashMap::new(),
             message,
@@ -950,11 +1079,15 @@ impl Workbench {
             commit_editor: None,
             history_browse: None,
             refresh_task: Task::ready(()),
+            trimming: None,
             blame_store,
             blame: None,
             _watching: watching,
             _diff_observation: diff_observation,
         });
+        if let Some(repository) = &self.repository {
+            repository.apply_diff_settings(cx);
+        }
         self.open_error = None;
         // Files that were outside the old repository may be inside this one.
         self.follow_outside_files(window, cx);
@@ -1121,19 +1254,86 @@ impl Workbench {
                 repository.reveal_row_of(active);
             }
         }
+        let trimmed = self.trimmed_diff(cx);
         if let Some(repository) = self.repository.as_mut() {
-            match self.editors.group.active() {
-                Some(TabKey::Commit { hash }) => {
-                    if let Some(view) = self.editors.commits.get_mut(hash) {
-                        repository.show_commit(view, cx);
-                    }
+            let shown = self.editors.diff_shown.as_ref().map(|(key, _)| key);
+            match (&active, trimmed) {
+                (Some(TabKey::Commit { hash }), _) => {
+                    repository.show_commit(hash, &mut self.editors, cx)
                 }
-                active => repository.show_active_diff(active, cx),
+                // Until its trimmed comparison is ready, a tab showing keeps
+                // what it shows, as VS Code waits for the diff to compute.
+                (active, TrimmedDiff::Pending) if active.as_ref() == shown => {}
+                (active, TrimmedDiff::Ready(trimmed)) => {
+                    repository.show_active_diff(active.as_ref(), trimmed, &mut self.editors, cx)
+                }
+                (active, TrimmedDiff::Off | TrimmedDiff::Pending) => {
+                    repository.show_active_diff(active.as_ref(), None, &mut self.editors, cx)
+                }
             }
         }
         self.sync_image_diff(cx);
         self.editors.scroll_to_active();
         self.sync_blame(cx);
+    }
+
+    /// What the active diff tab shows with `diffEditor.ignoreTrimWhitespace`
+    /// on: its file compared trimmed, made in the background for that tab
+    /// alone and kept while its patch stays the same (`worktree-diff`
+    /// 「前导与尾随空白」).
+    fn trimmed_diff(&mut self, cx: &mut Context<Self>) -> TrimmedDiff {
+        if !SettingsStore::global(cx).values().diff_ignore_trim_whitespace {
+            return TrimmedDiff::Off;
+        }
+        let Some(key) = self.editors.group.active().cloned() else {
+            return TrimmedDiff::Off;
+        };
+        let Some(repository) = self.repository.as_mut() else {
+            return TrimmedDiff::Off;
+        };
+        let Some(changed) = repository.diff_of(Some(&key)).cloned() else {
+            return TrimmedDiff::Off;
+        };
+        if let Some(trimmed) = self.editors.trimmed.get(&key)
+            && trimmed.patch == changed.patch
+        {
+            return TrimmedDiff::Ready(trimmed.shown.clone());
+        }
+        if repository
+            .trimming
+            .as_ref()
+            .is_some_and(|(trimming, patch, _)| *trimming == key && *patch == changed.patch)
+        {
+            return TrimmedDiff::Pending;
+        }
+        let root = repository.root.clone();
+        let file = changed.file.clone();
+        let read = cx.background_spawn(async move { git::trimmed(&root, &file) });
+        let (tab, patch) = (key.clone(), changed.patch.clone());
+        let task = cx.spawn(async move |this, cx| {
+            let shown = match read.await {
+                Ok(shown) => shown.map(|(patch, file)| (Arc::from(patch), file)),
+                Err(error) => {
+                    log::warn!("cannot compare {tab:?} trimmed: {error}");
+                    None
+                }
+            };
+            let updated = this.update(cx, |this, cx| {
+                if let Some(repository) = this.repository.as_mut() {
+                    repository.trimming = None;
+                }
+                if this.editors.group.tabs().contains(&tab) {
+                    this.editors.trimmed.insert(tab, Trimmed { patch, shown });
+                }
+                this.show_active_tab(cx);
+                cx.notify();
+            });
+            if let Err(error) = updated {
+                log::warn!("view released before a trimmed comparison: {error:#}");
+            }
+        });
+        repository.trimming = Some((key, changed.patch, task));
+        TrimmedDiff::Pending
     }
 
     /// Follows the active tab with blame: made for a file git tracks, kept
@@ -1226,9 +1426,41 @@ impl Workbench {
 
     /// 「打开文件」 of a change: its file tab, `path` relative to the root,
     /// opened for good to edit what is on disk.
-    fn open_changed_file(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(key) = self.file_key(path) {
-            self.open_tab(key, false, window, cx)
+    /// 「打开文件」, git's `openFile`: the file at the place the active tab
+    /// shows it, when that tab shows the same file (`file-editor`「打开文件时
+    /// 带上位置」). Asked from the changes list, the keyboard stays there
+    /// (`preserveFocus`); from a title bar, the file takes it.
+    fn open_changed_file(&mut self, path: &str, from: OpenFrom, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(key) = self.file_key(path) else {
+            return;
+        };
+        let position = self.position_of(path, cx);
+        self.open_tab(key.clone(), false, window, cx);
+        if let TabKey::File(file) = &key
+            && let Some(open) = self.editors.buffers.get(file)
+        {
+            let buffer = open.buffer.clone();
+            if let Some(position) = position {
+                buffer.update(cx, |buffer, cx| buffer.reveal(position, cx));
+            }
+        }
+        if from == OpenFrom::ScmRow {
+            window.focus(&self.scm_list_focus, cx);
+        }
+    }
+
+    /// Where the active tab is in `path`, when it shows that file: the diff's
+    /// right side, or a stored version. The line numbers are its own, as VS
+    /// Code carries them over without mapping.
+    fn position_of(&self, path: &str, cx: &App) -> Option<DiffRevealPosition> {
+        match self.editors.group.active()? {
+            TabKey::Diff { path: shown, .. } if shown.as_ref() == path => {
+                self.repository.as_ref()?.diff.read(cx).reveal_position(cx)
+            }
+            TabKey::Revision { path: shown, .. } if shown.as_ref() == path => {
+                self.editors.active_revision()?.read(cx).reveal_position(cx)
+            }
+            _ => None,
         }
     }
 
@@ -2035,6 +2267,12 @@ impl Render for Workbench {
             .on_action(cx.listener(Self::clear_commit_message))
             .on_action(cx.listener(Self::show_previous_commit_message))
             .on_action(cx.listener(Self::show_next_commit_message))
+            .on_action(cx.listener(Self::go_to_next_change))
+            .on_action(cx.listener(Self::go_to_previous_change))
+            .on_action(cx.listener(Self::toggle_inline_view))
+            .on_action(cx.listener(Self::toggle_use_inline_view_when_space_is_limited))
+            .on_action(cx.listener(Self::stage_diff_file))
+            .on_action(cx.listener(Self::unstage_diff_file))
             .on_action(cx.listener(|this, _: &Commit, window, cx| {
                 this.commit(false, AfterCommit::Nothing, window, cx)
             }))

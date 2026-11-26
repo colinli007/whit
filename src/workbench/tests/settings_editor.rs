@@ -4,7 +4,7 @@ use gpui_kit::test::TestQueryExt as _;
 use super::*;
 
 impl Harness {
-    fn open_settings(&self, cx: &mut TestAppContext) {
+    pub(super) fn open_settings(&self, cx: &mut TestAppContext) {
         self.press("cmd-,", cx);
         cx.run_until_parked();
     }
@@ -26,7 +26,7 @@ impl Harness {
     }
 
     /// Clicks the open menu's item labeled `label`.
-    fn click_menu_item(&self, label: &str, cx: &mut TestAppContext) {
+    pub(super) fn click_menu_item(&self, label: &str, cx: &mut TestAppContext) {
         // Past the menu's opening, which runs on the simulated clock.
         cx.executor().advance_clock(Duration::from_secs(1));
         self.update(cx, |window, cx| {
@@ -137,10 +137,10 @@ async fn the_gear_opens_the_settings(cx: &mut TestAppContext) {
 async fn the_table_of_contents_follows_the_pick_and_the_width(cx: &mut TestAppContext) {
     let harness = open_window(None, cx);
     harness.open_settings(cx);
-    assert!(harness.is_selected("settings-toc-外观", cx));
+    assert!(harness.is_selected("settings-toc-差异编辑器", cx));
     harness.click("settings-toc-Git", cx);
     assert!(harness.is_selected("settings-toc-Git", cx));
-    assert!(!harness.is_selected("settings-toc-外观", cx));
+    assert!(!harness.is_selected("settings-toc-差异编辑器", cx));
 
     let window = VisualTestContext::from_window(harness.handle, cx);
     window.simulate_resize(size(px(650.), px(800.)));
@@ -287,11 +287,42 @@ async fn the_json_button_opens_and_if_need_be_makes_the_file(cx: &mut TestAppCon
     assert_eq!(harness.tabs(cx), [TabKey::Settings, key]);
 }
 
+/// `settings-editor`「目录顺序」: VS Code's `settingsLayout`, the diff editor
+/// under the text editor first.
 #[gpui_kit::test]
-async fn the_git_settings_are_listed_by_id(cx: &mut TestAppContext) {
+async fn the_table_of_contents_is_in_vs_code_s_order(cx: &mut TestAppContext) {
+    let harness = open_window(None, cx);
+    harness.open_settings(cx);
+    let labels = ["文本编辑器", "差异编辑器", "工作台", "外观", "扩展", "Git"];
+    let tops: Vec<Pixels> = harness.update(cx, |window, cx| {
+        window.render_frame(cx);
+        labels
+            .iter()
+            .map(|label| window.find(format!("settings-toc-{label}")).bounds().origin.y)
+            .collect()
+    });
+    assert!(tops.is_sorted() && tops.windows(2).all(|pair| pair[0] < pair[1]), "{tops:?}");
+    let first = harness.update(cx, |window, cx| {
+        window.render_frame(cx);
+        let heading = window.find("settings-heading-差异编辑器").bounds().origin.y;
+        let setting = window.find(setting("diffEditor.hideUnchangedRegions.enabled")).bounds().origin.y;
+        let appearance = window.find("settings-heading-外观").bounds().origin.y;
+        heading < setting && setting < appearance
+    });
+    assert!(first, "the diff editor's group comes first");
+}
+
+/// `settings-editor`「列表内容」: every setting in order, with its default.
+#[gpui_kit::test]
+async fn the_settings_are_listed_by_id(cx: &mut TestAppContext) {
     let harness = open_window(None, cx);
     harness.open_settings(cx);
     let ids = [
+        "diffEditor.hideUnchangedRegions.enabled",
+        "diffEditor.ignoreTrimWhitespace",
+        "diffEditor.renderSideBySide",
+        "diffEditor.useInlineViewWhenSpaceIsLimited",
+        "workbench.activityBar.location",
         "git.blame.editorDecoration.disableHover",
         "git.blame.editorDecoration.enabled",
         "git.blame.editorDecoration.template",
@@ -311,10 +342,17 @@ async fn the_git_settings_are_listed_by_id(cx: &mut TestAppContext) {
     assert!(tops.is_sorted(), "{tops:?}");
     // Checked: on by default, Whit's line-end blame included.
     for (id, checked) in [
+        ("diffEditor.hideUnchangedRegions.enabled", false),
+        ("diffEditor.ignoreTrimWhitespace", false),
+        ("diffEditor.renderSideBySide", true),
+        ("diffEditor.useInlineViewWhenSpaceIsLimited", true),
         ("git.blame.editorDecoration.enabled", true),
         ("git.blame.statusBarItem.enabled", true),
         ("git.blame.editorDecoration.disableHover", false),
         ("git.blame.ignoreWhitespace", false),
+        ("git.confirmSync", true),
+        ("git.suggestSmartCommit", true),
+        ("git.enableSmartCommit", false),
     ] {
         assert_eq!(
             harness.is_selected(format!("{}-control", setting(id)), cx),

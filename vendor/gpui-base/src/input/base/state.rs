@@ -538,6 +538,9 @@ pub struct InputBaseState<M: InputModeKind> {
     pub(super) overscroll: Overscroll,
     /// The deferred scroll offset to apply on next layout.
     pub(crate) deferred_scroll_offset: Option<Point<Pixels>>,
+    /// The buffer line to scroll to the top at the next layout, which knows
+    /// the line height.
+    pub(crate) deferred_first_line: Option<usize>,
     /// The size of the scrollable content.
     pub(crate) scroll_size: gpui::Size<Pixels>,
     pub(super) editor_scrollbar_snapshot: Cell<Option<EditorScrollbarSnapshot>>,
@@ -1042,6 +1045,7 @@ impl<M: InputModeKind> InputBaseState<M> {
             longest_line_width: Cell::new(None),
             editor_paddings: Edges::default(),
             deferred_scroll_offset: None,
+            deferred_first_line: None,
             placeholder: SharedString::default(),
             mask_pattern: MaskPattern::default(),
             mask_pattern_set: false,
@@ -3646,6 +3650,14 @@ impl<M: InputModeKind> InputBaseState<M> {
     /// The offset will be clamped to the valid range, and applied after the next layout.
     pub fn set_scroll_offset(&mut self, offset: gpui::Point<gpui::Pixels>, cx: &mut Context<Self>) {
         self.deferred_scroll_offset = Some(offset);
+        cx.notify();
+    }
+
+    /// Scrolls so that the 0-based buffer `line` is the first one in view, at
+    /// the next layout, before or after the first: the cursor and the focus
+    /// stay as they are. A scroll offset set as well takes precedence.
+    pub fn set_first_visible_line(&mut self, line: usize, cx: &mut Context<Self>) {
+        self.deferred_first_line = Some(line);
         cx.notify();
     }
 

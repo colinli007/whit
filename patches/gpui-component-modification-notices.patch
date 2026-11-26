@@ -1,3 +1,5 @@
+diff --git a/src/command/command.rs b/src/command/command.rs
+index d3c4056..d910829 100644
 --- a/src/command/command.rs
 +++ b/src/command/command.rs
 @@ -1,3 +1,4 @@
@@ -5,6 +7,8 @@
  use std::rc::Rc;
  
  use gpui::{
+diff --git a/src/command/state.rs b/src/command/state.rs
+index 7bdc79e..7c1acf9 100644
 --- a/src/command/state.rs
 +++ b/src/command/state.rs
 @@ -1,3 +1,4 @@
@@ -12,6 +16,17 @@
  use gpui_base::TestSupportExt as _;
  use std::rc::Rc;
  
+diff --git a/src/diff/document.rs b/src/diff/document.rs
+index 786411b..cc83ee7 100644
+--- a/src/diff/document.rs
++++ b/src/diff/document.rs
+@@ -1,3 +1,4 @@
++// Modified by Whit; its patches/ folder holds the changes.
+ use std::{ops::Range, sync::Arc};
+ 
+ use gpui::SharedString;
+diff --git a/src/diff/guides.rs b/src/diff/guides.rs
+index 546b3c6..3717b78 100644
 --- a/src/diff/guides.rs
 +++ b/src/diff/guides.rs
 @@ -1,3 +1,5 @@
@@ -20,6 +35,8 @@
  //! VS Code's indentation and bracket pair guides for one side of a file, as
  //! drawn with `editor.guides.indentation`, `editor.guides.bracketPairs: true`
  //! and the default `editor.guides.bracketPairsHorizontal: "active"`.
+diff --git a/src/diff/mod.rs b/src/diff/mod.rs
+index 3f10cc7..d876660 100644
 --- a/src/diff/mod.rs
 +++ b/src/diff/mod.rs
 @@ -1,3 +1,4 @@
@@ -27,6 +44,8 @@
  //! Readonly, virtualized patch display inspired by Diffs from Pierre.
  //! Parse an externally supplied patch into [`DiffFile`]s, retain one
  //! [`DiffState`] for all of them in the owner, and build [`Diff`] during rendering.
+diff --git a/src/diff/overview.rs b/src/diff/overview.rs
+index a2f933d..3cd6e3e 100644
 --- a/src/diff/overview.rs
 +++ b/src/diff/overview.rs
 @@ -1,3 +1,5 @@
@@ -35,6 +54,17 @@
  //! VS Code's diff overview ruler: a 30-pixel strip at the right edge with a
  //! lane of removed lines and a lane of inserted lines, under a slider that
  //! shows and moves the visible part. Follows `overviewRulerFeature.ts`,
+diff --git a/src/diff/parser_tests.rs b/src/diff/parser_tests.rs
+index bf146f6..1868864 100644
+--- a/src/diff/parser_tests.rs
++++ b/src/diff/parser_tests.rs
+@@ -1,3 +1,4 @@
++// Modified by Whit; its patches/ folder holds the changes.
+ use super::{DiffFile, DiffParseOptions, DiffSide};
+ 
+ #[test]
+diff --git a/src/diff/presentation.rs b/src/diff/presentation.rs
+index 5fe6793..5a2b8a0 100644
 --- a/src/diff/presentation.rs
 +++ b/src/diff/presentation.rs
 @@ -1,3 +1,4 @@
@@ -42,6 +72,8 @@
  //! Presentation prepared on a background thread: syntax captures, as
  //! theme-independent highlight names or an application highlighter's styles,
  //! inline changes between paired lines, and each side's guides.
+diff --git a/src/diff/scroll_tests.rs b/src/diff/scroll_tests.rs
+index 89f4415..208eade 100644
 --- a/src/diff/scroll_tests.rs
 +++ b/src/diff/scroll_tests.rs
 @@ -1,3 +1,4 @@
@@ -49,6 +81,8 @@
  use gpui::{
      AppContext as _, Context, Entity, IntoElement, Modifiers, MouseButton, ParentElement as _,
      Pixels, Render, ScrollDelta, ScrollEvent, Styled as _, TestAppContext, VisualTestContext,
+diff --git a/src/diff/selection.rs b/src/diff/selection.rs
+index 438debc..1470969 100644
 --- a/src/diff/selection.rs
 +++ b/src/diff/selection.rs
 @@ -1,3 +1,4 @@
@@ -56,6 +90,8 @@
  //! Bridge the virtualized code surface to Base's window text selection.
  //! Content keys are exact source offsets, so copying does not depend on which
  //! rows are still painted when the gesture ends.
+diff --git a/src/diff/state.rs b/src/diff/state.rs
+index 4c04aa3..4fe550c 100644
 --- a/src/diff/state.rs
 +++ b/src/diff/state.rs
 @@ -1,3 +1,4 @@
@@ -63,6 +99,17 @@
  use std::{
      cell::RefCell,
      collections::{HashMap, HashSet},
+diff --git a/src/diff/tests.rs b/src/diff/tests.rs
+index a45e49b..c293b5e 100644
+--- a/src/diff/tests.rs
++++ b/src/diff/tests.rs
+@@ -1,3 +1,4 @@
++// Modified by Whit; its patches/ folder holds the changes.
+ use std::{cell::RefCell, rc::Rc};
+ 
+ use gpui::{AppContext, Empty, ListOffset, TestAppContext, px, size};
+diff --git a/src/highlighter/highlighter.rs b/src/highlighter/highlighter.rs
+index 9c3a053..87117ba 100644
 --- a/src/highlighter/highlighter.rs
 +++ b/src/highlighter/highlighter.rs
 @@ -1,3 +1,4 @@
@@ -70,13 +117,8 @@
  #[cfg(test)]
  use crate::highlighter::HighlightTheme;
  use crate::highlighter::LanguageRegistry;
---- a/src/highlighter/languages.rs
-+++ b/src/highlighter/languages.rs
-@@ -1,3 +1,4 @@
-+// Modified by Whit; its patches/ folder holds the changes.
- use gpui::SharedString;
- 
- use crate::highlighter::GrammarConfig;
+diff --git a/src/highlighter/languages/javascript/highlights-jsx.scm b/src/highlighter/languages/javascript/highlights-jsx.scm
+index c6b6586..a2ce900 100644
 --- a/src/highlighter/languages/javascript/highlights-jsx.scm
 +++ b/src/highlighter/languages/javascript/highlights-jsx.scm
 @@ -1,3 +1,5 @@
@@ -85,6 +127,8 @@
  (jsx_opening_element (identifier) @tag (#match? @tag "^[a-z][^.]*$"))
  (jsx_closing_element (identifier) @tag (#match? @tag "^[a-z][^.]*$"))
  (jsx_self_closing_element (identifier) @tag (#match? @tag "^[a-z][^.]*$"))
+diff --git a/src/highlighter/languages/javascript/highlights.scm b/src/highlighter/languages/javascript/highlights.scm
+index cc44368..c5b0521 100644
 --- a/src/highlighter/languages/javascript/highlights.scm
 +++ b/src/highlighter/languages/javascript/highlights.scm
 @@ -1,3 +1,4 @@
@@ -92,6 +136,8 @@
  ; Variables
  ;----------
  
+diff --git a/src/highlighter/languages/typescript/highlights.scm b/src/highlighter/languages/typescript/highlights.scm
+index 8e66d98..d3a69c2 100644
 --- a/src/highlighter/languages/typescript/highlights.scm
 +++ b/src/highlighter/languages/typescript/highlights.scm
 @@ -1,3 +1,4 @@
@@ -99,6 +145,17 @@
  ; Types
  ; Variables
  ;----------
+diff --git a/src/highlighter/languages.rs b/src/highlighter/languages.rs
+index 3a042b8..f56487c 100644
+--- a/src/highlighter/languages.rs
++++ b/src/highlighter/languages.rs
+@@ -1,3 +1,4 @@
++// Modified by Whit; its patches/ folder holds the changes.
+ use gpui::SharedString;
+ 
+ use crate::highlighter::GrammarConfig;
+diff --git a/src/highlighter/registry.rs b/src/highlighter/registry.rs
+index ba9759c..50ee1d8 100644
 --- a/src/highlighter/registry.rs
 +++ b/src/highlighter/registry.rs
 @@ -1,3 +1,4 @@
@@ -106,6 +163,8 @@
  use gpui::{App, FontWeight, HighlightStyle, Hsla, SharedString};
  use schemars::JsonSchema;
  use serde::{Deserialize, Serialize};
+diff --git a/src/highlighter/wasm_stub.rs b/src/highlighter/wasm_stub.rs
+index a079887..131e6e4 100644
 --- a/src/highlighter/wasm_stub.rs
 +++ b/src/highlighter/wasm_stub.rs
 @@ -1,3 +1,4 @@
@@ -113,6 +172,8 @@
  //! The highlighter module without tree-sitter: for WASM, or a native build
  //! that chose `syntect` or no highlighter at all. Syntax highlighting itself
  //! comes from `syntect_backend` when that feature is on; the theme types here
+diff --git a/src/menu/popup_menu.rs b/src/menu/popup_menu.rs
+index 19372fb..b54fa1a 100644
 --- a/src/menu/popup_menu.rs
 +++ b/src/menu/popup_menu.rs
 @@ -1,3 +1,4 @@
@@ -120,6 +181,8 @@
  use crate::ThemeStyled as _;
  use crate::actions::{Cancel, Confirm, SelectDown, SelectUp};
  use crate::actions::{SelectLeft, SelectRight};
+diff --git a/src/notification.rs b/src/notification.rs
+index 7d854e8..fbe0988 100644
 --- a/src/notification.rs
 +++ b/src/notification.rs
 @@ -1,3 +1,4 @@
@@ -127,6 +190,8 @@
  use std::{
      any::TypeId,
      borrow::Cow,
+diff --git a/src/tooltip.rs b/src/tooltip.rs
+index d5e7987..ed8ae38 100644
 --- a/src/tooltip.rs
 +++ b/src/tooltip.rs
 @@ -1,3 +1,4 @@

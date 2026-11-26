@@ -3,25 +3,30 @@
 use gpui_kit::component::{
     ActiveTheme as _, Icon, Sizable as _,
     button::{Button, ButtonVariants as _},
-    diff::{Diff, DiffHunkSeparator, DiffMode},
+    diff::{Diff, DiffHunkSeparator},
     h_flex,
     input::{Editor, EditorState},
+    menu::{DropdownMenu as _, PopupMenu},
     v_flex,
 };
+use serde_json::Value;
 use gpui_kit::{TestSupportExt as _, prelude::FluentBuilder as _, *};
 
 use super::{
-    CommitView, LoadState, Repository, Workbench, git_blame,
+    CommitView, LoadState, Repository, Workbench, git_blame, paths_of,
     editor_group::{Rev, TabKey, display_path, home_dir},
     file_buffer::{Content, FileBuffer, Reopen},
     image_preview::render_preview,
     scm_panel::{TITLE_ACTION_SIZE, icon_button},
 };
 use crate::{
+    GoToNextChange, GoToPreviousChange, StageDiffFile, ToggleInlineView,
+    ToggleUseInlineViewWhenSpaceIsLimited, UnstageDiffFile,
     codicons::Codicon,
     file_icons,
     git::{ChangeGroup, StatusLetter},
-    theme,
+    settings::SettingsStore,
+    theme::{self, colors},
 };
 
 /// VS Code's notice for a file its editor cannot show.
@@ -406,35 +411,66 @@ impl Workbench {
         }
     }
 
+    /// A diff tab's title bar, VS Code's `editor/title` of a text diff in
+    /// its order: 「打开文件」 (git's, `navigation` without an order, so
+    /// first), the previous and next change (10, 11), the whitespace and
+    /// unchanged-region toggles (20, 22) and 「更多操作...」. A commit tab, a
+    /// multi-diff editor, has the change buttons and the inline toggle.
     fn render_diff_tools(&self, repository: &Repository, cx: &mut Context<Self>) -> AnyElement {
-        let split = repository.diff.read(cx).mode() == DiffMode::Split;
+        let active = self.editors.group.active();
+        let commit = matches!(active, Some(TabKey::Commit { .. }));
+        let diff = repository.diff.read(cx);
+        let (has_changes, narrow) = (diff.has_changes(), diff.breakpoint_reached());
+        let values = SettingsStore::global(cx).values().clone();
         // As on the change's row, a deleted file has nothing to open.
         let open_path = repository
-            .diff_of(self.editors.group.active())
+            .diff_of(active)
             .filter(|changed| changed.letter != StatusLetter::Deleted)
             .map(|changed| changed.file.path().clone());
+        // VS Code's `git.stage` and `git.unstage` in the menu's `2_git`: the
+        // first on a diff whose right side is the working file, the second
+        // on one whose right side is the index.
+        let git_item = match active {
+            Some(TabKey::Diff {
+                group: ChangeGroup::Changes,
+                ..
+            }) => Some(("暂存更改", Box::new(StageDiffFile) as Box<dyn Action>)),
+            Some(TabKey::Diff {
+                group: ChangeGroup::Staged,
+                ..
+            }) => Some(("取消暂存更改", Box::new(UnstageDiffFile) as Box<dyn Action>)),
+            _ => None,
+        };
+        let busy = repository.is_busy();
+        let focus = self.focus_handle.clone();
         // An image has no changes to step through or lay out inline.
         let text = !self.is_image_diff();
+        let change_button = |id: &'static str, icon, label: &str, key: &str| {
+            icon_button(id, icon, TITLE_ACTION_SIZE, !has_changes).tooltip(format!("{label} ({key})"))
+        };
         editor_actions()
             .when_some(open_path, |this, path| {
                 this.child(
                     title_action("open-file", Codicon::GoToFile, "打开文件").on_click(
                         cx.listener(move |this, _, window, cx| {
-                            this.open_changed_file(&path, window, cx)
+                            this.open_changed_file(&path, super::OpenFrom::TitleBar, window, cx)
                         }),
                     ),
                 )
             })
             .when(text, |this| {
                 this.child(
-                    title_action("previous-change", Codicon::ArrowUp, "上一个更改")
+                    change_button("previous-change", Codicon::ArrowUp, "上一个更改", "⇧⌥F5")
                         .on_click(cx.listener(|this, _, _, cx| this.move_to_change(false, cx))),
                 )
                 .child(
-                    title_action("next-change", Codicon::ArrowDown, "下一个更改")
+                    change_button("next-change", Codicon::ArrowDown, "下一个更改", "⌥F5")
                         .on_click(cx.listener(|this, _, _, cx| this.move_to_change(true, cx))),
                 )
-                .child(
+            })
+            .when(text && commit, |this| {
+                let split = values.diff_render_side_by_side;
+                this.child(
                     title_action(
                         "toggle-inline",
                         if split {
@@ -448,7 +484,60 @@ impl Workbench {
                             "切换为并排视图"
                         },
                     )
-                    .on_click(cx.listener(|this, _, _, cx| this.toggle_inline(cx))),
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.toggle_inline_view(&ToggleInlineView, window, cx)
+                    })),
+                )
+            })
+            .when(text && !commit, |this| {
+                this.child(
+                    title_toggle(
+                        "toggle-whitespace",
+                        Codicon::Whitespace,
+                        "显示前导/尾随空格差异",
+                        !values.diff_ignore_trim_whitespace,
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        let ignore = SettingsStore::global(cx).values().diff_ignore_trim_whitespace;
+                        let value = Value::Bool(!ignore);
+                        this.write_setting("diffEditor.ignoreTrimWhitespace", value, window, cx);
+                    })),
+                )
+                .child(
+                    title_toggle(
+                        "toggle-unchanged-regions",
+                        Codicon::Map,
+                        "切换折叠未更改的区域",
+                        values.diff_hide_unchanged_regions,
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        let hide = SettingsStore::global(cx).values().diff_hide_unchanged_regions;
+                        let id = "diffEditor.hideUnchangedRegions.enabled";
+                        this.write_setting(id, Value::Bool(!hide), window, cx);
+                    })),
+                )
+                .child(
+                    title_action("diff-more", Codicon::Ellipsis, "更多操作...").dropdown_menu(
+                        move |menu: PopupMenu, _, _| {
+                            menu.action_context(focus.clone())
+                                .menu_with_check(
+                                    "内联视图",
+                                    !values.diff_render_side_by_side,
+                                    Box::new(ToggleInlineView),
+                                )
+                                .when(narrow, |menu| {
+                                    menu.menu_with_check(
+                                        "空间受限时使用内联视图",
+                                        values.diff_use_inline_view_when_space_is_limited,
+                                        Box::new(ToggleUseInlineViewWhenSpaceIsLimited),
+                                    )
+                                })
+                                .when_some(git_item.as_ref(), |menu, (label, action)| {
+                                    menu.separator()
+                                        .menu_with_disabled(*label, action.boxed_clone(), busy)
+                                })
+                        },
+                    ),
                 )
             })
             .into_any_element()
@@ -468,7 +557,7 @@ impl Workbench {
                 this.child(
                     title_action("open-file", Codicon::GoToFile, "打开文件").on_click(
                         cx.listener(move |this, _, window, cx| {
-                            this.open_changed_file(&path, window, cx)
+                            this.open_changed_file(&path, super::OpenFrom::TitleBar, window, cx)
                         }),
                     ),
                 )
@@ -498,27 +587,77 @@ impl Workbench {
 
     fn move_to_change(&mut self, next: bool, cx: &mut Context<Self>) {
         if let Some(repository) = self.repository.as_ref() {
-            repository.diff.update(cx, |diff, cx| {
-                if next {
-                    diff.next_change(cx)
-                } else {
-                    diff.previous_change(cx)
-                }
-            });
+            repository.diff.update(cx, |diff, cx| diff.go_to_change(next, cx));
         }
     }
 
-    fn toggle_inline(&mut self, cx: &mut Context<Self>) {
-        if let Some(repository) = self.repository.as_ref() {
-            repository.diff.update(cx, |diff, cx| {
-                let mode = match diff.mode() {
-                    DiffMode::Split => DiffMode::Unified,
-                    _ => DiffMode::Split,
-                };
-                diff.set_mode(mode, cx)
-            });
+    /// ⌥F5 and ⇧⌥F5: on whatever has the keyboard, while a diff shows.
+    pub(super) fn go_to_next_change(&mut self, _: &GoToNextChange, _: &mut Window, cx: &mut Context<Self>) {
+        if self.shows_diff() {
+            self.move_to_change(true, cx);
         }
     }
+
+    pub(super) fn go_to_previous_change(
+        &mut self,
+        _: &GoToPreviousChange,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.shows_diff() {
+            self.move_to_change(false, cx);
+        }
+    }
+
+    /// Whether the active tab is a diff or a commit tab, VS Code's
+    /// `textCompareEditorVisible`; an image's diff has no text to compare.
+    fn shows_diff(&self) -> bool {
+        matches!(
+            self.editors.group.active(),
+            Some(TabKey::Diff { .. } | TabKey::Commit { .. })
+        ) && !self.is_image_diff()
+    }
+
+    /// 「内联视图」: `diffEditor.renderSideBySide` turned over.
+    pub(super) fn toggle_inline_view(&mut self, _: &ToggleInlineView, window: &mut Window, cx: &mut Context<Self>) {
+        let side_by_side = SettingsStore::global(cx).values().diff_render_side_by_side;
+        self.write_setting("diffEditor.renderSideBySide", Value::Bool(!side_by_side), window, cx);
+    }
+
+    /// 「空间受限时使用内联视图」: `useInlineViewWhenSpaceIsLimited` turned over.
+    pub(super) fn toggle_use_inline_view_when_space_is_limited(
+        &mut self,
+        _: &ToggleUseInlineViewWhenSpaceIsLimited,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let inline = SettingsStore::global(cx).values().diff_use_inline_view_when_space_is_limited;
+        let id = "diffEditor.useInlineViewWhenSpaceIsLimited";
+        self.write_setting(id, Value::Bool(!inline), window, cx);
+    }
+
+    /// The diff menu's 「暂存更改」, the row button's: the whole file.
+    pub(super) fn stage_diff_file(&mut self, _: &StageDiffFile, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(changed) = self.active_diff().cloned() {
+            self.stage_changes(vec![changed], window, cx);
+        }
+    }
+
+    /// The diff menu's 「取消暂存更改」.
+    pub(super) fn unstage_diff_file(&mut self, _: &UnstageDiffFile, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(changed) = self.active_diff() {
+            let paths = vec![paths_of(changed)];
+            self.unstage(paths, window, cx);
+        }
+    }
+}
+
+/// A title bar toggle: VS Code's editor title tool bar highlights a toggle
+/// that is on (`highlightToggledItems`) with `actionBar.toggledBackground`.
+fn title_toggle(id: &'static str, icon: impl Into<Icon>, tooltip: &'static str, on: bool) -> Button {
+    title_action(id, icon, tooltip)
+        .toggled(on)
+        .when(on, |this| this.bg(colors::action_bar_toggled_background()))
 }
 
 /// The element id of a tab, by what it shows.

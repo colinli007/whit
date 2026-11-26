@@ -40,7 +40,7 @@
   - 搜索框下方是页签行，只有一个「用户」页签，处于选中状态，下方有一条分隔线。
 - **主体**：
   - 左侧是目录，默认宽 200 像素；右侧是设置列表。编辑区宽度小于 700 像素时，SHALL 隐藏目录。
-  - 目录项：「工作台」下有「外观」，「扩展」下有「Git」。当前分类以粗体显示。
+  - 目录项按 VS Code 的目录顺序：「文本编辑器」下有「差异编辑器」，「工作台」下有「外观」，「扩展」下有「Git」。当前分类以粗体显示。
   - 点击目录项 SHALL 把列表滚动到该分类；滚动列表时，目录 SHALL 高亮当前可见的分类。
 - **标签栏右侧**：设置标签为当前标签时，标签栏右侧 SHALL 显示「打开设置 (json)」按钮（VS Code 的 `go-to-file` codicon），点击后在编辑器中打开 `settings.json`，规则见 `file-editor` 的「多标签」。文件不存在时，SHALL 先以内容 `{` 换行 `}` 创建该文件再打开（VS Code 的 `createIfNotExists`），空对象不改变任何设置。
 
@@ -59,11 +59,16 @@
 - **WHEN** 用户点击标签栏右侧的「打开设置 (json)」
 - **THEN** 新增 `settings.json` 文件标签并成为当前标签，可编辑并用 ⌘S 保存
 
+#### Scenario: 目录顺序
+
+- **WHEN** 用户打开设置页面
+- **THEN** 目录从上到下是「文本编辑器」「差异编辑器」「工作台」「外观」「扩展」「Git」，列表第一组是「差异编辑器」
+
 ### Requirement: 设置项的显示
 
 列表 SHALL 按分类分组，每组以分类名作为标题，组内按下表顺序显示设置项（与 VS Code 一致，按设置 ID 的字母顺序）。每项自上而下 SHALL 依次是：
 
-- **标题**：`<类别>: <名称>`，粗体，类别部分稍暗。设置 ID 有多级时，类别各级用 ` › ` 连接，如 `Git › Blame › Editor Decoration: Enabled`。
+- **标题**：`<类别>: <名称>`，粗体，类别部分稍暗。没有类别的只显示名称：差异编辑器的四项，VS Code 省略了与所在分类重复的「Diff Editor」。 设置 ID 有多级时，类别各级用 ` › ` 连接，如 `Git › Blame › Editor Decoration: Enabled`。
 - **说明**：使用 VS Code 中文语言包的措辞；多行的说明按行显示。
 - **控件**：
   - 枚举类型用 320 像素宽的下拉框，选项为取值本身，展开时显示每个选项的说明。
@@ -72,6 +77,10 @@
 
 | 分类 | 标题 | 说明 | 控件 |
 |---|---|---|---|
+| 文本编辑器 > 差异编辑器 | Hide Unchanged Regions: Enabled | 控制差异编辑器是否显示未更改的区域。 | 复选框 |
+| 文本编辑器 > 差异编辑器 | Ignore Trim Whitespace | 启用后，差异编辑器将忽略前导空格或尾随空格中的更改。 | 复选框 |
+| 文本编辑器 > 差异编辑器 | Render Side By Side | 控制差异编辑器的显示方式是并排还是内联。 | 复选框 |
+| 文本编辑器 > 差异编辑器 | Use Inline View When Space Is Limited | 如果启用并且编辑器宽度太小，则使用内联视图。 | 复选框 |
 | 工作台 > 外观 | Activity Bar: Location | 控制活动栏相对于主边栏和辅助侧栏的位置。 | 下拉框：`default`（在主侧栏的一侧和辅助侧栏的顶部显示活动栏。）、`top`（在主边栏和辅助边栏上方显示活动栏。）、`bottom`（在主侧栏和辅助侧栏的底部显示活动栏。）、`hidden`（在主边栏和辅助边栏中隐藏活动栏。） |
 | 扩展 > Git | Git › Blame › Editor Decoration: Disable Hover | 控制是否禁用追溯信息编辑器修饰悬停。 | 复选框 |
 | 扩展 > Git | Git › Blame › Editor Decoration: Enabled | 控制是否使用编辑器修饰在编辑器中显示追溯信息。 | 复选框 |
@@ -98,7 +107,12 @@
 #### Scenario: 列表内容
 
 - **WHEN** 用户打开设置页面，`settings.json` 为空
-- **THEN** 列表先显示「外观」组的 Activity Bar: Location（下拉框显示 `default`），再按上表顺序显示「Git」组的九项：Editor Decoration: Enabled、Status Bar Item: Enabled、Confirm Sync、Suggest Smart Commit 已勾选；Editor Decoration: Disable Hover、Ignore Whitespace、Enable Smart Commit 未勾选；两个模板输入框分别显示 `${subject}, ${authorName} (${authorDateAgo})` 和 `${authorName} (${authorDateAgo})`
+- **THEN** 列表依次显示「差异编辑器」组的四项（Render Side By Side 和 Use Inline View When Space Is Limited 已勾选，另外两项未勾选）、「外观」组的 Activity Bar: Location（下拉框显示 `default`），以及「Git」组的九项（Editor Decoration: Enabled、Status Bar Item: Enabled、Confirm Sync、Suggest Smart Commit 已勾选；Editor Decoration: Disable Hover、Ignore Whitespace、Enable Smart Commit 未勾选；两个模板输入框分别显示 `${subject}, ${authorName} (${authorDateAgo})` 和 `${authorName} (${authorDateAgo})`）
+
+#### Scenario: 从 diff 标题栏改的设置
+
+- **WHEN** 设置页面打开着，用户在 diff 标签上点击「切换折叠未更改的区域」，再切回设置页面
+- **THEN** Hide Unchanged Regions: Enabled 已勾选并带已修改标记
 
 #### Scenario: 修改模板
 

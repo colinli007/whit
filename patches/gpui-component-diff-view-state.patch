@@ -1,0 +1,2444 @@
+diff --git a/src/diff/document.rs b/src/diff/document.rs
+index cc83ee7..4e6d992 100644
+--- a/src/diff/document.rs
++++ b/src/diff/document.rs
+@@ -414,6 +414,65 @@ impl DiffFile {
+         super::parser::parse(patch, options)
+     }
+ 
++    /// Parses a one-file patch made from altered copies of two sources, and
++    /// shows the sources as they are: the patch gives the hunks and which
++    /// lines pair, each line's text comes from its source by line number.
++    /// This is how a comparison that ignores something, such as VS Code's
++    /// `ignoreTrimWhitespace` comparing lines trimmed, still shows each side
++    /// its own text. Errors unless the patch has one file whose lines are
++    /// all of each source's lines.
++    pub fn parse_with_sources(
++        patch: &str,
++        original: &str,
++        modified: &str,
++    ) -> Result<Self, DiffParseError> {
++        let mut files = Self::parse(patch)?;
++        if files.len() != 1 {
++            return Err(DiffParseError::new(1, "expected a patch of one file"));
++        }
++        let file = files.remove(0);
++        let side = |side: DiffSide, text: &str| -> Result<FileSide, DiffParseError> {
++            let mismatch = || DiffParseError::new(1, "the patch's lines are not the source's");
++            let mut starts: Vec<usize> = text
++                .split_inclusive('\n')
++                .scan(0, |start, line| {
++                    let this = *start;
++                    *start += line.len();
++                    Some(this)
++                })
++                .collect();
++            let count = starts.len();
++            starts.push(text.len());
++            if file.lines_count(side) != count {
++                return Err(mismatch());
++            }
++            let lines = file
++                .lines(side)
++                .iter()
++                .map(|line| {
++                    let number = line.line_number;
++                    let start = *starts.get(number.checked_sub(1)?)?;
++                    Some((number, start..*starts.get(number)?))
++                })
++                .collect::<Option<Vec<_>>>()
++                .ok_or_else(mismatch)?;
++            Ok(FileSide::new(file.side_path(side).cloned(), text.to_owned(), lines))
++        };
++        let assembled = Self::new(
++            file.status(),
++            side(DiffSide::Original, original)?,
++            side(DiffSide::Modified, modified)?,
++            file.pairs().to_vec(),
++            file.hunks().to_vec(),
++            file.extended_headers().to_vec(),
++            file.is_binary(),
++        );
++        Ok(Self {
++            language: file.language.clone(),
++            ..assembled
++        })
++    }
++
+     /// Assembles a parsed file, pairing counterpart lines and deriving its
+     /// display path, change counts and line-number width.
+     pub(crate) fn new(
+@@ -470,6 +529,11 @@ impl DiffFile {
+         }
+     }
+ 
++    /// Whether `other` is this very file, not a copy parsed again.
++    pub(crate) fn same(&self, other: &Self) -> bool {
++        Arc::ptr_eq(&self.inner, &other.inner) && self.language == other.language
++    }
++
+     /// Overrides the syntax language detected from the path, using a
+     /// highlighter language name such as `rust` or `javascript`.
+     pub fn with_language(mut self, language: impl Into<SharedString>) -> Self {
+@@ -612,7 +676,9 @@ impl DiffFile {
+     pub(crate) fn lines(&self, side: DiffSide) -> &[SourceLine] {
+         &self.side(side).lines
+     }
+-    pub(crate) fn source(&self, side: DiffSide) -> &str {
++    /// The text of `side` the patch supplies, its lines one after another:
++    /// the whole file for a patch with all its context.
++    pub fn source(&self, side: DiffSide) -> &str {
+         &self.side(side).source
+     }
+ }
+diff --git a/src/diff/mod.rs b/src/diff/mod.rs
+index 6f6f7bc..9c9e0c2 100644
+--- a/src/diff/mod.rs
++++ b/src/diff/mod.rs
+@@ -13,6 +13,7 @@ mod parser_tests;
+ mod presentation;
+ mod selection;
+ mod state;
++mod view_state;
+ 
+ pub use conflict::{DiffConflict, DiffConflictResolution};
+ pub use decoration::{DiffDecoration, DiffGutterMarker};
+@@ -20,7 +21,8 @@ pub use document::{DiffFile, DiffFileStatus, DiffLinePosition, DiffLineRange, Di
+ pub use guides::DiffGuideColors;
+ pub use parser::{DiffParseError, DiffParseOptions};
+ pub use presentation::{DiffInlineUnit, detected_language};
+-pub use state::{DiffEvent, DiffState};
++pub use state::{DiffEvent, DiffRevealPosition, DiffState, DiffTextPosition};
++pub use view_state::{DiffView, DiffViewState};
+ 
+ use std::{collections::HashMap, rc::Rc, sync::Arc};
+ 
+@@ -578,7 +580,7 @@ fn render_diff(
+     } else {
+         px(0.)
+     };
+-    let mode = state.mode();
++    let mode = state.effective_mode();
+     let soft_wrap = props.soft_wrap;
+     let marker_lane = !props.gutter_markers.is_empty() && props.gutter_marker_content.is_some();
+     let lane_width = if marker_lane { row_height } else { px(0.) };
+@@ -655,6 +657,7 @@ fn render_diff(
+             state.ruler_drag().clone(),
+         )
+     });
++    let overview_ruler = ruler.is_some();
+     let code = Rc::new(CodePresentation {
+         files: state.files().to_vec(),
+         presentations: state.presentations().to_vec(),
+@@ -860,8 +863,8 @@ fn render_diff(
+             gpui::canvas(
+                 {
+                     let state = cx.entity();
+-                    move |bounds, _, cx| {
+-                        state.update(cx, |state, cx| {
++                    move |bounds, window, cx| {
++                        let changed = state.update(cx, |state, cx| {
+                             // Runs after the list's prepaint, which drops
+                             // every row height when its width changes.
+                             let rehinted = state.keep_row_height_hint();
+@@ -872,10 +875,29 @@ fn render_diff(
+                             } else {
+                                 state.geometry().borrow().painted_width()
+                             };
+-                            if state.record_paint(bounds.size, painted) || rehinted {
++                            // VS Code compares the diff editor's width, its
++                            // overview ruler included.
++                            let ruler = if overview_ruler {
++                                overview::RULER_WIDTH
++                            } else {
++                                px(0.)
++                            };
++                            let reshaped = state.record_width(bounds.size.width + ruler);
++                            let changed =
++                                state.record_paint(bounds.size, painted) || rehinted || reshaped;
++                            if changed {
+                                 cx.notify();
+                             }
++                            changed
+                         });
++                        // A notify while drawing is dropped (`invalidate_view`
++                        // in a draw phase), and a scroll set now, such as a
++                        // change centered once the viewport has a height,
++                        // shows only in another frame: ask for one.
++                        if changed {
++                            let state = state.clone();
++                            window.on_next_frame(move |_, cx| state.update(cx, |_, cx| cx.notify()));
++                        }
+                     }
+                 },
+                 |_, _, _, _| {},
+@@ -2015,7 +2037,9 @@ fn code_line(
+                     )
+                     .to_string(),
+                 )
+-                .when(code.guide_colors.is_some(), |this| {
++                // The press moves this side's cursor, which the guides and
++                // change navigation follow.
++                .map(|this| {
+                     let state = code.state.clone();
+                     let geometry = code.geometry.clone();
+                     let space_width = code.space_width;
+@@ -2176,6 +2200,8 @@ mod header_tests;
+ #[cfg(test)]
+ mod newline_tests;
+ #[cfg(test)]
++mod navigation_tests;
++#[cfg(test)]
+ mod review_tests;
+ #[cfg(test)]
+ mod scroll_tests;
+@@ -2183,3 +2209,5 @@ mod scroll_tests;
+ mod selection_tests;
+ #[cfg(test)]
+ mod tests;
++#[cfg(test)]
++mod view_state_tests;
+diff --git b/src/diff/navigation_tests.rs b/src/diff/navigation_tests.rs
+new file mode 100644
+index 0000000..c6592b4
+--- /dev/null
++++ b/src/diff/navigation_tests.rs
+@@ -0,0 +1,430 @@
++// Added by Whit; its patches/ folder holds the changes.
++//! Change navigation as VS Code's diff editor does it (`goToDiff`,
++//! `revealRangeInCenter`), the cursor of each side, and the unchanged
++//! regions folded with VS Code's thresholds (`UnchangedRegion.fromDiffs`).
++use gpui::{
++    AppContext as _, Context, Entity, IntoElement, ListOffset, ParentElement as _, Render,
++    Styled as _, TestAppContext, VisualTestContext, Window, div, px, size,
++};
++
++use super::{
++    Diff, DiffFile, DiffLinePosition, DiffLineRange, DiffMode, DiffSide, DiffState,
++    DiffTextPosition,
++    document::fixture,
++    state::{Caret, DisplayRow, LayoutKey},
++};
++
++/// `count` lines, `line N`, with the given one-based lines changed.
++fn file(count: usize, changed: &[usize]) -> DiffFile {
++    let original = (1..=count)
++        .map(|line| format!("line {line}\n"))
++        .collect::<String>();
++    let modified = (1..=count)
++        .map(|line| {
++            if changed.contains(&line) {
++                format!("changed {line}\n")
++            } else {
++                format!("line {line}\n")
++            }
++        })
++        .collect::<String>();
++    fixture::modified("nav.txt", &original, &modified)
++}
++
++/// The modified cursor's one-based line.
++fn cursor_line(state: &DiffState) -> Option<usize> {
++    let caret = state.cursor(DiffSide::Modified)?;
++    Some(state.files()[caret.file].line_number(DiffSide::Modified, caret.line))
++}
++
++fn caret(side: DiffSide, line: usize) -> Caret {
++    Caret {
++        file: 0,
++        side,
++        line: line - 1,
++        column: 0,
++    }
++}
++
++/// Rows 20 pixels tall in a viewport 200 tall, without a window.
++fn measured(state: &mut DiffState) {
++    let key = LayoutKey::new(
++        px(16.),
++        px(14.),
++        "Mono".into(),
++        state.mode(),
++        true,
++        false,
++        false,
++    );
++    state.update_layout(key, px(20.));
++    state.record_paint(size(px(1200.), px(200.)), px(0.));
++}
++
++#[gpui::test]
++fn next_and_previous_go_from_the_modified_cursor_and_wrap(cx: &mut TestAppContext) {
++    let state = cx.new(|cx| {
++        DiffState::new([file(300, &[10, 50, 200])], cx)
++            .with_mode(DiffMode::Split)
++            .with_context_lines(None)
++    });
++    state.update(cx, |state, cx| {
++        assert!(state.has_changes());
++        state.go_to_first_change(cx);
++        assert_eq!(cursor_line(state), Some(10));
++        state.go_to_change(true, cx);
++        assert_eq!(cursor_line(state), Some(50));
++        state.go_to_change(true, cx);
++        assert_eq!(cursor_line(state), Some(200));
++        state.go_to_change(true, cx);
++        assert_eq!(cursor_line(state), Some(10), "past the last change: the first");
++        state.go_to_change(false, cx);
++        assert_eq!(cursor_line(state), Some(200), "before the first change: the last");
++
++        // A press elsewhere is the new base, whatever the viewport shows.
++        state.set_caret(caret(DiffSide::Modified, 100), cx);
++        state.list().scroll_to(ListOffset {
++            item_ix: 180,
++            offset_in_item: px(0.),
++        });
++        state.go_to_change(false, cx);
++        assert_eq!(cursor_line(state), Some(50));
++        state.set_caret(caret(DiffSide::Modified, 100), cx);
++        state.go_to_change(true, cx);
++        assert_eq!(cursor_line(state), Some(200));
++    });
++}
++
++#[gpui::test]
++fn the_last_line_goes_back_to_the_first_change(cx: &mut TestAppContext) {
++    // Without a final line ending the last line is the editor's last too.
++    let state = cx.new(|cx| {
++        DiffState::new(
++            [fixture::modified("nav.txt", "a\nb\nc\nd", "a\nB\nc\nd")],
++            cx,
++        )
++    });
++    state.update(cx, |state, cx| {
++        state.set_caret(caret(DiffSide::Modified, 4), cx);
++        state.go_to_change(true, cx);
++        assert_eq!(cursor_line(state), Some(2));
++    });
++}
++
++#[gpui::test]
++fn a_deletion_starts_at_the_line_after_it(cx: &mut TestAppContext) {
++    let state = cx.new(|cx| {
++        DiffState::new(
++            [fixture::modified("nav.txt", "a\nb\nc\nd\n", "a\nd\n")],
++            cx,
++        )
++    });
++    state.update(cx, |state, cx| {
++        state.go_to_first_change(cx);
++        assert_eq!(cursor_line(state), Some(2), "the line after the deleted b and c");
++    });
++    // At the end there is no line after it; the cursor stops on the last.
++    let state = cx.new(|cx| DiffState::new([fixture::modified("nav.txt", "a\nb\n", "a\n")], cx));
++    state.update(cx, |state, cx| {
++        state.go_to_first_change(cx);
++        assert_eq!(cursor_line(state), Some(1));
++    });
++}
++
++#[gpui::test]
++fn inline_and_side_by_side_go_to_the_same_changes(cx: &mut TestAppContext) {
++    let visits = |mode: DiffMode, cx: &mut TestAppContext| {
++        let state = cx.new(|cx| {
++            DiffState::new(
++                [fixture::modified(
++                    "nav.txt",
++                    "a\nb\nc\nd\ne\nf\n",
++                    "a\nB\nB2\nc\ne\nF\n",
++                )],
++                cx,
++            )
++            .with_mode(mode)
++        });
++        state.update(cx, |state, cx| {
++            state.go_to_first_change(cx);
++            let mut lines = vec![cursor_line(state)];
++            for _ in 0..3 {
++                state.go_to_change(true, cx);
++                lines.push(cursor_line(state));
++            }
++            lines
++        })
++    };
++    let split = visits(DiffMode::Split, cx);
++    assert_eq!(split, [Some(2), Some(5), Some(6), Some(2)]);
++    assert_eq!(visits(DiffMode::Unified, cx), split);
++}
++
++#[gpui::test]
++fn without_changes_nothing_moves(cx: &mut TestAppContext) {
++    let state = cx.new(|cx| DiffState::new([fixture::modified("nav.txt", "a\nb\n", "a\nb\n")], cx));
++    state.update(cx, |state, cx| {
++        assert!(!state.has_changes());
++        state.list().scroll_to(ListOffset {
++            item_ix: 1,
++            offset_in_item: px(0.),
++        });
++        state.go_to_first_change(cx);
++        state.go_to_change(true, cx);
++        state.go_to_change(false, cx);
++        assert_eq!(state.list().logical_scroll_top().item_ix, 1);
++        assert_eq!(state.cursor(DiffSide::Modified), None);
++    });
++}
++
++#[gpui::test]
++fn a_press_moves_only_its_side_s_cursor(cx: &mut TestAppContext) {
++    let state = cx.new(|cx| DiffState::new([file(20, &[5])], cx).with_mode(DiffMode::Split));
++    state.update(cx, |state, cx| {
++        state.set_caret(caret(DiffSide::Original, 3), cx);
++        assert_eq!(state.cursor(DiffSide::Modified), None);
++        assert_eq!(state.caret().map(|caret| caret.side), Some(DiffSide::Original));
++
++        state.set_caret(caret(DiffSide::Modified, 12), cx);
++        assert_eq!(cursor_line(state), Some(12));
++        state.set_caret(caret(DiffSide::Original, 7), cx);
++        assert_eq!(cursor_line(state), Some(12), "the left press leaves the right cursor");
++        // The guides follow the side pressed last.
++        assert_eq!(state.caret(), Some(caret(DiffSide::Original, 7)));
++    });
++}
++
++struct Host {
++    state: Entity<DiffState>,
++}
++
++impl Render for Host {
++    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
++        div()
++            .w(px(800.))
++            .h(px(300.))
++            .child(gpui_base::TextSelectionLayer)
++            .child(Diff::new(&self.state).size_full())
++    }
++}
++
++#[gpui::test]
++fn a_line_selection_moves_its_side_s_cursor(cx: &mut TestAppContext) {
++    cx.update(crate::init);
++    let state = cx.new(|cx| DiffState::new([file(40, &[5, 35])], cx).with_mode(DiffMode::Split));
++    let (_, cx): (_, &mut VisualTestContext) = cx.add_window_view({
++        let state = state.clone();
++        move |_, _| Host { state }
++    });
++    cx.update(|window, cx| {
++        state.update(cx, |state, cx| {
++            let position = DiffLinePosition::new("nav.txt", DiffSide::Modified, 20);
++            state.click_line(position, false, window, cx);
++            assert_eq!(cursor_line(state), Some(20));
++            state.go_to_change(true, cx);
++            assert_eq!(cursor_line(state), Some(35));
++            // A left line leaves the right cursor where it was.
++            let position = DiffLinePosition::new("nav.txt", DiffSide::Original, 2);
++            state.click_line(position, false, window, cx);
++            assert_eq!(cursor_line(state), Some(35));
++        })
++    });
++}
++
++#[gpui::test]
++fn a_change_is_centered_or_its_top_aligned_when_taller(cx: &mut TestAppContext) {
++    let centered = |changed: &[usize], cx: &mut TestAppContext| {
++        let state = cx.new(|cx| {
++            DiffState::new([file(300, changed)], cx)
++                .with_mode(DiffMode::Split)
++                .with_context_lines(None)
++        });
++        state.update(cx, |state, cx| {
++            measured(state);
++            state.go_to_first_change(cx);
++            state.list().logical_scroll_top()
++        })
++    };
++    // Row 0 is the file header, so line 100 is row 100. 90 pixels go above
++    // it: four rows and half of the fifth.
++    assert_eq!(
++        centered(&[100], cx),
++        ListOffset {
++            item_ix: 95,
++            offset_in_item: px(10.),
++        }
++    );
++    // Fifteen lines are 300 pixels, more than the viewport: top aligned.
++    let tall: Vec<usize> = (100..115).collect();
++    assert_eq!(
++        centered(&tall, cx),
++        ListOffset {
++            item_ix: 100,
++            offset_in_item: px(0.),
++        }
++    );
++    // Near the start there is not enough above to center: no negative offset.
++    assert_eq!(centered(&[2], cx), ListOffset::default());
++}
++
++#[gpui::test]
++fn a_change_waits_for_the_viewport_to_center(cx: &mut TestAppContext) {
++    let state = cx.new(|cx| {
++        DiffState::new([file(300, &[100])], cx)
++            .with_mode(DiffMode::Split)
++            .with_context_lines(None)
++    });
++    state.update(cx, |state, cx| {
++        state.go_to_first_change(cx);
++        assert_eq!(cursor_line(state), Some(100));
++        assert_eq!(state.list().logical_scroll_top(), ListOffset::default());
++        measured(state);
++        assert_eq!(state.list().logical_scroll_top().item_ix, 95);
++    });
++}
++
++/// The folds of a file shown with VS Code's three context lines and three
++/// lines at least to fold.
++fn folds(file: DiffFile, cx: &mut TestAppContext) -> Vec<std::ops::Range<usize>> {
++    let state = cx.new(|cx| {
++        DiffState::new([file], cx)
++            .with_mode(DiffMode::Split)
++            .with_context_lines(Some(3))
++            .with_min_collapsed_lines(3)
++            .with_expansion_lines(20)
++    });
++    state.read_with(cx, |state, _| {
++        state
++            .rows()
++            .iter()
++            .filter_map(|row| match row {
++                DisplayRow::Fold { pairs, .. } => Some(pairs.clone()),
++                _ => None,
++            })
++            .collect()
++    })
++}
++
++#[gpui::test]
++fn unchanged_regions_fold_at_vs_code_s_thresholds(cx: &mut TestAppContext) {
++    // At the start, `p >= n + o`: 5 lines stay, 6 fold their first 3.
++    assert!(folds(file(9, &[6]), cx).is_empty());
++    assert_eq!(folds(file(10, &[7]), cx), [0..3]);
++    // Between changes, `p >= 2n + o`: 8 lines stay, 9 fold their middle 3.
++    assert!(folds(file(10, &[1, 10]), cx).is_empty());
++    assert_eq!(folds(file(11, &[1, 11]), cx), [4..7]);
++}
++
++#[gpui::test]
++fn a_narrow_diff_shows_inline_without_changing_its_mode(cx: &mut TestAppContext) {
++    let state = cx.new(|cx| DiffState::new([file(20, &[5])], cx).with_mode(DiffMode::Split));
++    state.update(cx, |state, cx| {
++        state.set_inline_breakpoint(Some(px(900.)), cx);
++        let mut shown = Vec::new();
++        for width in [1200., 900., 850., 1000.] {
++            state.record_width(px(width));
++            shown.push((state.effective_mode(), state.breakpoint_reached()));
++            assert_eq!(state.mode(), DiffMode::Split);
++        }
++        assert_eq!(
++            shown,
++            [
++                (DiffMode::Split, false),
++                (DiffMode::Unified, true),
++                (DiffMode::Unified, true),
++                (DiffMode::Split, false),
++            ]
++        );
++        // Turned off, narrow stays side by side, and the breakpoint still
++        // counts as reached so the menu can turn it back on.
++        state.record_width(px(850.));
++        state.set_inline_when_narrow(false, cx);
++        assert_eq!(state.effective_mode(), DiffMode::Split);
++        assert!(state.breakpoint_reached());
++        // Inline asked for: the breakpoint has nothing to do.
++        state.set_mode(DiffMode::Unified, cx);
++        assert!(!state.breakpoint_reached());
++        assert!(
++            state.rows().iter().all(|row| !matches!(
++                row,
++                DisplayRow::Code { original: Some(_), modified: Some(_), changed: true, .. }
++            )),
++            "rows are projected inline"
++        );
++    });
++}
++
++fn at(line: usize, offset: usize) -> DiffTextPosition {
++    DiffTextPosition { line, offset }
++}
++
++#[gpui::test]
++fn the_reveal_position_is_the_cursor_or_the_selected_lines(cx: &mut TestAppContext) {
++    let state = cx.new(|cx| {
++        DiffState::new([file(200, &[150])], cx)
++            .with_mode(DiffMode::Split)
++            .with_context_lines(None)
++    });
++    state.update(cx, |state, cx| {
++        measured(state);
++        // No cursor yet: line 1, as a fresh editor's position.
++        let position = state.reveal_position(cx).unwrap();
++        assert_eq!(position.selection, (at(1, 0), at(1, 0)));
++        assert_eq!(position.first_visible_line, 1);
++
++        // A press at column 8 of line 95, the viewport topped by line 80.
++        state.set_caret(
++            Caret {
++                file: 0,
++                side: DiffSide::Modified,
++                line: 94,
++                column: 8,
++            },
++            cx,
++        );
++        state.list().scroll_to(ListOffset {
++            item_ix: 80,
++            offset_in_item: px(0.),
++        });
++        let position = state.reveal_position(cx).unwrap();
++        assert_eq!(position.selection, (at(95, 7), at(95, 7)), "`line 95` is 7 long");
++        assert_eq!(position.first_visible_line, 80);
++
++        // Selected lines are whole lines.
++        state.set_selected_lines(
++            Some(DiffLineRange::new("nav.txt", DiffSide::Modified, 12, 14)),
++            cx,
++        );
++        assert_eq!(state.reveal_position(cx).unwrap().selection, (at(12, 0), at(15, 0)));
++        // Lines on the left are not the right side's.
++        state.set_selected_lines(
++            Some(DiffLineRange::new("nav.txt", DiffSide::Original, 12, 14)),
++            cx,
++        );
++        assert_eq!(state.reveal_position(cx).unwrap().selection, (at(95, 7), at(95, 7)));
++    });
++}
++
++#[gpui::test]
++fn with_folds_the_first_line_is_that_of_the_run_with_the_cursor(cx: &mut TestAppContext) {
++    let state = cx.new(|cx| {
++        DiffState::new([file(200, &[20, 60])], cx)
++            .with_mode(DiffMode::Split)
++            .with_context_lines(Some(3))
++            .with_min_collapsed_lines(3)
++    });
++    state.update(cx, |state, cx| {
++        let key = LayoutKey::new(px(16.), px(14.), "Mono".into(), DiffMode::Split, true, false, false);
++        state.update_layout(key, px(20.));
++        // Twenty rows: both runs of lines, 17–23 and 57–63, are in view.
++        state.record_paint(size(px(1200.), px(400.)), px(0.));
++        state.go_to_first_change(cx);
++        state.list().scroll_to(ListOffset::default());
++        assert_eq!(state.reveal_position(cx).unwrap().first_visible_line, 17);
++        state.go_to_change(true, cx);
++        state.list().scroll_to(ListOffset::default());
++        let position = state.reveal_position(cx).unwrap();
++        assert_eq!(position.selection.0.line, 60);
++        assert_eq!(position.first_visible_line, 57);
++    });
++}
+diff --git a/src/diff/parser_tests.rs b/src/diff/parser_tests.rs
+index 1868864..d5fd2c7 100644
+--- a/src/diff/parser_tests.rs
++++ b/src/diff/parser_tests.rs
+@@ -287,3 +287,39 @@ fn empty_truncated_hunks_preserve_order_on_both_sides() {
+     assert!(files[0].is_truncated());
+     assert_eq!(files[0].line_number(DiffSide::Original, 0), 20);
+ }
++
++/// A comparison of trimmed lines shown with the lines as they are.
++#[test]
++fn a_patch_of_altered_copies_shows_the_sources_as_they_are() {
++    let original = "fn a() {\n  x\n}\n";
++    let modified = "fn a() {\n    x\n    y\n}\n";
++    // `git diff` of the two with every line trimmed.
++    let patch = "--- a/a.rs\n+++ b/a.rs\n@@ -1,3 +1,4 @@\n fn a() {\n x\n+y\n }\n";
++    let file = DiffFile::parse_with_sources(patch, original, modified).unwrap();
++    let text = |side: DiffSide| -> Vec<(usize, String)> {
++        file.lines(side)
++            .iter()
++            .map(|line| (line.line_number(), line.text().to_string()))
++            .collect()
++    };
++    // Each side its own indentation, though the patch says `x` is unchanged.
++    assert_eq!(
++        text(DiffSide::Original),
++        [(1, "fn a() {".into()), (2, "  x".into()), (3, "}".into())]
++    );
++    assert_eq!(
++        text(DiffSide::Modified),
++        [
++            (1, "fn a() {".into()),
++            (2, "    x".into()),
++            (3, "    y".into()),
++            (4, "}".into())
++        ]
++    );
++    assert_eq!((file.additions(), file.deletions()), (1, 0));
++    assert_eq!(file.path().as_ref(), "a.rs");
++
++    // The patch does not cover the sources' lines: an error, not a guess.
++    assert!(DiffFile::parse_with_sources(patch, original, "fn a() {\n}\n").is_err());
++    assert!(DiffFile::parse_with_sources("", original, modified).is_err());
++}
+diff --git a/src/diff/state.rs b/src/diff/state.rs
+index 4fe550c..15ea7e8 100644
+--- a/src/diff/state.rs
++++ b/src/diff/state.rs
+@@ -23,6 +23,7 @@ use super::{
+         DiffSyntaxHighlighter, FilePresentation, PresentationOptions, SyntaxHighlighters,
+     },
+     selection::SelectionGeometry,
++    view_state::{Bias, DiffView, DiffViewState, Moved},
+ };
+ 
+ /// One virtualized row. Every row belongs to exactly one file.
+@@ -201,8 +202,9 @@ impl SelectedLines {
+     }
+ }
+ 
+-/// VS Code's cursor, which the diff has none of otherwise: where the pointer
+-/// last pressed in code, as a visible column of a source line.
++/// A cursor of VS Code's, which the diff has none of otherwise: where the
++/// pointer last pressed in code on one side, as a visible column of a source
++/// line (`line` indexes the side's lines).
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ pub(crate) struct Caret {
+     pub file: usize,
+@@ -211,6 +213,33 @@ pub(crate) struct Caret {
+     pub column: u32,
+ }
+ 
++/// A place in a modified line: its one-based number and a byte offset into
++/// its text.
++#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
++pub struct DiffTextPosition {
++    pub line: usize,
++    pub offset: usize,
++}
++
++/// Where the modified side of a diff is, for opening its file there, as
++/// VS Code's `git.openFile` reads the diff's modified editor: its selection,
++/// from start to end and empty for a cursor, and the first line it shows.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct DiffRevealPosition {
++    pub selection: (DiffTextPosition, DiffTextPosition),
++    pub first_visible_line: usize,
++}
++
++/// One change as VS Code's diff navigation sees it: a run of changed pairs
++/// and the modified line it starts at, `lineRangeMapping.modified
++/// .startLineNumber`. A deletion alone starts at the line after it.
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub(crate) struct ChangeBlock {
++    pub file: usize,
++    pub line: usize,
++    pub pairs: Range<usize>,
++}
++
+ /// Retained focus, viewport, context expansion and selection for a
+ /// [`super::Diff`] showing one or more files of a patch.
+ ///
+@@ -221,7 +250,15 @@ pub struct DiffState {
+     files: Vec<DiffFile>,
+     /// Each path's index in `files`; the first file wins a duplicated path.
+     file_ixs: HashMap<SharedString, usize>,
++    /// The mode asked for; see [`Self::effective_mode`] for the one shown.
+     mode: DiffMode,
++    /// VS Code's `renderSideBySideInlineBreakpoint`: the widest a diff is
++    /// when it could show inline for want of room.
++    inline_breakpoint: Option<Pixels>,
++    /// VS Code's `useInlineViewWhenSpaceIsLimited`.
++    inline_when_narrow: bool,
++    /// The diff's own width as of the last paint.
++    width: Pixels,
+     context_lines: Option<usize>,
+     expansion_lines: usize,
+     min_collapsed_lines: usize,
+@@ -231,7 +268,8 @@ pub struct DiffState {
+     file_rows: Vec<FileRows>,
+     header_rows: Vec<usize>,
+     rows: Rc<Vec<DisplayRow>>,
+-    change_rows: Vec<usize>,
++    /// The changes in navigation order, which depend on the files alone.
++    changes: Vec<ChangeBlock>,
+     list: ListState,
+     horizontal_scroll: ScrollHandle,
+     focus: FocusHandle,
+@@ -241,7 +279,13 @@ pub struct DiffState {
+     selection_anchor: Option<DiffLinePosition>,
+     selection_cursor: Option<DiffLinePosition>,
+     selecting: bool,
+-    caret: Option<Caret>,
++    /// Each side's cursor, as VS Code's two editors each keep one; change
++    /// navigation reads the modified side's.
++    cursors: [Option<Caret>; 2],
++    /// The side pressed last, whose cursor the guides follow.
++    cursor_side: DiffSide,
++    /// A change to center once the viewport has a height.
++    pending_reveal: Option<usize>,
+     ruler_drag: RulerDrag,
+     presentation_options: PresentationOptions,
+     syntax_highlighter: Option<DiffSyntaxHighlighter>,
+@@ -351,11 +395,15 @@ impl DiffState {
+         );
+         let files = files.into_iter().collect::<Vec<_>>();
+         let mut state = Self {
++            changes: change_blocks(&files),
+             expanded: vec![Vec::new(); files.len()],
+             presentations: vec![None; files.len()],
+             file_ixs: file_ixs(&files),
+             files,
+             mode: DiffMode::Unified,
++            inline_breakpoint: None,
++            inline_when_narrow: true,
++            width: px(0.),
+             context_lines: Some(3),
+             expansion_lines: 20,
+             min_collapsed_lines: 2,
+@@ -364,7 +412,6 @@ impl DiffState {
+             file_rows: Vec::new(),
+             header_rows: Vec::new(),
+             rows: Rc::default(),
+-            change_rows: Vec::new(),
+             list: ListState::new(0, ListAlignment::Top, px(0.)),
+             horizontal_scroll: ScrollHandle::new(),
+             focus,
+@@ -374,7 +421,9 @@ impl DiffState {
+             selection_anchor: None,
+             selection_cursor: None,
+             selecting: false,
+-            caret: None,
++            cursors: [None; 2],
++            cursor_side: DiffSide::Modified,
++            pending_reveal: None,
+             ruler_drag: RulerDrag::default(),
+             presentation_options: PresentationOptions {
+                 inline_unit: Some(DiffInlineUnit::Word),
+@@ -551,9 +600,30 @@ impl DiffState {
+     pub fn files(&self) -> &[DiffFile] {
+         &self.files
+     }
++    /// The mode asked for, side by side even while narrow enough to show
++    /// inline.
+     pub fn mode(&self) -> DiffMode {
+         self.mode
+     }
++    /// The mode shown: inline instead of side by side while the diff is no
++    /// wider than its inline breakpoint, as VS Code's `renderSideBySide`
++    /// observable is.
++    pub fn effective_mode(&self) -> DiffMode {
++        if self.inline_when_narrow && self.breakpoint_reached() {
++            DiffMode::Unified
++        } else {
++            self.mode
++        }
++    }
++    /// Whether the diff is side by side and no wider than its inline
++    /// breakpoint, VS Code's `diffEditorRenderSideBySideInlineBreakpointReached`,
++    /// which shows the menu item that turns showing inline then on and off.
++    pub fn breakpoint_reached(&self) -> bool {
++        self.mode == DiffMode::Split
++            && self
++                .inline_breakpoint
++                .is_some_and(|breakpoint| self.width > px(0.) && self.width <= breakpoint)
++    }
+     pub fn context_lines(&self) -> Option<usize> {
+         self.context_lines
+     }
+@@ -595,13 +665,20 @@ impl DiffState {
+     pub(crate) fn geometry(&self) -> &Rc<RefCell<SelectionGeometry>> {
+         &self.geometry
+     }
+-    /// Where the pointer last pressed in code; the guides follow it.
++    /// The cursor of the side pressed last; the guides follow it.
+     pub(crate) fn caret(&self) -> Option<Caret> {
+-        self.caret
++        self.cursors[self.cursor_side as usize]
+     }
++    /// The cursor of `side`.
++    pub(crate) fn cursor(&self, side: DiffSide) -> Option<Caret> {
++        self.cursors[side as usize]
++    }
++    /// Moves the cursor of the side pressed, as a click in either of VS
++    /// Code's editors moves only that editor's cursor.
+     pub(crate) fn set_caret(&mut self, caret: Caret, cx: &mut Context<Self>) {
+-        if self.caret != Some(caret) {
+-            self.caret = Some(caret);
++        if self.caret() != Some(caret) {
++            self.cursors[caret.side as usize] = Some(caret);
++            self.cursor_side = caret.side;
+             cx.notify();
+         }
+     }
+@@ -631,50 +708,232 @@ impl DiffState {
+         }
+         let resized = self.viewport != viewport;
+         self.viewport = viewport;
+-        wider || resized
++        // The first viewport with a height centers a change asked for
++        // before there was one.
++        let revealed = viewport.height > px(0.)
++            && self
++                .pending_reveal
++                .take()
++                .is_some_and(|change| self.reveal_change(change));
++        wider || resized || revealed
+     }
+ 
+     /// Replaces the files and resets expansion, selection and viewport.
+     /// Collapsed files stay collapsed when their path is still present.
+     pub fn set_files(&mut self, files: impl IntoIterator<Item = DiffFile>, cx: &mut Context<Self>) {
+-        if let Some(window) = self.window
++        self.show(files, DiffView::Fresh, cx);
++    }
++
++    /// What the diff shows apart from its files, to give back to
++    /// [`Self::show`] later, as VS Code's diff editor saves the view state
++    /// of the input it leaves.
++    pub fn view_state(&self, cx: &App) -> DiffViewState {
++        let top = self.list.logical_scroll_top();
++        DiffViewState {
++            files: self.files.clone(),
++            presentations: self.presentations.clone(),
++            presentation_options: self.presentation_options,
++            syntax_highlighter: self.syntax_highlighter.clone(),
++            top,
++            top_line: self.row_position(top.item_ix),
++            horizontal: self.horizontal_scroll.offset(),
++            cursors: self.cursors,
++            cursor_side: self.cursor_side,
++            pending_reveal: self.pending_reveal,
++            selected_lines: self.selected_lines.clone(),
++            selection_anchor: self.selection_anchor.clone(),
++            selection_cursor: self.selection_cursor.clone(),
++            text_selection: self.text_selection_keys(cx),
++            expanded: self.expanded.clone(),
++            collapsed: self.collapsed.clone(),
++            resolutions: self.resolutions.clone(),
++        }
++    }
++
++    /// Shows `files`, at the top with nothing selected, or as a view state
++    /// left them. Restored onto the files it was taken with, everything is as
++    /// it was, prepared syntax included. Onto files that changed, each
++    /// position moves with its text: the line at the top of the viewport stays
++    /// there, and the cursors, selected lines, selected text and revealed
++    /// regions follow their lines.
++    pub fn show(
++        &mut self,
++        files: impl IntoIterator<Item = DiffFile>,
++        view: DiffView,
++        cx: &mut Context<Self>,
++    ) {
++        let files: Vec<DiffFile> = files.into_iter().collect();
++        let saved = match view {
++            DiffView::Fresh => None,
++            DiffView::Restore(saved) => Some(saved),
++        };
++        // The text selection carries over only when it is still the one the
++        // view state was taken with: the diff shows the same files, changed.
++        let keep_selection = saved.as_ref().is_some_and(|saved| {
++            saved.text_selection.is_some() && saved.text_selection == self.text_selection_keys(cx)
++        });
++        if !keep_selection
++            && let Some(window) = self.window
+             && self.selection_is_local(cx)
+         {
+             TextSelection::clear_for_window(window, cx);
+         }
+-        self.files = files.into_iter().collect();
++        self.files = files;
+         self.file_ixs = file_ixs(&self.files);
+-        self.collapsed
+-            .retain(|path| self.file_ixs.contains_key(path));
+-        self.resolutions.clear();
+-        self.expanded = vec![Vec::new(); self.files.len()];
++        self.changes = change_blocks(&self.files);
+         self.reset_presentation();
+         self.layout = None;
+         self.annotations.clear();
+         self.selection.set_local_selection(false, cx);
+         self.selection.set_fallback_copy_text("", cx);
+-        self.selected_lines = None;
+-        self.selection_anchor = None;
+-        self.selection_cursor = None;
+         self.selecting = false;
+-        self.caret = None;
+         self.geometry.borrow_mut().clear();
+-        self.rebuild(true);
+-        self.horizontal_scroll.set_offset(point(px(0.), px(0.)));
++        match saved {
++            None => {
++                self.collapsed
++                    .retain(|path| self.file_ixs.contains_key(path));
++                self.resolutions.clear();
++                self.expanded = vec![Vec::new(); self.files.len()];
++                self.selected_lines = None;
++                self.selection_anchor = None;
++                self.selection_cursor = None;
++                self.cursors = [None; 2];
++                self.pending_reveal = None;
++                self.rebuild(true);
++                self.horizontal_scroll.set_offset(point(px(0.), px(0.)));
++            }
++            Some(saved) => self.restore(saved, keep_selection, cx),
++        }
+         self.ensure_presentation(cx);
+         cx.notify();
+     }
+ 
++    /// Applies a view state to the files just installed.
++    fn restore(&mut self, saved: DiffViewState, keep_selection: bool, cx: &mut Context<Self>) {
++        let same = saved.files.len() == self.files.len()
++            && saved.files.iter().zip(&self.files).all(|(old, new)| old.same(new));
++        let top_line;
++        if same {
++            if saved.presentation_options == self.presentation_options
++                && same_highlighter(&saved.syntax_highlighter, &self.syntax_highlighter)
++            {
++                self.presentations = saved.presentations;
++            }
++            self.expanded = saved.expanded;
++            self.cursors = saved.cursors;
++            self.selected_lines = saved.selected_lines;
++            self.selection_anchor = saved.selection_anchor;
++            self.selection_cursor = saved.selection_cursor;
++            self.pending_reveal = saved.pending_reveal;
++            self.resolutions = saved.resolutions;
++            top_line = saved.top_line;
++        } else {
++            let moved = Moved::new(&saved.files, &self.files);
++            self.expanded = (0..self.files.len())
++                .map(|file| moved.expanded(file, &saved.expanded))
++                .collect();
++            self.cursors = saved.cursors.map(|caret| caret.and_then(|caret| moved.caret(caret)));
++            self.selected_lines = saved.selected_lines.and_then(|range| moved.range(&range));
++            self.selection_anchor =
++                saved.selection_anchor.and_then(|position| moved.position(&position));
++            self.selection_cursor =
++                saved.selection_cursor.and_then(|position| moved.position(&position));
++            self.pending_reveal = None;
++            self.resolutions.clear();
++            top_line = saved.top_line.and_then(|position| moved.position(&position));
++            if keep_selection {
++                // A selection's start takes text inserted at it, and its end
++                // text inserted at it too: the selection grows.
++                self.selection.remap_content_keys(
++                    |key, start| {
++                        let (file, side, offset) = decode_key(key.value());
++                        let bias = if start { Bias::Before } else { Bias::After };
++                        let (file, offset) =
++                            moved.offset(file, side, offset, bias).unwrap_or((file, offset));
++                        TextSelectionContentKey::new(encode_key(file, side, offset))
++                    },
++                    cx,
++                );
++            }
++        }
++        self.selection
++            .set_local_selection(self.selected_lines.is_some(), cx);
++        self.collapsed = saved.collapsed;
++        self.collapsed
++            .retain(|path| self.file_ixs.contains_key(path));
++        self.cursor_side = saved.cursor_side;
++        self.rebuild(true);
++        // The top line keeps its place in the viewport, wherever its row
++        // went; at the very top, above any line, the list stays there.
++        let top = top_line
++            .filter(|_| saved.top != ListOffset::default())
++            .and_then(|line| self.source_row(&line))
++            .map_or(saved.top, |item_ix| ListOffset {
++                item_ix,
++                offset_in_item: saved.top.offset_in_item,
++            });
++        self.list.scroll_to(top);
++        self.horizontal_scroll.set_offset(saved.horizontal);
++    }
++
++    /// The text selection's keys while it is the diff's.
++    fn text_selection_keys(&self, cx: &App) -> Option<(u64, u64)> {
++        let snapshot = self.selection.snapshot(cx)?;
++        let entity = Some(self.selection.entity_id());
++        (snapshot.anchor().entity_id() == entity && snapshot.cursor().entity_id() == entity)
++            .then(|| {
++                Some((
++                    snapshot.anchor().content_key()?.value(),
++                    snapshot.cursor().content_key()?.value(),
++                ))
++            })
++            .flatten()
++    }
++
+     /// Changes the display mode while preserving source-line selection and a
+     /// nearby source row.
+     pub fn set_mode(&mut self, mode: DiffMode, cx: &mut Context<Self>) {
+-        if self.mode == mode {
+-            return;
++        if self.mode != mode {
++            self.update_mode(|state| state.mode = mode);
++            cx.notify();
++        }
++    }
++
++    /// Sets the widest the diff is when it could show inline instead of side
++    /// by side; `None`, the default, never does.
++    pub fn set_inline_breakpoint(&mut self, breakpoint: Option<Pixels>, cx: &mut Context<Self>) {
++        if self.inline_breakpoint != breakpoint {
++            self.update_mode(|state| state.inline_breakpoint = breakpoint);
++            cx.notify();
+         }
+-        self.mode = mode;
+-        self.rebuild_at_anchor();
+-        self.horizontal_scroll.set_offset(point(px(0.), px(0.)));
+-        cx.notify();
++    }
++
++    /// Sets whether the diff shows inline once it is no wider than its
++    /// inline breakpoint. Default is `true`.
++    pub fn set_inline_when_narrow(&mut self, inline: bool, cx: &mut Context<Self>) {
++        if self.inline_when_narrow != inline {
++            self.update_mode(|state| state.inline_when_narrow = inline);
++            cx.notify();
++        }
++    }
++
++    /// Records the diff's own width. Returns whether the mode shown changed,
++    /// so the frame must be laid out again.
++    pub(crate) fn record_width(&mut self, width: Pixels) -> bool {
++        self.width != width && self.update_mode(|state| state.width = width)
++    }
++
++    /// Applies a change that may change the mode shown, keeping the top
++    /// source row when it does. Returns whether it did.
++    fn update_mode(&mut self, change: impl FnOnce(&mut Self)) -> bool {
++        let shown = self.effective_mode();
++        change(self);
++        let changed = self.effective_mode() != shown;
++        if changed {
++            self.rebuild_at_anchor();
++            self.horizontal_scroll.set_offset(point(px(0.), px(0.)));
++        }
++        changed
+     }
+ 
+     /// Sets surrounding context. `None` shows every supplied patch line.
+@@ -860,10 +1119,12 @@ impl DiffState {
+     }
+ 
+     /// Scrolls to the header of the file at `path`, a [`DiffFile::path`].
++    /// The modified cursor moves to the file's first line, so change
++    /// navigation goes on from there.
+     pub fn scroll_to_file(&mut self, path: &str, cx: &mut Context<Self>) {
+-        let Some(item_ix) = self
++        let Some((file, item_ix)) = self
+             .file_ix(path)
+-            .and_then(|file| self.header_rows.get(file).copied())
++            .and_then(|file| Some((file, self.header_rows.get(file).copied()?)))
+         else {
+             return;
+         };
+@@ -871,17 +1132,268 @@ impl DiffState {
+             item_ix,
+             offset_in_item: px(0.),
+         });
++        if self.files[file].lines_count(DiffSide::Modified) > 0 {
++            self.cursors[DiffSide::Modified as usize] = Some(Caret {
++                file,
++                side: DiffSide::Modified,
++                line: 0,
++                column: 0,
++            });
++        }
+         cx.notify();
+     }
+ 
+-    /// Moves to the next changed group after the current viewport, across files,
+-    /// wrapping to the first once the list is scrolled to its end.
+-    pub fn next_change(&mut self, cx: &mut Context<Self>) {
+-        self.move_change(true, cx);
++    /// Where the modified side of the first file is: the selected text on
++    /// it, or else its selected lines, or else its cursor, at line 1 without
++    /// one, as an editor's position; and its first line in view, or with
++    /// unchanged regions folded, that of the run of lines in view that meets
++    /// the selection, as `visibleRanges` with a fold has a range each side.
++    pub fn reveal_position(&self, cx: &App) -> Option<DiffRevealPosition> {
++        let document = self.files.first()?;
++        let lines = document.lines(DiffSide::Modified);
++        let at = |ix: usize, offset: usize| DiffTextPosition {
++            line: lines[ix].line_number(),
++            offset: offset.min(lines[ix].text().len()),
++        };
++        let line_at = |offset: usize| {
++            lines
++                .partition_point(|line| line.source().end <= offset)
++                .min(lines.len().saturating_sub(1))
++        };
++        let text = super::selection::selected_source_range(&self.selection, cx)
++            .filter(|(file, side, _)| *file == 0 && *side == DiffSide::Modified)
++            .filter(|_| !lines.is_empty())
++            .map(|(_, _, range)| {
++                let (start, end) = (line_at(range.start), line_at(range.end));
++                (
++                    at(start, range.start - lines[start].source().start),
++                    at(end, range.end - lines[end].source().start),
++                )
++            });
++        let selected_lines = || {
++            let range = self.selected_lines.as_ref()?;
++            let modified = range.is_single_side() && range.side() == DiffSide::Modified;
++            if !modified || range.path() != document.path() {
++                return None;
++            }
++            let start = document.line_index(DiffSide::Modified, range.start().min(range.end()))?;
++            let end = document.line_index(DiffSide::Modified, range.start().max(range.end()))?;
++            // Whole lines, as a click on line numbers selects them.
++            let end = match lines.get(end + 1) {
++                Some(_) => at(end + 1, 0),
++                None => at(end, usize::MAX),
++            };
++            Some((at(start, 0), end))
++        };
++        let cursor = || {
++            let caret = self.cursor(DiffSide::Modified).filter(|caret| caret.file == 0)?;
++            let offset = display_offset(lines.get(caret.line)?.display(), caret.column);
++            let position = at(caret.line, lines[caret.line].source_offset(offset));
++            Some((position, position))
++        };
++        let start = DiffTextPosition { line: 1, offset: 0 };
++        let selection = text
++            .or_else(selected_lines)
++            .or_else(cursor)
++            .unwrap_or((start, start));
++        let runs = self.visible_line_runs();
++        let first_visible_line = runs
++            .iter()
++            .find(|(first, last)| *first <= selection.1.line && selection.0.line <= *last)
++            .or(runs.first())
++            .map_or(selection.0.line, |(first, _)| *first);
++        Some(DiffRevealPosition {
++            selection,
++            first_visible_line,
++        })
+     }
+-    /// Moves to the previous changed group before the current viewport, across files.
+-    pub fn previous_change(&mut self, cx: &mut Context<Self>) {
+-        self.move_change(false, cx);
++
++    /// The runs of modified lines of the first file in the viewport, one-based
++    /// and inclusive, split where a fold hides lines.
++    fn visible_line_runs(&self) -> Vec<(usize, usize)> {
++        let Some(document) = self.files.first() else {
++            return Vec::new();
++        };
++        let top = self.list.logical_scroll_top();
++        let mut runs: Vec<(usize, usize)> = Vec::new();
++        let mut split = true;
++        let mut remaining = self.viewport.height.max(px(1.)) + top.offset_in_item;
++        let mut ix = top.item_ix;
++        while ix < self.rows.len() && remaining > px(0.) {
++            match &self.rows[ix] {
++                DisplayRow::Code {
++                    file: 0,
++                    modified: Some(line),
++                    ..
++                } => {
++                    let line = document.line_number(DiffSide::Modified, *line);
++                    match runs.last_mut().filter(|_| !split) {
++                        Some(run) => run.1 = line,
++                        None => runs.push((line, line)),
++                    }
++                    split = false;
++                }
++                DisplayRow::Fold { .. } => split = true,
++                _ => {}
++            }
++            remaining -= self.row_height_at(ix);
++            ix += 1;
++        }
++        runs
++    }
++
++    /// Whether there is a change to go to; VS Code's `hasChanges`, which
++    /// enables its previous / next change buttons.
++    pub fn has_changes(&self) -> bool {
++        !self.changes.is_empty()
++    }
++
++    /// Goes to the next change, or the previous one, from the modified
++    /// side's cursor, wrapping around; VS Code's `goToDiff`. The cursor moves
++    /// to the change's first line, and the change is centered.
++    pub fn go_to_change(&mut self, forward: bool, cx: &mut Context<Self>) {
++        if let Some(change) = self.change_from_cursor(forward) {
++            self.go_to(change);
++            cx.notify();
++        }
++    }
++
++    /// Goes to the first change, as VS Code's `revealFirstDiff` does when a
++    /// diff first shows; nothing happens without changes.
++    pub fn go_to_first_change(&mut self, cx: &mut Context<Self>) {
++        if self.has_changes() {
++            self.go_to(0);
++            cx.notify();
++        }
++    }
++
++    /// The change `goToDiff` picks. Its base is the modified cursor's line,
++    /// line 1 of the first file without one, as a fresh editor's position.
++    fn change_from_cursor(&self, forward: bool) -> Option<usize> {
++        let changes = &self.changes;
++        if changes.is_empty() {
++            return None;
++        }
++        let (file, line) = self
++            .cursor(DiffSide::Modified)
++            .and_then(|caret| {
++                let line = self.files.get(caret.file)?.lines(DiffSide::Modified).get(caret.line)?;
++                Some((caret.file, line.line_number()))
++            })
++            .unwrap_or((0, 1));
++        let key = |change: &ChangeBlock| (change.file, change.line);
++        if forward {
++            // `getLineCount() === lineNumber` goes back to the first change.
++            let next = if line == line_count(&self.files[file]) {
++                changes.iter().position(|change| change.file > file)
++            } else {
++                changes.iter().position(|change| key(change) > (file, line))
++            };
++            Some(next.unwrap_or(0))
++        } else {
++            Some(
++                changes
++                    .iter()
++                    .rposition(|change| key(change) < (file, line))
++                    .unwrap_or(changes.len() - 1),
++            )
++        }
++    }
++
++    /// Puts the modified cursor at the first line of `change`, at column 1,
++    /// and centers the change; VS Code's `_goTo`.
++    fn go_to(&mut self, change: usize) {
++        let ChangeBlock { file, line, .. } = self.changes[change].clone();
++        let lines = self.files[file].lines(DiffSide::Modified);
++        // A deletion at the end starts past the last line, which a cursor
++        // clamps to, as an editor's position does.
++        let ix = lines.partition_point(|source| source.line_number() < line);
++        if let Some(ix) = ix.min(lines.len()).checked_sub(usize::from(ix == lines.len())) {
++            self.cursors[DiffSide::Modified as usize] = Some(Caret {
++                file,
++                side: DiffSide::Modified,
++                line: ix,
++                column: 0,
++            });
++            self.cursor_side = DiffSide::Modified;
++        }
++        if self.collapsed.remove(self.files[file].path().as_str()) {
++            self.rebuild_at_anchor();
++        }
++        if !self.reveal_change(change) {
++            self.pending_reveal = Some(change);
++        }
++    }
++
++    /// Scrolls `change` to the middle of the viewport, or its first row to
++    /// the top when it is taller; VS Code's `revealRangeInCenter`. Returns
++    /// `false` while the viewport has no height to center in.
++    fn reveal_change(&mut self, change: usize) -> bool {
++        let viewport = self.viewport.height;
++        let Some(rows) = self.changes.get(change).and_then(|change| self.change_rows(change)) else {
++            return true;
++        };
++        if viewport <= px(0.) {
++            return false;
++        }
++        let height = rows.clone().map(|row| self.row_height_at(row)).fold(px(0.), |a, b| a + b);
++        let top = if height > viewport {
++            ListOffset {
++                item_ix: rows.start,
++                offset_in_item: px(0.),
++            }
++        } else {
++            self.offset_above(rows.start, (viewport - height) / 2.)
++        };
++        self.list.scroll_to(top);
++        true
++    }
++
++    /// The rows showing a change: from its first to its last line on either side.
++    fn change_rows(&self, change: &ChangeBlock) -> Option<Range<usize>> {
++        let file = &self.files[change.file];
++        let rows = self.file_rows.get(change.file)?;
++        let shown = file.pairs()[change.pairs.clone()].iter().flat_map(|pair| {
++            [
++                pair.original().and_then(|ix| rows.original.get(ix).copied().flatten()),
++                pair.modified().and_then(|ix| rows.modified.get(ix).copied().flatten()),
++            ]
++        });
++        let (first, last) = shown.flatten().fold((usize::MAX, 0), |(first, last), row| {
++            (first.min(row), last.max(row))
++        });
++        (first <= last).then(|| first..last + 1)
++    }
++
++    /// The scroll position that leaves `distance` above row `ix`, stopping at
++    /// the top of the list: the walk up covers one viewport of rows at most.
++    fn offset_above(&self, ix: usize, distance: Pixels) -> ListOffset {
++        let mut remaining = distance;
++        let mut item_ix = ix;
++        while item_ix > 0 && remaining > px(0.) {
++            let height = self.row_height_at(item_ix - 1);
++            item_ix -= 1;
++            if height > remaining {
++                return ListOffset {
++                    item_ix,
++                    offset_in_item: height - remaining,
++                };
++            }
++            remaining -= height;
++        }
++        ListOffset {
++            item_ix,
++            offset_in_item: px(0.),
++        }
++    }
++
++    /// A row's measured height, or the code-row height for one not measured.
++    fn row_height_at(&self, ix: usize) -> Pixels {
++        self.list
++            .bounds_for_item(ix)
++            .map(|bounds| bounds.size.height)
++            .or(self.row_height)
++            .unwrap_or(px(20.))
+     }
+ 
+     /// Reveals part or all of a collapsed unchanged range.
+@@ -980,7 +1492,7 @@ impl DiffState {
+     /// follow patch order.
+     fn can_extend(&self, anchor: &DiffLinePosition, position: &DiffLinePosition) -> bool {
+         anchor.path() == position.path()
+-            && (anchor.side() == position.side() || self.mode == DiffMode::Unified)
++            && (anchor.side() == position.side() || self.effective_mode() == DiffMode::Unified)
+     }
+ 
+     /// Finishes an active line-number gesture.
+@@ -988,11 +1500,30 @@ impl DiffState {
+         if !std::mem::take(&mut self.selecting) {
+             return;
+         }
++        self.move_cursor_to_selection_end();
+         if let Some(range) = self.selected_lines.clone() {
+             cx.emit(DiffEvent::SelectionEnded(range));
+         }
+     }
+ 
++    /// Puts the cursor of the side a line selection ended on at the start of
++    /// its last line, as selecting lines in an editor leaves its cursor there.
++    fn move_cursor_to_selection_end(&mut self) {
++        let Some(end) = self.selection_cursor.clone() else {
++            return;
++        };
++        let (Some(file), Some(line)) = (self.file_ix(end.path()), self.line_index(&end)) else {
++            return;
++        };
++        self.cursors[end.side() as usize] = Some(Caret {
++            file,
++            side: end.side(),
++            line,
++            column: 0,
++        });
++        self.cursor_side = end.side();
++    }
++
+     /// Selects one line, or extends to it, as a complete gesture.
+     #[cfg(test)]
+     pub(crate) fn click_line(
+@@ -1035,6 +1566,7 @@ impl DiffState {
+         TextSelection::clear(window, cx);
+         window.focus(&self.focus, cx);
+         let range = self.select_user_range(anchor, position.clone(), cx);
++        self.move_cursor_to_selection_end();
+         cx.emit(DiffEvent::SelectionEnded(range));
+         if let Some(row) = self.expand_line(&position) {
+             self.list.scroll_to_reveal_item(row);
+@@ -1252,42 +1784,6 @@ impl DiffState {
+         range
+     }
+ 
+-    fn move_change(&mut self, forward: bool, cx: &mut Context<Self>) {
+-        let top = self.list.logical_scroll_top().item_ix;
+-        let groups = &self.change_rows;
+-        let target = if forward {
+-            // Scrolled to the end, the list clamps any later change below the
+-            // top, so the top never passes it and the key would stop there.
+-            // The last row's bounds answer even when the rows above the
+-            // viewport were never measured, as after a jump to the end.
+-            let at_end = self
+-                .list
+-                .item_count()
+-                .checked_sub(1)
+-                .and_then(|last| self.list.bounds_for_item(last))
+-                .is_some_and(|last| last.bottom() <= self.list.viewport_bounds().bottom());
+-            groups
+-                .get(groups.partition_point(|ix| *ix <= top))
+-                .copied()
+-                .filter(|_| !at_end)
+-                .or(groups.first().copied())
+-        } else {
+-            groups
+-                .partition_point(|ix| *ix < top)
+-                .checked_sub(1)
+-                .and_then(|ix| groups.get(ix))
+-                .copied()
+-                .or(groups.last().copied())
+-        };
+-        if let Some(ix) = target {
+-            self.list.scroll_to(ListOffset {
+-                item_ix: ix,
+-                offset_in_item: px(0.),
+-            });
+-            cx.notify();
+-        }
+-    }
+-
+     /// The source line shown by a row, looking past headers within its file.
+     fn row_position(&self, ix: usize) -> Option<DiffLinePosition> {
+         let row = self.rows.get(ix)?;
+@@ -1348,7 +1844,6 @@ impl DiffState {
+     fn rebuild(&mut self, reset: bool) {
+         let rows = self.project_rows();
+         self.file_rows = source_rows(&self.files, &rows);
+-        self.change_rows = changed_groups(&rows);
+         self.header_rows = rows
+             .iter()
+             .enumerate()
+@@ -1409,7 +1904,7 @@ impl DiffState {
+                     &mut rows,
+                     ix,
+                     file,
+-                    self.mode,
++                    self.effective_mode(),
+                     self.context_lines,
+                     self.min_collapsed_lines,
+                     &self.expanded[ix],
+@@ -1529,6 +2024,15 @@ fn range_between(anchor: &DiffLinePosition, cursor: &DiffLinePosition) -> DiffLi
+     }
+ }
+ 
++/// Whether two highlighters are the same one.
++fn same_highlighter(a: &Option<DiffSyntaxHighlighter>, b: &Option<DiffSyntaxHighlighter>) -> bool {
++    match (a, b) {
++        (None, None) => true,
++        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
++        _ => false,
++    }
++}
++
+ fn file_ixs(files: &[DiffFile]) -> HashMap<SharedString, usize> {
+     let mut ixs = HashMap::with_capacity(files.len());
+     for (ix, file) in files.iter().enumerate() {
+@@ -1578,16 +2082,75 @@ fn source_rows(files: &[DiffFile], rows: &[DisplayRow]) -> Vec<FileRows> {
+     file_rows
+ }
+ 
+-fn changed_groups(rows: &[DisplayRow]) -> Vec<usize> {
+-    let changed = |row: &DisplayRow| matches!(row, DisplayRow::Code { changed: true, .. });
+-    rows.iter()
+-        .enumerate()
+-        .filter_map(|(ix, row)| {
+-            (changed(row)
+-                && (ix == 0 || !changed(&rows[ix - 1]) || rows[ix - 1].file() != row.file()))
+-            .then_some(ix)
+-        })
+-        .collect()
++/// The byte offset in `display` of the visible column `column`.
++fn display_offset(display: &str, column: u32) -> usize {
++    let mut width = 0;
++    for (offset, ch) in display.char_indices() {
++        if width >= column {
++            return offset;
++        }
++        width += unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0) as u32;
++    }
++    display.len()
++}
++
++/// Every change of every file, in file then line order.
++fn change_blocks(files: &[DiffFile]) -> Vec<ChangeBlock> {
++    let mut changes = Vec::new();
++    for (file_ix, file) in files.iter().enumerate() {
++        let pairs = file.pairs();
++        let modified_line = |pair: &super::document::LinePair| {
++            pair.modified()
++                .map(|ix| file.line_number(DiffSide::Modified, ix))
++        };
++        let hunks = if file.hunks().is_empty() {
++            vec![0..pairs.len()]
++        } else {
++            file.hunks().iter().map(|hunk| hunk.pairs()).collect()
++        };
++        for hunk in hunks {
++            // The modified line before the current run.
++            let mut before = None;
++            let mut ix = hunk.start;
++            while ix < hunk.end {
++                if !pairs[ix].is_changed() {
++                    before = modified_line(&pairs[ix]).or(before);
++                    ix += 1;
++                    continue;
++                }
++                let start = ix;
++                while ix < hunk.end && pairs[ix].is_changed() {
++                    ix += 1;
++                }
++                let run = &pairs[start..ix];
++                let line = run
++                    .iter()
++                    .find_map(modified_line)
++                    .or_else(|| pairs[ix..hunk.end].iter().find_map(modified_line))
++                    .or(before.map(|line| line + 1))
++                    .unwrap_or(1);
++                before = run.iter().rev().find_map(modified_line).or(before);
++                changes.push(ChangeBlock {
++                    file: file_ix,
++                    line,
++                    pairs: start..ix,
++                });
++            }
++        }
++    }
++    changes
++}
++
++/// The modified side's line count as an editor counts it: a final line
++/// ending starts one more, empty line.
++fn line_count(file: &DiffFile) -> usize {
++    let lines = file.lines(DiffSide::Modified);
++    match lines.last() {
++        Some(last) => {
++            last.line_number() + usize::from(file.source(DiffSide::Modified).ends_with('\n'))
++        }
++        None => 1,
++    }
+ }
+ 
+ const SIDE_BIT: u64 = 1 << 40;
+diff --git a/src/diff/tests.rs b/src/diff/tests.rs
+index c293b5e..a7372c2 100644
+--- a/src/diff/tests.rs
++++ b/src/diff/tests.rs
+@@ -291,17 +291,18 @@ fn change_navigation_wraps_groups_and_unchanged_documents_stay_in_place(cx: &mut
+     state.update(cx, |state, cx| {
+         state.set_mode(DiffMode::Split, cx);
+         state.set_context_lines(None, cx);
+-        state.list().scroll_to(ListOffset::default());
+-        state.next_change(cx);
+-        assert_eq!(state.list().logical_scroll_top().item_ix, 2);
+-        state.next_change(cx);
+-        assert_eq!(state.list().logical_scroll_top().item_ix, 4);
+-        state.next_change(cx);
+-        assert_eq!(state.list().logical_scroll_top().item_ix, 2);
+-        state.previous_change(cx);
+-        assert_eq!(state.list().logical_scroll_top().item_ix, 4);
+-        state.previous_change(cx);
+-        assert_eq!(state.list().logical_scroll_top().item_ix, 2);
++        // From the cursor, not the viewport: line 1 to start with.
++        let line = |state: &DiffState| state.cursor(DiffSide::Modified).map(|caret| caret.line);
++        state.go_to_change(true, cx);
++        assert_eq!(line(state), Some(1));
++        state.go_to_change(true, cx);
++        assert_eq!(line(state), Some(3));
++        state.go_to_change(true, cx);
++        assert_eq!(line(state), Some(1));
++        state.go_to_change(false, cx);
++        assert_eq!(line(state), Some(3));
++        state.go_to_change(false, cx);
++        assert_eq!(line(state), Some(1));
+     });
+ 
+     let same =
+@@ -312,8 +313,8 @@ fn change_navigation_wraps_groups_and_unchanged_documents_stay_in_place(cx: &mut
+             item_ix: 1,
+             offset_in_item: px(0.),
+         });
+-        state.next_change(cx);
+-        state.previous_change(cx);
++        state.go_to_change(true, cx);
++        state.go_to_change(false, cx);
+         assert_eq!(state.list().logical_scroll_top().item_ix, 1);
+     });
+ }
+diff --git b/src/diff/view_state.rs b/src/diff/view_state.rs
+new file mode 100644
+index 0000000..a23901c
+--- /dev/null
++++ b/src/diff/view_state.rs
+@@ -0,0 +1,402 @@
++// Added by Whit; its patches/ folder holds the changes.
++//! A diff's view state, kept apart from the diff while another one shows, as
++//! VS Code's diff editor saves and restores the view state of each input
++//! (`saveViewState` / `restoreViewState`), and carried across a change of
++//! the files by moving each position with its text: lines through a line
++//! diff of the side's source, as Zed's scroll anchor stays on its text
++//! (`crates/editor/src/scroll.rs`), and selection ends through a character
++//! diff of the lines replaced around them, as Monaco moves a selection with
++//! an edit (`TrackedRangeStickiness.AlwaysGrowsWhenTypingAtEdges`).
++use std::{
++    cell::RefCell,
++    collections::{HashMap, HashSet},
++    ops::Range,
++    rc::Rc,
++    sync::Arc,
++    time::Duration,
++};
++
++use gpui::{ListOffset, Pixels, Point, SharedString};
++use similar::{DiffOp, DiffTag, TextDiff};
++
++use super::{
++    DiffConflictResolution, DiffFile, DiffLinePosition, DiffLineRange, DiffSide,
++    presentation::{DiffSyntaxHighlighter, FilePresentation, PresentationOptions},
++    state::Caret,
++};
++
++/// What a [`super::DiffState`] shows apart from its files: where it is
++/// scrolled, its cursors, the selected lines and text, and which unchanged
++/// regions and files are open. Take it with [`super::DiffState::view_state`],
++/// give it back with [`DiffView::Restore`]. Cloning is cheap.
++#[derive(Clone)]
++pub struct DiffViewState {
++    pub(crate) files: Vec<DiffFile>,
++    pub(crate) presentations: Vec<Option<Arc<FilePresentation>>>,
++    pub(crate) presentation_options: PresentationOptions,
++    pub(crate) syntax_highlighter: Option<DiffSyntaxHighlighter>,
++    /// The list's top, and the source line it shows, which outlives a
++    /// change of rows.
++    pub(crate) top: ListOffset,
++    pub(crate) top_line: Option<DiffLinePosition>,
++    pub(crate) horizontal: Point<Pixels>,
++    pub(crate) cursors: [Option<Caret>; 2],
++    pub(crate) cursor_side: DiffSide,
++    pub(crate) pending_reveal: Option<usize>,
++    pub(crate) selected_lines: Option<DiffLineRange>,
++    pub(crate) selection_anchor: Option<DiffLinePosition>,
++    pub(crate) selection_cursor: Option<DiffLinePosition>,
++    /// The text selection's two keys, while it was the diff's.
++    pub(crate) text_selection: Option<(u64, u64)>,
++    /// Pair ranges revealed in each file.
++    pub(crate) expanded: Vec<Vec<Range<usize>>>,
++    pub(crate) collapsed: HashSet<SharedString>,
++    pub(crate) resolutions: HashMap<(SharedString, usize), DiffConflictResolution>,
++}
++
++impl DiffViewState {
++    /// The files it was taken with. Show them again to restore it exactly,
++    /// prepared syntax included; other files move it with their text.
++    pub fn files(&self) -> &[DiffFile] {
++        &self.files
++    }
++}
++
++/// How [`super::DiffState::show`] places new files.
++pub enum DiffView {
++    /// At the top, nothing selected or expanded.
++    Fresh,
++    /// As a view state left them, moved with the text where the files differ.
++    Restore(DiffViewState),
++}
++
++/// Where a position exactly at an insertion goes: before it, as a
++/// selection's start does so that the selection grows, or after it.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) enum Bias {
++    Before,
++    After,
++}
++
++/// The longest a diff for moving positions may take; past it `similar`
++/// gives a coarser diff, which still maps every position.
++const TIMEOUT: Duration = Duration::from_millis(200);
++
++/// Moves positions on one side of a file from its old source to its new one.
++pub(crate) struct LineMap {
++    /// `None` when the source is the same.
++    ops: Option<Vec<DiffOp>>,
++    old: SharedString,
++    new: SharedString,
++    /// Where each line starts, then the end of the source.
++    old_starts: Vec<usize>,
++    new_starts: Vec<usize>,
++}
++
++fn line_starts(file: &DiffFile, side: DiffSide) -> Vec<usize> {
++    let lines = file.lines(side);
++    let mut starts: Vec<usize> = lines.iter().map(|line| line.source().start).collect();
++    starts.push(lines.last().map_or(0, |line| line.source().end));
++    starts
++}
++
++impl LineMap {
++    pub(crate) fn new(old: &DiffFile, new: &DiffFile, side: DiffSide) -> Self {
++        let (old_text, new_text) = (old.source(side), new.source(side));
++        let old_starts = line_starts(old, side);
++        let new_starts = line_starts(new, side);
++        let ops = (old_text != new_text || old_starts != new_starts).then(|| {
++            fn lines<'t>(text: &'t str, starts: &[usize]) -> Vec<&'t str> {
++                starts.windows(2).map(|pair| &text[pair[0]..pair[1]]).collect()
++            }
++            let (old_lines, new_lines) = (lines(old_text, &old_starts), lines(new_text, &new_starts));
++            TextDiff::configure()
++                .timeout(TIMEOUT)
++                .diff_slices(&old_lines, &new_lines)
++                .ops()
++                .to_vec()
++        });
++        Self {
++            ops,
++            old: old_text.to_owned().into(),
++            new: new_text.to_owned().into(),
++            old_starts,
++            new_starts,
++        }
++    }
++
++    fn new_lines(&self) -> usize {
++        self.new_starts.len() - 1
++    }
++
++    /// The new index of the old line `ix`: the same text, the line that
++    /// replaced it, or for a deleted line the one after it.
++    pub(crate) fn line(&self, ix: usize) -> Option<usize> {
++        let mapped = match &self.ops {
++            None => ix,
++            Some(ops) => ops
++                .iter()
++                .find_map(|op| {
++                    let (tag, old, new) = op.as_tag_tuple();
++                    if !old.contains(&ix) {
++                        return None;
++                    }
++                    Some(match tag {
++                        DiffTag::Equal => new.start + (ix - old.start),
++                        DiffTag::Replace => new.start + (ix - old.start).min(new.len() - 1),
++                        DiffTag::Delete | DiffTag::Insert => new.start,
++                    })
++                })
++                .unwrap_or(self.new_lines()),
++        };
++        Some(mapped.min(self.new_lines().checked_sub(1)?))
++    }
++
++    /// The new byte offset of the old byte offset `offset`. A deleted
++    /// character moves to where it was deleted.
++    pub(crate) fn offset(&self, offset: usize, bias: Bias) -> usize {
++        let Some(ops) = &self.ops else {
++            return offset.min(self.new.len());
++        };
++        let line = self
++            .old_starts
++            .partition_point(|start| *start <= offset)
++            .saturating_sub(1);
++        for op in ops {
++            let (tag, old, new) = op.as_tag_tuple();
++            if tag == DiffTag::Insert {
++                if old.start == line && offset == self.old_starts[line] && bias == Bias::Before {
++                    return self.new_starts[new.start];
++                }
++                continue;
++            }
++            if !old.contains(&line) {
++                continue;
++            }
++            return match tag {
++                DiffTag::Equal => {
++                    self.new_starts[new.start + (line - old.start)] + (offset - self.old_starts[line])
++                }
++                DiffTag::Delete => self.new_starts[new.start],
++                _ => {
++                    let old_block = self.old_starts[old.start]..self.old_starts[old.end];
++                    let new_block = self.new_starts[new.start]..self.new_starts[new.end];
++                    new_block.start
++                        + char_offset(
++                            &self.old[old_block.clone()],
++                            &self.new[new_block],
++                            offset - old_block.start,
++                            bias,
++                        )
++                }
++            };
++        }
++        self.new.len()
++    }
++
++    /// The new number of an old one-based line number.
++    pub(crate) fn line_number(&self, old: &DiffFile, new: &DiffFile, side: DiffSide, line: usize) -> Option<usize> {
++        let ix = old
++            .lines(side)
++            .partition_point(|source| source.line_number() < line)
++            .min(old.lines_count(side).checked_sub(1)?);
++        Some(new.line_number(side, self.line(ix)?))
++    }
++}
++
++/// Moves positions from the files a view state was taken with to the files
++/// shown now, matching files by path and mapping each side's lines once.
++pub(crate) struct Moved<'a> {
++    old: &'a [DiffFile],
++    new: &'a [DiffFile],
++    new_of_old: Vec<Option<usize>>,
++    maps: RefCell<HashMap<(usize, DiffSide), Rc<LineMap>>>,
++}
++
++impl<'a> Moved<'a> {
++    pub(crate) fn new(old: &'a [DiffFile], new: &'a [DiffFile]) -> Self {
++        let new_of_old = old
++            .iter()
++            .map(|file| new.iter().position(|other| other.path() == file.path()))
++            .collect();
++        Self {
++            old,
++            new,
++            new_of_old,
++            maps: RefCell::default(),
++        }
++    }
++
++    /// The line map of `side` of the old file `file`, and the new file's index.
++    fn map(&self, file: usize, side: DiffSide) -> Option<(usize, Rc<LineMap>)> {
++        let new = (*self.new_of_old.get(file)?)?;
++        let map = self
++            .maps
++            .borrow_mut()
++            .entry((file, side))
++            .or_insert_with(|| Rc::new(LineMap::new(&self.old[file], &self.new[new], side)))
++            .clone();
++        Some((new, map))
++    }
++
++    pub(crate) fn caret(&self, caret: Caret) -> Option<Caret> {
++        let (file, map) = self.map(caret.file, caret.side)?;
++        let line = map.line(caret.line)?;
++        let width = self.new[file].lines(caret.side)[line].display().chars().count() as u32;
++        Some(Caret {
++            file,
++            line,
++            column: caret.column.min(width),
++            ..caret
++        })
++    }
++
++    fn old_file(&self, path: &str) -> Option<usize> {
++        self.old.iter().position(|file| file.path().as_str() == path)
++    }
++
++    fn line_number(&self, path: &str, side: DiffSide, line: usize) -> Option<usize> {
++        let file = self.old_file(path)?;
++        let (new, map) = self.map(file, side)?;
++        map.line_number(&self.old[file], &self.new[new], side, line)
++    }
++
++    pub(crate) fn position(&self, position: &DiffLinePosition) -> Option<DiffLinePosition> {
++        let line = self.line_number(position.path(), position.side(), position.line())?;
++        Some(DiffLinePosition::new(position.path().clone(), position.side(), line))
++    }
++
++    pub(crate) fn range(&self, range: &DiffLineRange) -> Option<DiffLineRange> {
++        let start = self.line_number(range.path(), range.side(), range.start())?;
++        let end = self.line_number(range.path(), range.end_side(), range.end())?;
++        Some(
++            DiffLineRange::new(range.path().clone(), range.side(), start, end)
++                .with_end_side(range.end_side()),
++        )
++    }
++
++    /// A byte offset in a side's source, in the new file.
++    pub(crate) fn offset(
++        &self,
++        file: usize,
++        side: DiffSide,
++        offset: usize,
++        bias: Bias,
++    ) -> Option<(usize, usize)> {
++        let (new, map) = self.map(file, side)?;
++        Some((new, map.offset(offset, bias)))
++    }
++
++    /// The revealed pair ranges of the new file `file`, carried as ranges of
++    /// its modified lines: a region revealed stays revealed.
++    pub(crate) fn expanded(&self, file: usize, expanded: &[Vec<Range<usize>>]) -> Vec<Range<usize>> {
++        let Some(old) = self.new_of_old.iter().position(|new| *new == Some(file)) else {
++            return Vec::new();
++        };
++        let Some((_, map)) = self.map(old, DiffSide::Modified) else {
++            return Vec::new();
++        };
++        let old_pairs = self.old[old].pairs();
++        let mut pair_of_line = vec![0; self.new[file].lines_count(DiffSide::Modified)];
++        for (ix, pair) in self.new[file].pairs().iter().enumerate() {
++            if let Some(line) = pair.modified() {
++                pair_of_line[line] = ix;
++            }
++        }
++        expanded[old]
++            .iter()
++            .filter_map(|range| {
++                let mut lines = old_pairs[range.clone()].iter().filter_map(|pair| pair.modified());
++                let first = map.line(lines.next()?)?;
++                let last = lines.last().map_or(Some(first), |line| map.line(line))?;
++                Some(pair_of_line[first]..pair_of_line[last] + 1)
++            })
++            .collect()
++    }
++}
++
++/// The new byte offset, in `new`, of the byte offset `offset` in `old`.
++fn char_offset(old: &str, new: &str, offset: usize, bias: Bias) -> usize {
++    let diff = TextDiff::configure().timeout(TIMEOUT).diff_chars(old, new);
++    let target = old[..offset.min(old.len())].chars().count();
++    let mapped = diff
++        .ops()
++        .iter()
++        .find_map(|op| {
++            let (tag, old, new) = op.as_tag_tuple();
++            match tag {
++                DiffTag::Insert => {
++                    (old.start == target && bias == Bias::Before).then_some(new.start)
++                }
++                _ if !old.contains(&target) => None,
++                DiffTag::Equal => Some(new.start + (target - old.start)),
++                _ => Some(new.start),
++            }
++        })
++        .unwrap_or(new.chars().count());
++    new.char_indices()
++        .nth(mapped)
++        .map_or(new.len(), |(byte, _)| byte)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::diff::document::fixture;
++
++    fn line_map(old: &str, new: &str) -> (DiffFile, DiffFile, LineMap) {
++        let old = fixture::modified("a.txt", "", old);
++        let new = fixture::modified("a.txt", "", new);
++        let map = LineMap::new(&old, &new, DiffSide::Modified);
++        (old, new, map)
++    }
++
++    #[test]
++    fn inserted_lines_move_the_lines_after_them() {
++        let (_, _, map) = line_map("a\nb\nc\n", "x\ny\na\nb\nc\n");
++        assert_eq!(map.line(0), Some(2));
++        assert_eq!(map.line(2), Some(4));
++        // `b` is at byte 2, and at byte 6 after `x\ny\n`.
++        assert_eq!(map.offset(2, Bias::After), 6);
++        // A selection starting at `a`'s line grows to take the inserted lines.
++        assert_eq!(map.offset(0, Bias::Before), 0);
++        assert_eq!(map.offset(0, Bias::After), 4);
++    }
++
++    #[test]
++    fn a_deleted_line_goes_to_the_line_after_it() {
++        let (_, _, map) = line_map("a\nb\nc\n", "a\nc\n");
++        assert_eq!(map.line(1), Some(1), "b's place is c's now");
++        assert_eq!(map.offset(3, Bias::After), 2, "inside b: where b was");
++        // The last line deleted: the line before is the last one left.
++        let (_, _, map) = line_map("a\nb\n", "a\n");
++        assert_eq!(map.line(1), Some(0));
++    }
++
++    #[test]
++    fn a_rewritten_line_keeps_the_text_that_stayed() {
++        // The first half of the line changes; `let total` stays.
++        let (_, _, map) = line_map("x\nfoo(); let total\ny\n", "x\nbar_baz(); let total\ny\n");
++        let old_start = "x\nfoo(); ".len();
++        let new_start = "x\nbar_baz(); ".len();
++        assert_eq!(map.offset(old_start, Bias::Before), new_start);
++        assert_eq!(map.offset(old_start + "let total".len(), Bias::After), new_start + "let total".len());
++        assert_eq!(map.line(1), Some(1));
++    }
++
++    #[test]
++    fn the_same_text_maps_to_itself() {
++        let (old, new, map) = line_map("a\nb\n", "a\nb\n");
++        assert!(map.ops.is_none());
++        assert_eq!(map.line(1), Some(1));
++        assert_eq!(map.offset(3, Bias::After), 3);
++        assert_eq!(map.line_number(&old, &new, DiffSide::Modified, 2), Some(2));
++    }
++
++    #[test]
++    fn nothing_left_maps_nowhere() {
++        let (_, _, map) = line_map("a\n", "");
++        assert_eq!(map.line(0), None);
++        assert_eq!(map.offset(1, Bias::After), 0);
++    }
++}
+diff --git b/src/diff/view_state_tests.rs b/src/diff/view_state_tests.rs
+new file mode 100644
+index 0000000..2d2b367
+--- /dev/null
++++ b/src/diff/view_state_tests.rs
+@@ -0,0 +1,362 @@
++// Added by Whit; its patches/ folder holds the changes.
++//! A diff's view state: taken, set aside while other files show, and given
++//! back, as VS Code's diff editor does per input; and moved with the text
++//! when the files change under it.
++use gpui::{
++    AppContext as _, Context, Entity, IntoElement, ListOffset, Modifiers, MouseButton,
++    ParentElement as _, Render, Styled as _, TestAppContext, VisualTestContext, Window, div,
++    point, px,
++};
++
++use super::{
++    Diff, DiffFile, DiffLineRange, DiffMode, DiffSide, DiffState, DiffView,
++    document::fixture,
++    state::{Caret, DisplayRow, FoldExpansion},
++};
++
++fn lines(count: usize) -> String {
++    (1..=count).map(|line| format!("line {line}\n")).collect()
++}
++
++/// `line 1` … `line count` on the left; the right changes line `changed`.
++fn file(count: usize, changed: usize, prefix: &str) -> DiffFile {
++    let original = lines(count);
++    let modified = format!(
++        "{prefix}{}",
++        original.replace(&format!("line {changed}\n"), &format!("changed {changed}\n"))
++    );
++    fixture::modified("a.txt", &original, &modified)
++}
++
++fn cursor_line(state: &DiffState) -> Option<usize> {
++    let caret = state.cursor(DiffSide::Modified)?;
++    Some(state.files()[caret.file].line_number(DiffSide::Modified, caret.line))
++}
++
++/// The one-based line at the top of the viewport, on the side it shows.
++fn top_line(state: &DiffState) -> usize {
++    let row = state.list().logical_scroll_top().item_ix;
++    match state.rows()[row] {
++        DisplayRow::Code {
++            modified: Some(ix), ..
++        } => state.files()[0].line_number(DiffSide::Modified, ix),
++        ref row => panic!("the top row is {row:?}"),
++    }
++}
++
++fn scroll_to(state: &DiffState, item_ix: usize) {
++    state.list().scroll_to(ListOffset {
++        item_ix,
++        offset_in_item: px(4.),
++    });
++}
++
++fn folded(count: usize, changed: usize, cx: &mut TestAppContext) -> Entity<DiffState> {
++    cx.new(|cx| {
++        DiffState::new([file(count, changed, "")], cx)
++            .with_mode(DiffMode::Split)
++            .with_context_lines(Some(3))
++            .with_min_collapsed_lines(3)
++    })
++}
++
++#[gpui::test]
++fn a_view_state_comes_back_as_it_was(cx: &mut TestAppContext) {
++    let state = folded(200, 100, cx);
++    // Let syntax be prepared, to see that restoring does not prepare it again.
++    state.update(cx, |state, cx| state.ensure_presentation(cx));
++    cx.run_until_parked();
++    let (saved, before) = state.update(cx, |state, cx| {
++        let fold = state
++            .rows()
++            .iter()
++            .find_map(|row| match row {
++                DisplayRow::Fold { pairs, .. } => Some(pairs.clone()),
++                _ => None,
++            })
++            .unwrap();
++        state.expand_fold(0, fold, FoldExpansion::Up, cx);
++        state.set_selected_lines(
++            Some(DiffLineRange::new("a.txt", DiffSide::Modified, 99, 101)),
++            cx,
++        );
++        state.set_caret(
++            Caret {
++                file: 0,
++                side: DiffSide::Modified,
++                line: 104,
++                column: 3,
++            },
++            cx,
++        );
++        scroll_to(state, 5);
++        let before = (
++            state.rows().clone(),
++            state.list().logical_scroll_top(),
++            state.selected_lines(),
++            state.cursor(DiffSide::Modified),
++        );
++        (state.view_state(cx), before)
++    });
++    state.update(cx, |state, cx| {
++        state.show([file(10, 2, "")], DiffView::Fresh, cx);
++        assert_eq!(state.cursor(DiffSide::Modified), None);
++        state.show(saved.files().to_vec(), DiffView::Restore(saved), cx);
++        assert_eq!(*state.rows(), before.0, "the same region revealed");
++        assert_eq!(state.list().logical_scroll_top(), before.1);
++        assert_eq!(state.selected_lines(), before.2);
++        assert_eq!(state.cursor(DiffSide::Modified), before.3);
++        assert!(
++            state.presentations().iter().all(Option::is_some),
++            "syntax is kept, not queued again"
++        );
++    });
++}
++
++#[gpui::test]
++fn lines_inserted_above_keep_the_top_line_and_the_cursor_on_their_text(cx: &mut TestAppContext) {
++    let state = cx.new(|cx| {
++        DiffState::new([file(300, 250, "")], cx)
++            .with_mode(DiffMode::Split)
++            .with_context_lines(None)
++    });
++    state.update(cx, |state, cx| {
++        // Row 0 is the header: row 200 shows line 200.
++        scroll_to(state, 200);
++        state.set_caret(
++            Caret {
++                file: 0,
++                side: DiffSide::Modified,
++                line: 209,
++                column: 0,
++            },
++            cx,
++        );
++        let saved = state.view_state(cx);
++        state.show([file(300, 250, "new 1\nnew 2\n")], DiffView::Restore(saved), cx);
++        assert_eq!(top_line(state), 202);
++        assert_eq!(state.list().logical_scroll_top().offset_in_item, px(4.));
++        assert_eq!(cursor_line(state), Some(212));
++    });
++}
++
++#[gpui::test]
++fn a_deleted_top_line_gives_way_to_the_line_after_it(cx: &mut TestAppContext) {
++    let state = cx.new(|cx| {
++        DiffState::new([file(30, 25, "")], cx)
++            .with_mode(DiffMode::Split)
++            .with_context_lines(None)
++    });
++    state.update(cx, |state, cx| {
++        scroll_to(state, 10);
++        let saved = state.view_state(cx);
++        // Line 10 goes from the right side.
++        let original = lines(30).replace("line 25\n", "changed 25\n");
++        let modified = original.replace("line 10\n", "");
++        state.show(
++            [fixture::modified("a.txt", &lines(30), &modified)],
++            DiffView::Restore(saved),
++            cx,
++        );
++        let row = state.list().logical_scroll_top().item_ix;
++        assert!(
++            matches!(state.rows()[row], DisplayRow::Code { modified: Some(9), .. }),
++            "line 11, now the tenth line, is at the top: {:?}",
++            state.rows()[row]
++        );
++    });
++}
++
++#[gpui::test]
++fn a_change_on_the_left_leaves_the_right_where_it_was(cx: &mut TestAppContext) {
++    let state = cx.new(|cx| {
++        DiffState::new([file(30, 25, "")], cx)
++            .with_mode(DiffMode::Split)
++            .with_context_lines(None)
++    });
++    state.update(cx, |state, cx| {
++        state.set_caret(
++            Caret {
++                file: 0,
++                side: DiffSide::Modified,
++                line: 19,
++                column: 2,
++            },
++            cx,
++        );
++        let saved = state.view_state(cx);
++        // Staged, the left side becomes the right one; the right stays.
++        let modified = lines(30).replace("line 25\n", "changed 25\n");
++        state.show(
++            [fixture::modified("a.txt", &modified, &modified)],
++            DiffView::Restore(saved),
++            cx,
++        );
++        assert_eq!(cursor_line(state), Some(20));
++        assert_eq!(state.cursor(DiffSide::Modified).map(|caret| caret.column), Some(2));
++    });
++}
++
++#[gpui::test]
++fn selected_lines_move_with_their_text(cx: &mut TestAppContext) {
++    let state = cx.new(|cx| {
++        DiffState::new([file(30, 25, "")], cx)
++            .with_mode(DiffMode::Split)
++            .with_context_lines(None)
++    });
++    state.update(cx, |state, cx| {
++        state.set_selected_lines(
++            Some(DiffLineRange::new("a.txt", DiffSide::Modified, 12, 14)),
++            cx,
++        );
++        let saved = state.view_state(cx);
++        state.show([file(30, 25, "x\ny\n")], DiffView::Restore(saved), cx);
++        assert_eq!(
++            state.selected_lines(),
++            Some(DiffLineRange::new("a.txt", DiffSide::Modified, 14, 16))
++        );
++        assert_eq!(state.selected_text(cx), "line 12\nline 13\nline 14\n");
++    });
++}
++
++struct Host {
++    state: Entity<DiffState>,
++}
++
++impl Render for Host {
++    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
++        div()
++            .w(px(800.))
++            .h(px(400.))
++            .child(gpui_base::TextSelectionLayer)
++            .child(Diff::new(&self.state).size_full())
++    }
++}
++
++fn draw(cx: &mut VisualTestContext) {
++    cx.run_until_parked();
++    cx.update(|window, cx| {
++        _ = window.draw(cx);
++    });
++}
++
++/// Shows `modified` against `original` in a window and drags across the
++/// text of the right side's line `line` from `from` to `to` pixels into it.
++fn select<'a>(
++    original: &str,
++    modified: &str,
++    line: usize,
++    (from, to): (f32, f32),
++    cx: &'a mut TestAppContext,
++) -> (Entity<DiffState>, &'a mut VisualTestContext) {
++    cx.update(crate::init);
++    let state = cx.new(|cx| {
++        DiffState::new([fixture::modified("a.txt", original, modified)], cx)
++            .with_mode(DiffMode::Split)
++            .with_context_lines(None)
++    });
++    let (_, cx) = cx.add_window_view({
++        let state = state.clone();
++        move |_, _| Host { state }
++    });
++    for _ in 0..3 {
++        draw(cx);
++    }
++    let bounds = cx.update(|_, cx| {
++        state
++            .read(cx)
++            .geometry()
++            .borrow()
++            .run_bounds()
++            .into_iter()
++            .filter(|(side, _)| *side == DiffSide::Modified)
++            .nth(line - 1)
++            .unwrap()
++            .1
++    });
++    let y = bounds.center().y;
++    cx.simulate_mouse_down(point(bounds.left() + px(from), y), MouseButton::Left, Modifiers::none());
++    cx.simulate_mouse_move(point(bounds.left() + px(to), y), Some(MouseButton::Left), Modifiers::none());
++    cx.simulate_mouse_up(point(bounds.left() + px(to), y), MouseButton::Left, Modifiers::none());
++    draw(cx);
++    (state, cx)
++}
++
++/// The modified side's text selected, and the line it starts on.
++fn selected(state: &Entity<DiffState>, cx: &mut VisualTestContext) -> (String, usize) {
++    cx.update(|_, cx| {
++        let state = state.read(cx);
++        let (_, side, range) =
++            super::selection::selected_source_range(state.selection(), cx).expect("a selection");
++        assert_eq!(side, DiffSide::Modified);
++        let line = state.files()[0]
++            .lines(side)
++            .iter()
++            .position(|line| line.source().contains(&range.start))
++            .unwrap()
++            + 1;
++        (state.selected_text(cx), line)
++    })
++}
++
++#[gpui::test]
++fn selected_text_moves_with_lines_inserted_above(cx: &mut TestAppContext) {
++    let modified = "fn main() {\n    let total = 1;\n}\n";
++    let (state, cx) = select("fn main() {\n}\n", modified, 2, (30., 300.), cx);
++    let before = selected(&state, cx);
++    assert!(before.0.contains("let total"), "{before:?}");
++    cx.update(|_, cx| {
++        state.update(cx, |state, cx| {
++            let saved = state.view_state(cx);
++            let file = fixture::modified("a.txt", "fn main() {\n}\n", &format!("// a\n// b\n{modified}"));
++            state.show([file], DiffView::Restore(saved), cx);
++        })
++    });
++    draw(cx);
++    assert_eq!(selected(&state, cx), (before.0, 4));
++}
++
++#[gpui::test]
++fn selected_text_follows_the_text_left_of_a_rewritten_line(cx: &mut TestAppContext) {
++    let modified = "a\nfoo(); let total = 1;\nb\n";
++    // Drag over `let total = 1;`, which starts 7 characters in.
++    let (state, cx) = select("a\nb\n", modified, 2, (60., 400.), cx);
++    let (text, line) = selected(&state, cx);
++    assert!(text.contains("total"), "{text:?}");
++    cx.update(|_, cx| {
++        state.update(cx, |state, cx| {
++            let saved = state.view_state(cx);
++            let file = fixture::modified("a.txt", "a\nb\n", "a\nbar_baz(); let total = 1;\nb\n");
++            state.show([file], DiffView::Restore(saved), cx);
++        })
++    });
++    draw(cx);
++    assert_eq!(selected(&state, cx), (text, line));
++}
++
++#[gpui::test]
++fn showing_other_files_fresh_drops_the_selection(cx: &mut TestAppContext) {
++    let (state, cx) = select("a\n", "a\nlet total = 1;\n", 2, (0., 300.), cx);
++    cx.update(|_, cx| {
++        state.update(cx, |state, cx| {
++            state.show([file(10, 2, "")], DiffView::Fresh, cx);
++            assert_eq!(state.selected_text(cx), "");
++            assert!(state.selected_lines().is_none());
++        })
++    });
++}
++
++#[gpui::test]
++fn the_reveal_position_is_the_selected_text(cx: &mut TestAppContext) {
++    let (state, cx) = select("a\n", "a\nlet total = 1;\n", 2, (40., 300.), cx);
++    cx.update(|_, cx| {
++        let state = state.read(cx);
++        let (_, _, range) = super::selection::selected_source_range(state.selection(), cx).unwrap();
++        let line_start = "a\n".len();
++        let position = state.reveal_position(cx).unwrap();
++        assert_eq!(position.selection.0.line, 2);
++        assert_eq!(position.selection.0.offset, range.start - line_start);
++        assert_eq!(position.selection.1.offset, range.end - line_start);
++        assert!(position.selection.0.offset < position.selection.1.offset);
++    });
++}

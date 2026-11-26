@@ -15,7 +15,7 @@ use std::{
 };
 
 use gpui_kit::component::{
-    diff::detected_language,
+    diff::{DiffRevealPosition, DiffTextPosition, detected_language},
     input::{EditorState, InputEvent},
 };
 use gpui_kit::*;
@@ -83,6 +83,8 @@ pub(crate) struct FileBuffer {
     deleted: bool,
     /// Replacing it drops a read still in flight: only the latest applies.
     load_task: Task<()>,
+    /// Where to put the selection and the top line once the text is read.
+    pending_reveal: Option<DiffRevealPosition>,
     _editor_subscriptions: [Subscription; 2],
 }
 
@@ -128,6 +130,7 @@ impl FileBuffer {
                 synced: None,
                 deleted: false,
                 load_task: Task::ready(()),
+                pending_reveal: None,
                 _editor_subscriptions: subscriptions,
             };
             buffer.load(window, cx);
@@ -147,6 +150,29 @@ impl FileBuffer {
     /// Puts the keyboard focus in the editor, now or once the file is read.
     pub(crate) fn focus(&self, window: &mut Window, cx: &mut App) {
         self.editor.update(cx, |editor, cx| editor.focus(window, cx));
+    }
+
+    /// Selects `position`'s selection and scrolls its first visible line to
+    /// the top, now or once the file is read, as VS Code's `git.openFile`
+    /// sets the selection and reveals the range the diff showed. The line
+    /// numbers carry over as they are; past the end is the last line. The
+    /// keyboard stays where it is.
+    pub(crate) fn reveal(&mut self, position: DiffRevealPosition, cx: &mut Context<Self>) {
+        match self.content {
+            Content::Text(_) => self.apply_reveal(position, cx),
+            Content::Loading => self.pending_reveal = Some(position),
+            _ => {}
+        }
+    }
+
+    fn apply_reveal(&self, position: DiffRevealPosition, cx: &mut App) {
+        self.editor.update(cx, |editor, cx| {
+            let text = editor.value();
+            let (start, end) = position.selection;
+            let range = text_offset(&text, start)..text_offset(&text, end);
+            editor.set_selected_range(range, cx);
+            editor.set_first_visible_line(position.first_visible_line.saturating_sub(1), cx);
+        });
     }
 
     pub(crate) fn is_deleted(&self) -> bool {
@@ -216,6 +242,9 @@ impl FileBuffer {
                 self.content = Content::Text(format);
                 self.synced = Some(stamp);
                 self.deleted = false;
+                if let Some(position) = self.pending_reveal.take() {
+                    self.apply_reveal(position, cx);
+                }
             }
             Ok((Read::Text(Decoded::Unsupported), stamp)) => {
                 self.content = Content::Unsupported;
@@ -439,6 +468,21 @@ fn write_file(path: &Path, bytes: &[u8]) -> io::Result<Stamp> {
 }
 
 /// Text when the bytes are UTF-8 without a NUL near the start, as the editor
+/// The byte offset of `position` in `text`: the line clamped to the last,
+/// the offset to the line's end.
+fn text_offset(text: &str, position: DiffTextPosition) -> usize {
+    let mut start = 0;
+    for _ in 1..position.line {
+        match text[start..].find('\n') {
+            Some(end) => start += end + 1,
+            None => break,
+        }
+    }
+    let line_end = text[start..].find('\n').map_or(text.len(), |end| start + end);
+    let line_end = if text[..line_end].ends_with('\r') { line_end - 1 } else { line_end };
+    (start + position.offset).min(line_end)
+}
+
 /// holds it: `\n` line breaks and no byte order mark.
 pub(crate) fn decode(bytes: Vec<u8>) -> Decoded {
     if bytes[..bytes.len().min(BINARY_SNIFF_LEN)].contains(&0) {

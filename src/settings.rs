@@ -70,10 +70,19 @@ pub struct Values {
     pub blame_status_bar_template: SharedString,
     /// `git blame -w`.
     pub blame_ignore_whitespace: bool,
+    /// Fold the unchanged lines of a diff around its changes.
+    pub diff_hide_unchanged_regions: bool,
+    /// Lines that differ only in leading or trailing whitespace are the same.
+    pub diff_ignore_trim_whitespace: bool,
+    /// Side by side; inline when `false`.
+    pub diff_render_side_by_side: bool,
+    /// Inline while the diff is no wider than 900 pixels.
+    pub diff_use_inline_view_when_space_is_limited: bool,
 }
 
-/// VS Code 1.117's defaults, except that the line-end blame is on: Whit shows
-/// it unless turned off, where VS Code needs it turned on.
+/// VS Code 1.117's defaults, except two that are the user's own VS Code's:
+/// the line-end blame is on, where VS Code needs it turned on, and a diff
+/// shows whitespace changes, where VS Code ignores leading and trailing ones.
 impl Default for Values {
     fn default() -> Self {
         Self {
@@ -87,6 +96,11 @@ impl Default for Values {
             blame_status_bar_enabled: true,
             blame_status_bar_template: "${authorName} (${authorDateAgo})".into(),
             blame_ignore_whitespace: false,
+            diff_hide_unchanged_regions: false,
+            // VS Code's is `true`; the user's VS Code sets it to `false`.
+            diff_ignore_trim_whitespace: false,
+            diff_render_side_by_side: true,
+            diff_use_inline_view_when_space_is_limited: true,
         }
     }
 }
@@ -94,6 +108,8 @@ impl Default for Values {
 /// Where a setting is listed on the settings page.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Category {
+    /// 文本编辑器 > 差异编辑器
+    DiffEditor,
     /// 工作台 > 外观
     Appearance,
     /// 扩展 > Git
@@ -101,11 +117,13 @@ pub enum Category {
 }
 
 impl Category {
-    pub const ALL: [Self; 2] = [Self::Appearance, Self::Git];
+    /// In the order of VS Code's `settingsLayout`.
+    pub const ALL: [Self; 3] = [Self::DiffEditor, Self::Appearance, Self::Git];
 
     /// The table of contents' entry above this one.
     pub fn parent(self) -> &'static str {
         match self {
+            Self::DiffEditor => "文本编辑器",
             Self::Appearance => "工作台",
             Self::Git => "扩展",
         }
@@ -113,6 +131,7 @@ impl Category {
 
     pub fn name(self) -> &'static str {
         match self {
+            Self::DiffEditor => "差异编辑器",
             Self::Appearance => "外观",
             Self::Git => "Git",
         }
@@ -138,6 +157,8 @@ pub struct SettingItem {
     pub id: &'static str,
     pub category: Category,
     /// The title's two parts, as the settings page shows `Category: Name`.
+    /// The category is empty where VS Code shows the name alone: it drops
+    /// the part a setting's group already says (`trimCategoryForGroup`).
     pub title: (&'static str, &'static str),
     /// VS Code's Chinese language pack wording.
     pub description: &'static str,
@@ -193,6 +214,44 @@ macro_rules! blame_template_variables {
 
 /// Every setting Whit has, in the order the settings page lists them.
 pub static SETTINGS: &[SettingItem] = &[
+    SettingItem {
+        id: "diffEditor.hideUnchangedRegions.enabled",
+        category: Category::DiffEditor,
+        title: ("Hide Unchanged Regions", "Enabled"),
+        description: "控制差异编辑器是否显示未更改的区域。",
+        kind: Kind::Bool,
+        get: |values| values.diff_hide_unchanged_regions.into(),
+        set: |values, value| bool_value(value, &mut values.diff_hide_unchanged_regions),
+    },
+    SettingItem {
+        id: "diffEditor.ignoreTrimWhitespace",
+        category: Category::DiffEditor,
+        title: ("", "Ignore Trim Whitespace"),
+        description: "启用后，差异编辑器将忽略前导空格或尾随空格中的更改。",
+        kind: Kind::Bool,
+        get: |values| values.diff_ignore_trim_whitespace.into(),
+        set: |values, value| bool_value(value, &mut values.diff_ignore_trim_whitespace),
+    },
+    SettingItem {
+        id: "diffEditor.renderSideBySide",
+        category: Category::DiffEditor,
+        title: ("", "Render Side By Side"),
+        description: "控制差异编辑器的显示方式是并排还是内联。",
+        kind: Kind::Bool,
+        get: |values| values.diff_render_side_by_side.into(),
+        set: |values, value| bool_value(value, &mut values.diff_render_side_by_side),
+    },
+    SettingItem {
+        id: "diffEditor.useInlineViewWhenSpaceIsLimited",
+        category: Category::DiffEditor,
+        title: ("", "Use Inline View When Space Is Limited"),
+        description: "如果启用并且编辑器宽度太小，则使用内联视图。",
+        kind: Kind::Bool,
+        get: |values| values.diff_use_inline_view_when_space_is_limited.into(),
+        set: |values, value| {
+            bool_value(value, &mut values.diff_use_inline_view_when_space_is_limited)
+        },
+    },
     SettingItem {
         id: "workbench.activityBar.location",
         category: Category::Appearance,
@@ -584,9 +643,14 @@ mod tests {
         assert_eq!(
             defaults,
             [
+                ("diffEditor.hideUnchangedRegions.enabled", Value::from(false)),
+                // Differs from VS Code's `true`.
+                ("diffEditor.ignoreTrimWhitespace", Value::from(false)),
+                ("diffEditor.renderSideBySide", Value::from(true)),
+                ("diffEditor.useInlineViewWhenSpaceIsLimited", Value::from(true)),
                 ("workbench.activityBar.location", Value::from("default")),
-                // The one default that differs from VS Code's `false`.
                 ("git.blame.editorDecoration.disableHover", Value::from(false)),
+                // Differs from VS Code's `false`.
                 ("git.blame.editorDecoration.enabled", Value::from(true)),
                 (
                     "git.blame.editorDecoration.template",
@@ -786,6 +850,27 @@ mod tests {
             Err(WriteError::Invalid)
         );
         assert_eq!(written(directory.path()), "{ \"a\": ");
+    }
+
+    #[test]
+    fn diff_settings_take_booleans_and_write_back_their_defaults_as_nothing() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let mut store = store(directory.path());
+        store.reload(Some(
+            r#"{ "diffEditor.ignoreTrimWhitespace": true, "diffEditor.renderSideBySide": "no", "diffEditor.hideUnchangedRegions.enabled": true, "diffEditor.useInlineViewWhenSpaceIsLimited": false }"#
+                .into(),
+        ));
+        let values = store.values();
+        assert!(values.diff_ignore_trim_whitespace);
+        assert!(values.diff_render_side_by_side, "not a boolean: the default stays");
+        assert!(values.diff_hide_unchanged_regions);
+        assert!(!values.diff_use_inline_view_when_space_is_limited);
+
+        store.update("diffEditor.ignoreTrimWhitespace", true.into()).unwrap();
+        assert!(written(directory.path()).contains("\"diffEditor.ignoreTrimWhitespace\": true"));
+        store.update("diffEditor.ignoreTrimWhitespace", false.into()).unwrap();
+        assert!(!written(directory.path()).contains("diffEditor.ignoreTrimWhitespace"));
+        assert!(!store.values().diff_ignore_trim_whitespace);
     }
 
     #[test]

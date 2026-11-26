@@ -50,6 +50,8 @@ fn main() {
         ("image_previews", image_previews),
         ("deleted_file_and_progress", deleted_file_and_progress),
         ("commit_message_in_the_editor", commit_message_in_the_editor),
+        ("diff_title_bar", diff_title_bar),
+        ("diff_inline_when_narrow", diff_inline_when_narrow),
     ];
     for (name, scenario) in scenarios {
         println!("visual: {name}");
@@ -574,7 +576,7 @@ fn popups() {
 
     // At the window's right edge the tooltip is pushed in, and its arrow
     // stays on the button.
-    visual.hover("toggle-inline");
+    visual.hover("diff-more");
     visual.wait(Duration::from_millis(1500));
     visual.shot("14b-tooltip-at-edge");
 
@@ -645,8 +647,9 @@ fn tabs_and_file_editor() {
 
     let mut visual = Visual::open(path);
     visual.click("scm-file-changes-Gallery.tsx");
-    visual.hover("scm-file-changes-Gallery.tsx");
-    visual.click("open-changes-Gallery.tsx");
+    // From the title bar; the row's button would leave the keyboard in the
+    // list, as VS Code preserves the focus there.
+    visual.click("open-file");
     let gallery_tab = file_tab(path, "Gallery.tsx");
     assert!(visual.has(gallery_tab.clone()), "the file tab opens");
     // Opened for good, the file has the keyboard.
@@ -862,19 +865,20 @@ fn settings_page() {
     visual.press("cmd-,");
     assert!(visual.has("tab-settings"));
     assert!(visual.has("settings-toc"));
-    // The first Git setting, now that blame's sort before `confirmSync`.
-    visual.hover("setting-git.blame.editorDecoration.disableHover");
+    // The first setting, the diff editor's under the text editor.
+    visual.hover("setting-diffEditor.hideUnchangedRegions.enabled");
     visual.shot("36-settings");
-    // Further down: the template boxes, 420px wide.
+    // Further down, among the Git settings: the template boxes, 420px wide.
     let template = visual.window(|window, cx| {
-        window.render_frame(cx);
-        window.scroll(
-            "settings-list",
-            ScrollDelta::Pixels(point(px(0.), px(-260.))),
-            cx,
-        );
-        window.render_frame(cx);
-        window.find("setting-git.blame.editorDecoration.template-control").bounds()
+        let id = "setting-git.blame.editorDecoration.template-control";
+        for _ in 0..40 {
+            window.render_frame(cx);
+            if window.try_find(id).is_some_and(|control| control.visible()) {
+                break;
+            }
+            window.scroll("settings-list", ScrollDelta::Pixels(point(px(0.), px(-40.))), cx);
+        }
+        window.find(id).bounds()
     });
     assert_eq!(template.size.width, px(420.), "VS Code's text setting width");
     visual.shot("36b-settings-templates");
@@ -1172,4 +1176,96 @@ fn commit_message_in_the_editor() {
         .output()
         .expect("git runs");
     assert_eq!(String::from_utf8_lossy(&message.stdout).trim(), "feat: written in whit");
+}
+
+/// `line N` for 300 lines, with the lines in `changed` changed.
+fn numbered(changed: &[usize]) -> String {
+    (1..=300)
+        .map(|line| {
+            if changed.contains(&line) {
+                format!("changed {line}\n")
+            } else {
+                format!("line {line}\n")
+            }
+        })
+        .collect()
+}
+
+/// A repository whose `a.txt` changes the lines in `changed`.
+fn numbered_repository(changed: &[usize]) -> TempDir {
+    let repository = tempfile::tempdir().expect("temporary directory");
+    let path = repository.path();
+    git(path, &["init", "--quiet", "--initial-branch=main"]);
+    git(path, &["config", "user.name", "Test"]);
+    git(path, &["config", "user.email", "test@example.com"]);
+    git(path, &["config", "commit.gpgsign", "false"]);
+    std::fs::write(path.join("a.txt"), numbered(&[])).unwrap();
+    git(path, &["add", "--all"]);
+    git(path, &["commit", "--quiet", "--message", "first"]);
+    std::fs::write(path.join("a.txt"), numbered(changed)).unwrap();
+    repository
+}
+
+impl Visual {
+    /// The vertical center of the code line reading `text`, where it shows.
+    fn line_center(&mut self, text: &str) -> Option<Pixels> {
+        self.window(|window, cx| {
+            window.render_frame(cx);
+            window
+                .find_all("source")
+                .into_iter()
+                .find(|line| line.label() == Some(text) && line.visible())
+                .map(|line| line.bounds().center().y)
+        })
+    }
+
+    /// Whether the diff shows two columns: some code starts right of the
+    /// editor's middle.
+    fn side_by_side(&mut self) -> bool {
+        self.window(|window, cx| {
+            window.render_frame(cx);
+            let lines = window.find_all("source");
+            let left = lines.iter().map(|line| line.bounds().left()).fold(Pixels::MAX, Pixels::min);
+            let right = lines.iter().map(|line| line.bounds().left()).fold(Pixels::MIN, Pixels::max);
+            right - left > px(200.)
+        })
+    }
+}
+
+/// The first diff after the start shows its first change in the middle;
+/// the title bar has VS Code's buttons, the whitespace toggle highlighted
+/// by default and the folding one once it is on.
+fn diff_title_bar() {
+    let repository = numbered_repository(&[150, 151]);
+    let mut visual = Visual::open(repository.path());
+    visual.click("scm-file-changes-a.txt");
+    let center = visual.line_center("changed 150").expect("the change is in view");
+    // The editor is below the 35-pixel tabs and 22-pixel breadcrumbs.
+    let middle = px((35. + 22. + 800.) / 2.);
+    assert!((center - middle).abs() < px(40.), "the change is at {center:?}, the middle {middle:?}");
+    visual.shot("51-diff-first-change");
+    visual.hover("next-change");
+    visual.wait(Duration::from_millis(1500));
+    visual.shot("52-diff-title-bar");
+    visual.click("toggle-unchanged-regions");
+    visual.move_to(point(px(700.), px(400.)));
+    visual.shot("53-diff-folded");
+    assert!(visual.line_center("line 100").is_none(), "folded away");
+}
+
+/// No wider than 900 pixels, a side-by-side diff shows inline, and side by
+/// side again once wider; the setting stays as it is.
+fn diff_inline_when_narrow() {
+    let repository = numbered_repository(&[10]);
+    let mut visual = Visual::start_sized(Some(repository.path().to_path_buf()), size(px(1400.), px(800.)));
+    visual.click("scm-file-changes-a.txt");
+    assert!(visual.side_by_side(), "1052 pixels: side by side");
+    visual.shot("54-diff-wide");
+    // The side bar's edge is right of the 48-pixel activity bar.
+    visual.drag(point(px(48. + 300.), px(400.)), point(px(48. + 600.), px(400.)));
+    assert!(!visual.side_by_side(), "752 pixels: inline");
+    visual.shot("55-diff-narrow-inline");
+    visual.drag(point(px(48. + 600.), px(400.)), point(px(48. + 300.), px(400.)));
+    assert!(visual.side_by_side(), "wide again: side by side");
+    visual.shot("56-diff-wide-again");
 }

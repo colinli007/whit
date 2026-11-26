@@ -49,6 +49,8 @@ pub(crate) enum Codicon {
     GoToFile,
     /// When a commit was made, in the blame hover.
     History,
+    /// A diff's「切换折叠未更改的区域」.
+    Map,
     /// An SVG's「以图像预览形式重新打开」.
     Preview,
     Refresh,
@@ -64,6 +66,8 @@ pub(crate) enum Codicon {
     SplitVertical,
     Sync,
     Tag,
+    /// A diff's「显示前导/尾随空格差异」.
+    Whitespace,
 }
 
 impl Codicon {
@@ -93,6 +97,7 @@ impl Codicon {
             Self::GitCommit => "git-commit",
             Self::GoToFile => "go-to-file",
             Self::History => "history",
+            Self::Map => "map",
             Self::Preview => "preview",
             Self::Refresh => "refresh",
             Self::Remove => "remove",
@@ -103,6 +108,7 @@ impl Codicon {
             Self::SplitVertical => "split-vertical",
             Self::Sync => "sync",
             Self::Tag => "tag",
+            Self::Whitespace => "whitespace",
         }
     }
 }
@@ -189,6 +195,7 @@ mod tests {
             GitCommit,
             GoToFile,
             History,
+            Map,
             Preview,
             Refresh,
             Remove,
@@ -199,6 +206,7 @@ mod tests {
             SplitVertical,
             Sync,
             Tag,
+            Whitespace,
         ];
         let paths = named.into_iter().map(|icon| icon.path().to_string()).chain(
             COMPONENT_ICONS

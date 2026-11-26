@@ -7,12 +7,15 @@ mod commit;
 mod commit_field;
 mod commit_tab;
 mod context_menu;
+mod diff_view;
+mod diff_title;
 mod discard;
 mod editor_area;
 mod explorer;
 mod file_buffer;
 mod images;
 mod opening;
+mod open_file;
 mod outside_files;
 mod quick_input;
 mod selection;
@@ -490,9 +493,16 @@ async fn toggling_inline_keeps_the_file(cx: &mut TestAppContext) {
     harness.wait_for(&[(Changes, "a.txt")], cx).await;
     harness.click(file_row_id(Changes, "a.txt"), cx);
 
-    harness.click("toggle-inline", cx);
+    // 「内联视图」 is in the 「更多操作...」 menu and writes the setting
+    // (worktree-diff「内联视图」).
+    harness.click("diff-more", cx);
+    harness.click_menu_item("内联视图", cx);
+    assert_eq!(
+        harness.settings_text(),
+        "{\n    \"diffEditor.renderSideBySide\": false\n}\n"
+    );
     let mode = harness.view.read_with(cx, |view, cx| {
-        view.repository.as_ref().unwrap().diff.read(cx).mode()
+        view.repository.as_ref().unwrap().diff.read(cx).effective_mode()
     });
     assert_eq!(mode, DiffMode::Unified);
     assert_eq!(harness.open(cx).1, ["a.txt"]);
@@ -536,12 +546,21 @@ async fn changes_to_other_files_leave_the_shown_diff_alone(cx: &mut TestAppConte
         assert_eq!(diff.selected_lines(), Some(range.clone()))
     });
 
-    write(repository.path(), "a.txt", "edited\n");
+    // Its own content changed: the selected line moves with its code
+    // (worktree-diff「内容变化时原地更新」).
+    write(repository.path(), "a.txt", "new 1\nnew 2\nafter\n");
     harness.press("cmd-r", cx);
     cx.wait_for(harness.handle, TIMEOUT, |_, cx| {
-        diff.read(cx).selected_lines().is_none()
+        diff.read(cx).files().first().is_some_and(|file| file.additions() == 3)
     })
     .await;
+    diff.read_with(cx, |diff, cx| {
+        assert_eq!(
+            diff.selected_lines(),
+            Some(DiffLineRange::new("a.txt", DiffSide::Modified, 3, 3))
+        );
+        assert_eq!(diff.selected_text(cx), "after\n");
+    });
 }
 
 #[gpui_kit::test]

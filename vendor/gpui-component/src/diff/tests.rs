@@ -1,3 +1,4 @@
+// Modified by Whit; its patches/ folder holds the changes.
 use std::{cell::RefCell, rc::Rc};
 
 use gpui::{AppContext, Empty, ListOffset, TestAppContext, px, size};
@@ -290,17 +291,18 @@ fn change_navigation_wraps_groups_and_unchanged_documents_stay_in_place(cx: &mut
     state.update(cx, |state, cx| {
         state.set_mode(DiffMode::Split, cx);
         state.set_context_lines(None, cx);
-        state.list().scroll_to(ListOffset::default());
-        state.next_change(cx);
-        assert_eq!(state.list().logical_scroll_top().item_ix, 2);
-        state.next_change(cx);
-        assert_eq!(state.list().logical_scroll_top().item_ix, 4);
-        state.next_change(cx);
-        assert_eq!(state.list().logical_scroll_top().item_ix, 2);
-        state.previous_change(cx);
-        assert_eq!(state.list().logical_scroll_top().item_ix, 4);
-        state.previous_change(cx);
-        assert_eq!(state.list().logical_scroll_top().item_ix, 2);
+        // From the cursor, not the viewport: line 1 to start with.
+        let line = |state: &DiffState| state.cursor(DiffSide::Modified).map(|caret| caret.line);
+        state.go_to_change(true, cx);
+        assert_eq!(line(state), Some(1));
+        state.go_to_change(true, cx);
+        assert_eq!(line(state), Some(3));
+        state.go_to_change(true, cx);
+        assert_eq!(line(state), Some(1));
+        state.go_to_change(false, cx);
+        assert_eq!(line(state), Some(3));
+        state.go_to_change(false, cx);
+        assert_eq!(line(state), Some(1));
     });
 
     let same =
@@ -311,8 +313,8 @@ fn change_navigation_wraps_groups_and_unchanged_documents_stay_in_place(cx: &mut
             item_ix: 1,
             offset_in_item: px(0.),
         });
-        state.next_change(cx);
-        state.previous_change(cx);
+        state.go_to_change(true, cx);
+        state.go_to_change(false, cx);
         assert_eq!(state.list().logical_scroll_top().item_ix, 1);
     });
 }

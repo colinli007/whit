@@ -292,3 +292,14 @@ vendor 的 `visible_pairs` 以改动为中心开上下文窗口，`min_collapsed
 ## Migration Plan
 
 没有数据迁移。四个新设置不存在时取默认值；已有的 `settings.json` 不受影响。回滚就是还原代码和补丁；写进 `settings.json` 的 `diffEditor.*` 键会被旧版本当作不认识的键保留下来。
+
+## 实施时的调整
+
+实施中发现以下几处与上文不同，按实际做法记录：
+
+- **文本选择存在 gpui-base 的窗口选区里**（第 2 条）：选区两端是 `(文件, 侧, 字节偏移)` 编码成的键，鼠标操作时解析一次，之后绘制和复制都只看键。映射的规则不变，换算后的键通过 gpui-base 新增的 `TextSelectionHandle::remap_content_keys` 写回。这一改动连同下面的 `set_first_visible_line` 存为 `patches/gpui-base-diff-editor.patch`。
+- **内联断点拆成两个设置项**（第 7、8 条）：`set_inline_breakpoint(Some(900))` 固定设置，`useInlineViewWhenSpaceIsLimited` 单独由 `set_inline_when_narrow` 控制。原因是开关关掉时，宽度仍在断点内，菜单里「空间受限时使用内联视图」要继续出现，用户才能再打开；断点设为 `None` 会让这一项消失。
+- **提交标签保留「切换并排/内联视图」**（第 6 条「清理」）：`SplitHorizontal`、`SplitVertical` 并非只有 diff 标签在用，提交标签的规格要求保留这个按钮，所以两个图标不删。这个按钮改为写 `diffEditor.renderSideBySide`，因为提交标签和 diff 标签共用一个 `DiffState`，直接改显示方式会和设置不一致。
+- **打开文件的滚动位置**（第 5 条）：gpui-base 原有的滚动接口都要求已经排版。新增 `set_first_visible_line`，在下次排版时换算成滚动偏移，不移动光标、不抢焦点；文件还在读取时，位置由 `FileBuffer` 暂存，读完后应用。
+- **`DiffFile::source` 改为公开**（第 9 条）：Whit 用它取得两侧原文，生成去空白的副本。
+- **焦点留在改动列表**的做法：`open_tab` 照旧让文件获得焦点；来源是改动行时，打开后把焦点交还给改动列表。

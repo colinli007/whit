@@ -1,3 +1,4 @@
+// Modified by Whit; its patches/ folder holds the changes.
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
@@ -962,6 +963,40 @@ impl TextSelectionHandle {
     /// Returns whether participant-local selection is active.
     pub fn has_local_selection(&self, cx: &App) -> bool {
         self.0.read(cx).local_selection
+    }
+
+    /// Rewrites the content keys of a window selection held by this
+    /// participant alone, for content that changed under it, such as a
+    /// document reloaded with edits elsewhere. `map` gets each key and
+    /// whether it is the selection's start, the smaller key, so an edit at
+    /// an edge can fall inside or outside the selection. The endpoints'
+    /// points stay; nothing happens unless both endpoints are keyed.
+    pub fn remap_content_keys(
+        &self,
+        map: impl Fn(TextSelectionContentKey, bool) -> TextSelectionContentKey,
+        cx: &mut App,
+    ) {
+        let Some(state) = self.window_selection(cx) else {
+            return;
+        };
+        let id = Some(self.entity_id());
+        state.update(cx, |state, cx| {
+            let (Some(anchor), Some(cursor)) = (state.anchor.as_mut(), state.cursor.as_mut())
+            else {
+                return;
+            };
+            if anchor.entity_id() != id || cursor.entity_id() != id {
+                return;
+            }
+            let (Some(anchor_key), Some(cursor_key)) = (anchor.content_key, cursor.content_key)
+            else {
+                return;
+            };
+            let anchor_starts = anchor_key.value() <= cursor_key.value();
+            anchor.content_key = Some(map(anchor_key, anchor_starts));
+            cursor.content_key = Some(map(cursor_key, !anchor_starts));
+            state.publish_snapshots(cx);
+        });
     }
 
     /// Registers this participant and its geometry for the current frame.

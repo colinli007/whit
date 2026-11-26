@@ -117,7 +117,7 @@ impl Workbench {
     fn open_files_of(&mut self, row: &Row, window: &mut Window, cx: &mut Context<Self>) {
         for changed in self.menu_targets(row) {
             if changed.letter != StatusLetter::Deleted {
-                self.open_changed_file(changed.file.path(), window, cx);
+                self.open_changed_file(changed.file.path(), super::OpenFrom::ScmRow, window, cx);
             }
         }
     }

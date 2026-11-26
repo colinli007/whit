@@ -512,7 +512,9 @@ impl SettingsEditor {
             .text_color(colors::settings_header_foreground())
             .font_weight(FontWeight::SEMIBOLD)
             .pb(px(2.))
-            .child(div().opacity(0.9).child(format!("{}: ", item.title.0)))
+            .when(!item.title.0.is_empty(), |this| {
+                this.child(div().opacity(0.9).child(format!("{}: ", item.title.0)))
+            })
             .child(item.title.1);
         let control = match item.kind {
             Kind::Bool => {

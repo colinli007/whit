@@ -1,0 +1,114 @@
+diff --git a/src/input/base/element.rs b/src/input/base/element.rs
+index 6685c47..1f6aefe 100644
+--- a/src/input/base/element.rs
++++ b/src/input/base/element.rs
+@@ -1096,6 +1096,14 @@ impl<M: InputModeKind> TextElement<M> {
+             });
+         }
+ 
++        if let Some(line) = state.deferred_first_line {
++            let line = line.min(state.text.lines_len().saturating_sub(1));
++            let offset = state.text.line_start_offset(line);
++            let row = state
++                .display_map
++                .offset_to_display_row(offset, state.line_end_affinity_at(offset));
++            scroll_offset.y = -(line_height * row as f32);
++        }
+         if let Some(deferred_scroll_offset) = state.deferred_scroll_offset {
+             scroll_offset = deferred_scroll_offset;
+         }
+@@ -3830,6 +3838,7 @@ impl<M: InputModeKind> Element for TextElement<M> {
+             state.scroll_size = scroll_size;
+             state.update_scroll_offset(Some(cursor_scroll_offset), cx);
+             state.deferred_scroll_offset = None;
++            state.deferred_first_line = None;
+ 
+             // Layout consumers need changed geometry, not another notification
+             // for every paint of an unchanged input.
+diff --git a/src/input/base/state.rs b/src/input/base/state.rs
+index 049daca..c9c9c1d 100644
+--- a/src/input/base/state.rs
++++ b/src/input/base/state.rs
+@@ -538,6 +538,9 @@ pub struct InputBaseState<M: InputModeKind> {
+     pub(super) overscroll: Overscroll,
+     /// The deferred scroll offset to apply on next layout.
+     pub(crate) deferred_scroll_offset: Option<Point<Pixels>>,
++    /// The buffer line to scroll to the top at the next layout, which knows
++    /// the line height.
++    pub(crate) deferred_first_line: Option<usize>,
+     /// The size of the scrollable content.
+     pub(crate) scroll_size: gpui::Size<Pixels>,
+     pub(super) editor_scrollbar_snapshot: Cell<Option<EditorScrollbarSnapshot>>,
+@@ -1042,6 +1045,7 @@ impl<M: InputModeKind> InputBaseState<M> {
+             longest_line_width: Cell::new(None),
+             editor_paddings: Edges::default(),
+             deferred_scroll_offset: None,
++            deferred_first_line: None,
+             placeholder: SharedString::default(),
+             mask_pattern: MaskPattern::default(),
+             mask_pattern_set: false,
+@@ -3649,6 +3653,14 @@ impl<M: InputModeKind> InputBaseState<M> {
+         cx.notify();
+     }
+ 
++    /// Scrolls so that the 0-based buffer `line` is the first one in view, at
++    /// the next layout, before or after the first: the cursor and the focus
++    /// stay as they are. A scroll offset set as well takes precedence.
++    pub fn set_first_visible_line(&mut self, line: usize, cx: &mut Context<Self>) {
++        self.deferred_first_line = Some(line);
++        cx.notify();
++    }
++
+     /// Laid-out line height; `None` before first layout.
+     pub fn line_height(&self) -> Option<gpui::Pixels> {
+         self.last_layout.as_ref().map(|l| l.line_height)
+diff --git a/src/text_selection.rs b/src/text_selection.rs
+index e6adbd0..b5c5691 100644
+--- a/src/text_selection.rs
++++ b/src/text_selection.rs
+@@ -1,3 +1,4 @@
++// Modified by Whit; its patches/ folder holds the changes.
+ use std::{
+     cell::{Cell, RefCell},
+     collections::HashMap,
+@@ -964,6 +965,40 @@ impl TextSelectionHandle {
+         self.0.read(cx).local_selection
+     }
+ 
++    /// Rewrites the content keys of a window selection held by this
++    /// participant alone, for content that changed under it, such as a
++    /// document reloaded with edits elsewhere. `map` gets each key and
++    /// whether it is the selection's start, the smaller key, so an edit at
++    /// an edge can fall inside or outside the selection. The endpoints'
++    /// points stay; nothing happens unless both endpoints are keyed.
++    pub fn remap_content_keys(
++        &self,
++        map: impl Fn(TextSelectionContentKey, bool) -> TextSelectionContentKey,
++        cx: &mut App,
++    ) {
++        let Some(state) = self.window_selection(cx) else {
++            return;
++        };
++        let id = Some(self.entity_id());
++        state.update(cx, |state, cx| {
++            let (Some(anchor), Some(cursor)) = (state.anchor.as_mut(), state.cursor.as_mut())
++            else {
++                return;
++            };
++            if anchor.entity_id() != id || cursor.entity_id() != id {
++                return;
++            }
++            let (Some(anchor_key), Some(cursor_key)) = (anchor.content_key, cursor.content_key)
++            else {
++                return;
++            };
++            let anchor_starts = anchor_key.value() <= cursor_key.value();
++            anchor.content_key = Some(map(anchor_key, anchor_starts));
++            cursor.content_key = Some(map(cursor_key, !anchor_starts));
++            state.publish_snapshots(cx);
++        });
++    }
++
+     /// Registers this participant and its geometry for the current frame.
+     pub fn register(
+         &self,

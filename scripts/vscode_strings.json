@@ -143,6 +143,9 @@
   "关闭编辑器": {
     "core": "vs/workbench/contrib/files/browser/fileActions.contribution#miCloseEditor"
   },
+  "内联视图": {
+    "core": "vs/workbench/browser/parts/editor/editor.contribution#inlineView"
+  },
   "分支": {
     "git_message": "branches"
   },
@@ -160,6 +163,9 @@
   },
   "切换为并排视图": {
     "whit": "同上"
+  },
+  "切换折叠未更改的区域": {
+    "core": "vs/editor/browser/widget/diffEditor/commands#toggleCollapseUnchangedRegions"
   },
   "创建分支...": {
     "git": "command.branch"
@@ -226,6 +232,9 @@
   "启动": {
     "core": "vs/workbench/contrib/welcomeGettingStarted/browser/gettingStarted#start"
   },
+  "启用后，差异编辑器将忽略前导空格或尾随空格中的更改。": {
+    "core": "vs/editor/common/config/editorConfigurationSchema#ignoreTrimWhitespace"
+  },
   "在主侧栏和辅助侧栏的底部显示活动栏。": {
     "core": "vs/workbench/browser/workbench.contribution#workbench.activityBar.location.bottom"
   },
@@ -265,6 +274,9 @@
   "外观": {
     "core": "vs/workbench/contrib/preferences/browser/settingsLayout#appearance"
   },
+  "如果启用并且编辑器宽度太小，则使用内联视图。": {
+    "core": "vs/editor/common/config/editorConfigurationSchema#useInlineViewWhenSpaceIsLimited"
+  },
   "始终": {
     "git_message": "Always"
   },
@@ -289,6 +301,9 @@
       "{0} (",
       ")"
     ]
+  },
+  "差异编辑器": {
+    "core": "vs/workbench/contrib/preferences/browser/settingsLayout#diffEditor"
   },
   "已删除": {
     "git_message": "{0} (Deleted)",
@@ -378,6 +393,12 @@
   "控制在计算追溯信息时是否忽略空白字符的更改。": {
     "git": "config.blameIgnoreWhitespace"
   },
+  "控制差异编辑器是否显示未更改的区域。": {
+    "core": "vs/editor/common/config/editorConfigurationSchema#hideUnchangedRegions.enabled"
+  },
+  "控制差异编辑器的显示方式是并排还是内联。": {
+    "core": "vs/editor/common/config/editorConfigurationSchema#sideBySide"
+  },
   "控制是否使用编辑器修饰在编辑器中显示追溯信息。": {
     "git": "config.blameEditorDecoration.enabled"
   },
@@ -437,6 +458,9 @@
   "文件": {
     "core": "vs/platform/menubar/electron-main/menubar#mFile"
   },
+  "文本编辑器": {
+    "core": "vs/workbench/contrib/preferences/browser/settingsLayout#textEditor"
+  },
   "新分支将为“{name}”": {
     "git_message": "The new branch will be \"{0}\""
   },
@@ -484,6 +508,9 @@
   },
   "是否确实要还原“{}”?": {
     "git_message": "Are you sure you want to restore '{0}'?"
+  },
+  "显示前导/尾随空格差异": {
+    "core": "vs/workbench/browser/parts/editor/editor.contribution#ignoreTrimWhitespace.label"
   },
   "暂存所有更改": {
     "git": "command.stageAll"
@@ -578,6 +605,9 @@
   },
   "移动到回收站": {
     "git_message": "Move to Trash"
+  },
+  "空间受限时使用内联视图": {
+    "core": "vs/editor/browser/widget/diffEditor/diffEditor.contribution#useInlineViewWhenSpaceIsLimited"
   },
   "筛选器设置": {
     "core": "vs/workbench/contrib/preferences/browser/settingsEditor2#filterInput"

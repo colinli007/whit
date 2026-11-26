@@ -64,6 +64,12 @@ actions!(
         StageAll,
         UnstageAll,
         DiscardAll,
+        GoToNextChange,
+        GoToPreviousChange,
+        ToggleInlineView,
+        ToggleUseInlineViewWhenSpaceIsLimited,
+        StageDiffFile,
+        UnstageDiffFile,
     ]
 );
 
@@ -95,6 +101,11 @@ pub fn init(cx: &mut App) {
     theme::init(cx);
     cx.bind_keys([
         KeyBinding::new("cmd-shift-n", NewWindow, None),
+        // VS Code's `compare.nextChange` and `compare.previousChange`, on
+        // whenever a diff shows (`textCompareEditorVisible`), wherever the
+        // keyboard is.
+        KeyBinding::new("alt-f5", GoToNextChange, None),
+        KeyBinding::new("alt-shift-f5", GoToPreviousChange, None),
         KeyBinding::new("cmd-o", OpenFolder, None),
         KeyBinding::new("cmd-r", Refresh, None),
         KeyBinding::new("cmd-j", OpenTerminal, None),

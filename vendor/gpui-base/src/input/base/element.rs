@@ -1096,6 +1096,14 @@ impl<M: InputModeKind> TextElement<M> {
             });
         }
 
+        if let Some(line) = state.deferred_first_line {
+            let line = line.min(state.text.lines_len().saturating_sub(1));
+            let offset = state.text.line_start_offset(line);
+            let row = state
+                .display_map
+                .offset_to_display_row(offset, state.line_end_affinity_at(offset));
+            scroll_offset.y = -(line_height * row as f32);
+        }
         if let Some(deferred_scroll_offset) = state.deferred_scroll_offset {
             scroll_offset = deferred_scroll_offset;
         }
@@ -3830,6 +3838,7 @@ impl<M: InputModeKind> Element for TextElement<M> {
             state.scroll_size = scroll_size;
             state.update_scroll_offset(Some(cursor_scroll_offset), cx);
             state.deferred_scroll_offset = None;
+            state.deferred_first_line = None;
 
             // Layout consumers need changed geometry, not another notification
             // for every paint of an unchanged input.

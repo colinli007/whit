@@ -106,6 +106,8 @@ async fn the_open_file_button_opens_an_editable_tab(cx: &mut TestAppContext) {
     );
     assert_eq!(harness.active_tab(cx), Some(harness.file_tab("a.txt")));
     assert!(!harness.is_preview(&harness.file_tab("a.txt"), cx));
+    // From the list, the keyboard stays in it (`file-editor`「从改动行打开」).
+    assert!(harness.list_focused(cx));
     // A file tab has no diff buttons, and the breadcrumbs show its path.
     harness.update(cx, |window, cx| {
         window.render_frame(cx);
@@ -135,6 +137,9 @@ async fn the_diff_tab_opens_its_file_from_the_tab_bar(cx: &mut TestAppContext) {
     );
     assert_eq!(harness.active_tab(cx), Some(harness.file_tab("a.txt")));
     assert!(!harness.is_preview(&harness.file_tab("a.txt"), cx));
+    // From the title bar, the file takes the keyboard (「从标题栏打开」).
+    assert!(!harness.list_focused(cx));
+    assert!(harness.file_focused("a.txt", cx));
     // A file tab has no button to open itself.
     harness.update(cx, |window, cx| {
         window.render_frame(cx);
@@ -268,7 +273,7 @@ async fn committing_keeps_the_tab(cx: &mut TestAppContext) {
 }
 
 impl Harness {
-    fn file_editor(&self, path: &str, cx: &mut TestAppContext) -> Entity<EditorState> {
+    pub(super) fn file_editor(&self, path: &str, cx: &mut TestAppContext) -> Entity<EditorState> {
         self.view.read_with(cx, |view, cx| {
             view.editors.buffers[&*self.file_path(path)].buffer.read(cx).editor().cloned().expect("text")
         })

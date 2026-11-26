@@ -8,7 +8,7 @@ use std::{
     sync::Arc,
 };
 
-use gpui_kit::component::diff::{DiffFile, DiffFileStatus};
+use gpui_kit::component::diff::{DiffFile, DiffFileStatus, DiffSide};
 
 use super::{GitError, git_command, run};
 
@@ -242,6 +242,65 @@ pub fn unchanged(root: &Path, group: ChangeGroup, path: &str) -> Result<Option<C
         file,
         patch: patch.into(),
     }))
+}
+
+/// `file` compared as VS Code's `diffEditor.ignoreTrimWhitespace` compares:
+/// two lines that differ only in leading or trailing whitespace are the same,
+/// and each side still shows its own text. git has no such option (`-b` also
+/// equates whitespace inside a line, and both it and `-w` print a context line
+/// with one side's text), so git compares copies with every line trimmed,
+/// and the result takes its text from the sources. `None` for a file without
+/// two text sides: added, deleted, binary or in conflict.
+pub fn trimmed(root: &Path, file: &DiffFile) -> Result<Option<(String, DiffFile)>, GitError> {
+    let (Some(original_path), Some(path)) = (file.original_path(), file.modified_path()) else {
+        return Ok(None);
+    };
+    if file.is_binary() || file.status() == DiffFileStatus::Conflicted {
+        return Ok(None);
+    }
+    let (original, modified) = (file.source(DiffSide::Original), file.source(DiffSide::Modified));
+    let scratch = tempfile::tempdir().map_err(GitError::Io)?;
+    let copies = [("a", original), ("b", modified)].map(|(name, text)| {
+        let copy = scratch.path().join(name);
+        fs::write(&copy, trim_lines(text)).map(|()| copy)
+    });
+    let [old, new] = copies;
+    let (old, new) = (old.map_err(GitError::Io)?, new.map_err(GitError::Io)?);
+    // Run in the repository, so `diff.algorithm` and the like align the
+    // lines as in the diff it replaces; 1 means the copies differ.
+    let output = run(
+        git_command(root)
+            .args(["diff", "--no-index"])
+            .args(DIFF_ARGS)
+            .arg("--")
+            .arg(&old)
+            .arg(&new),
+        &[0, 1],
+    )?;
+    let output = String::from_utf8_lossy(&output);
+    // The copies' names stand in the headers; the file's own go there.
+    let patch = match output.find("\n@@ ") {
+        Some(hunks) => format!(
+            "diff --git a/{original_path} b/{path}\n--- a/{original_path}\n+++ b/{path}\n{}",
+            &output[hunks + 1..]
+        ),
+        // The same once trimmed: every line unchanged.
+        None => unchanged_patch(path, trim_lines(modified).as_bytes()),
+    };
+    let trimmed = DiffFile::parse_with_sources(&patch, original, modified)
+        .map_err(|error| GitError::Parse(error.to_string()))?;
+    Ok(Some((patch, trimmed)))
+}
+
+/// `text` with each line's leading and trailing whitespace gone, its line
+/// endings kept.
+fn trim_lines(text: &str) -> String {
+    text.split_inclusive('\n')
+        .map(|line| {
+            let ending = if line.ends_with('\n') { "\n" } else { "" };
+            format!("{}{ending}", line.trim())
+        })
+        .collect()
 }
 
 /// `bytes` of `path` as a patch with no changes: every line a context line
@@ -777,6 +836,52 @@ mod tests {
                 .expect("reload")
                 .is_some()
         );
+    }
+
+    /// The changed file `name` of the worktree, compared trimmed.
+    fn trimmed_change(before: &str, after: &str) -> DiffFile {
+        let repository = new_repository();
+        let path = repository.path();
+        write(path, "a.rs", before);
+        commit_all(path);
+        write(path, "a.rs", after);
+        let changed = snapshot(path).files.remove(0);
+        let (_, file) = trimmed(path, &changed.file).expect("compared").expect("two text sides");
+        file
+    }
+
+    fn changed_lines(file: &DiffFile) -> (usize, usize) {
+        (file.additions(), file.deletions())
+    }
+
+    #[test]
+    fn trimmed_comparison_ignores_indentation_only() {
+        // Indentation changed on one line, a line added: only the addition.
+        let file = trimmed_change("fn a() {\n  x\n}\n", "fn a() {\n    x\n    y\n}\n");
+        assert_eq!(changed_lines(&file), (1, 0));
+        // Each side keeps its own indentation.
+        assert!(file.source(DiffSide::Original).contains("\n  x\n"));
+        assert!(file.source(DiffSide::Modified).contains("\n    x\n"));
+        assert_eq!(file.path().as_ref(), "a.rs");
+
+        // Whitespace inside a line still counts.
+        let file = trimmed_change("a  b\n", "a b\n");
+        assert_eq!(changed_lines(&file), (1, 1));
+
+        // Only whitespace changed, trailing too: nothing left to show.
+        let file = trimmed_change("one\n  two\nthree\n", "one\n\ttwo  \nthree\n");
+        assert_eq!(changed_lines(&file), (0, 0));
+        assert!(!file.has_changes());
+        assert_eq!(file.source(DiffSide::Modified), "one\n\ttwo  \nthree\n");
+    }
+
+    #[test]
+    fn a_file_without_two_text_sides_is_not_compared_trimmed() {
+        let repository = new_repository();
+        let path = repository.path();
+        write(path, "new.rs", "  x\n");
+        let changed = snapshot(path).files.remove(0);
+        assert!(trimmed(path, &changed.file).expect("checked").is_none());
     }
 
     #[test]
