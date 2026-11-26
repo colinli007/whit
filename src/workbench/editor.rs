@@ -5,15 +5,16 @@ use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     diff::{Diff, DiffHunkSeparator, DiffMode},
     h_flex,
-    input::Editor,
+    input::{Editor, EditorState},
     v_flex,
 };
 use gpui_kit::{TestSupportExt as _, prelude::FluentBuilder as _, *};
 
 use super::{
     CommitView, LoadState, Repository, Workbench, git_blame,
-    editor_group::{TabKey, display_path, home_dir},
-    file_buffer::{Content, FileBuffer},
+    editor_group::{Rev, TabKey, display_path, home_dir},
+    file_buffer::{Content, FileBuffer, Reopen},
+    image_preview::render_preview,
     scm_panel::{TITLE_ACTION_SIZE, icon_button},
 };
 use crate::{
@@ -25,7 +26,7 @@ use crate::{
 
 /// VS Code's notice for a file its editor cannot show.
 pub(super) const UNSUPPORTED_FILE: &str =
-    "此文件是二进制文件或使用了不支持的文本编码，所以无法在编辑器中显示。";
+    "此文件是二进制文件或使用了不受支持的文本编码，所以无法在文本编辑器中显示。";
 
 /// What a tab shows of itself.
 struct TabLabel {
@@ -63,7 +64,7 @@ impl Workbench {
         };
         let message = repository.and_then(|repository| {
             match (&repository.load_state, &active) {
-                (_, Some(TabKey::File(_) | TabKey::Settings)) => None,
+                (_, Some(TabKey::File(_) | TabKey::Revision { .. } | TabKey::Settings)) => None,
                 (_, Some(TabKey::Commit { .. })) => commit_error.map(|error| (error, danger)),
                 (LoadState::Failed(message), _) => Some((message.clone(), danger)),
                 (LoadState::Loading, _) if repository.snapshot.is_none() => {
@@ -76,10 +77,17 @@ impl Workbench {
                 _ => None,
             }
         });
-        let file = self
-            .editors
-            .active_buffer()
-            .map(|buffer| render_file(buffer, cx));
+        let file = match self.editors.active_revision() {
+            Some(view) => {
+                let view = view.read(cx);
+                Some(render_content(view.content(), view.editor(), true, cx))
+            }
+            None => self.editors.active_buffer().map(|buffer| {
+                let buffer = buffer.read(cx);
+                render_content(buffer.content(), buffer.editor(), false, cx)
+            }),
+        };
+        let image_diff = self.render_image_diff(cx);
         // A commit shows each file under its header, as VS Code's multi-diff
         // editor does; a diff tab holds one file and needs none.
         let headers = matches!(active, Some(TabKey::Commit { .. }));
@@ -125,6 +133,9 @@ impl Workbench {
                     .when_some(file, |this, file| {
                         this.child(div().absolute().inset_0().bg(background).child(file))
                     })
+                    .when_some(image_diff, |this, images| {
+                        this.child(div().absolute().inset_0().bg(background).child(images))
+                    })
                     .when_some(settings, |this, settings| {
                         this.child(div().absolute().inset_0().bg(background).child(settings))
                     })
@@ -139,7 +150,7 @@ impl Workbench {
     /// to the repository or from `~` outside it.
     fn tab_path(&self, key: &TabKey) -> SharedString {
         match key {
-            TabKey::Diff { path, .. } => path.clone(),
+            TabKey::Diff { path, .. } | TabKey::Revision { path, .. } => path.clone(),
             TabKey::Commit { hash } => self.commit_title(hash),
             TabKey::Settings => "设置".into(),
             TabKey::File(path) => {
@@ -168,7 +179,8 @@ impl Workbench {
                 .as_ref()
                 .map(|repository| self.render_diff_tools(repository, cx)),
             TabKey::Settings => Some(render_settings_tools(cx)),
-            TabKey::File(_) => None,
+            TabKey::File(_) => self.render_file_tools(cx),
+            TabKey::Revision { path, .. } => Some(self.render_revision_tools(path, cx)),
         };
 
         h_flex()
@@ -326,7 +338,12 @@ impl Workbench {
             let path = self.tab_path(key);
             let name = path.rsplit('/').next().unwrap_or_default().to_owned();
             match key {
-                TabKey::File(_) | TabKey::Settings => name.into(),
+                // Named as it was opened: 「new.rs (未跟踪)」, 「old.rs (已删除)」.
+                TabKey::File(_) | TabKey::Revision { .. } => match self.editors.group.suffix(key) {
+                    Some(suffix) => format!("{name} ({suffix})").into(),
+                    None => name.into(),
+                },
+                TabKey::Settings => name.into(),
                 TabKey::Commit { .. } => path,
                 TabKey::Diff { group, .. } => {
                     let side = match group {
@@ -360,7 +377,7 @@ impl Workbench {
                 false,
                 false,
             ),
-            TabKey::Settings | TabKey::Commit { .. } => (None, false, false),
+            TabKey::Revision { .. } | TabKey::Settings | TabKey::Commit { .. } => (None, false, false),
             TabKey::File(path) => {
                 let buffer = self.editors.buffers.get(path).map(|open| open.buffer.read(cx));
                 (
@@ -396,6 +413,8 @@ impl Workbench {
             .diff_of(self.editors.group.active())
             .filter(|changed| changed.letter != StatusLetter::Deleted)
             .map(|changed| changed.file.path().clone());
+        // An image has no changes to step through or lay out inline.
+        let text = !self.is_image_diff();
         editor_actions()
             .when_some(open_path, |this, path| {
                 this.child(
@@ -406,31 +425,75 @@ impl Workbench {
                     ),
                 )
             })
-            .child(
-                title_action("previous-change", Codicon::ArrowUp, "上一处更改")
-                    .on_click(cx.listener(|this, _, _, cx| this.move_to_change(false, cx))),
-            )
-            .child(
-                title_action("next-change", Codicon::ArrowDown, "下一处更改")
-                    .on_click(cx.listener(|this, _, _, cx| this.move_to_change(true, cx))),
-            )
-            .child(
-                title_action(
-                    "toggle-inline",
-                    if split {
-                        Codicon::SplitVertical
-                    } else {
-                        Codicon::SplitHorizontal
-                    },
-                    if split {
-                        "切换为内联视图"
-                    } else {
-                        "切换为并排视图"
-                    },
+            .when(text, |this| {
+                this.child(
+                    title_action("previous-change", Codicon::ArrowUp, "上一个更改")
+                        .on_click(cx.listener(|this, _, _, cx| this.move_to_change(false, cx))),
                 )
-                .on_click(cx.listener(|this, _, _, cx| this.toggle_inline(cx))),
-            )
+                .child(
+                    title_action("next-change", Codicon::ArrowDown, "下一个更改")
+                        .on_click(cx.listener(|this, _, _, cx| this.move_to_change(true, cx))),
+                )
+                .child(
+                    title_action(
+                        "toggle-inline",
+                        if split {
+                            Codicon::SplitVertical
+                        } else {
+                            Codicon::SplitHorizontal
+                        },
+                        if split {
+                            "切换为内联视图"
+                        } else {
+                            "切换为并排视图"
+                        },
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_inline(cx))),
+                )
+            })
             .into_any_element()
+    }
+
+    /// A revision tab's 「打开文件」, as on a diff tab: the file as it is on
+    /// disk, unless the change deleted it.
+    fn render_revision_tools(&self, path: &SharedString, cx: &mut Context<Self>) -> AnyElement {
+        let deleted = self.repository.as_ref().is_none_or(|repository| {
+            repository.files().iter().any(|changed| {
+                changed.file.path() == path && changed.letter == StatusLetter::Deleted
+            })
+        });
+        let path = path.clone();
+        editor_actions()
+            .when(!deleted, |this| {
+                this.child(
+                    title_action("open-file", Codicon::GoToFile, "打开文件").on_click(
+                        cx.listener(move |this, _, window, cx| {
+                            this.open_changed_file(&path, window, cx)
+                        }),
+                    ),
+                )
+            })
+            .into_any_element()
+    }
+
+    /// An SVG tab's switch between the image preview and its source text,
+    /// VS Code's `imagePreview.reopenAsText` and `reopenAsPreview`.
+    fn render_file_tools(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let buffer = self.editors.active_buffer()?.clone();
+        let (icon, tooltip) = match buffer.read(cx).can_reopen(cx)? {
+            Reopen::AsText => (Codicon::GoToFile, "以源文本形式重新打开"),
+            Reopen::AsPreview => (Codicon::Preview, "以图像预览形式重新打开"),
+        };
+        Some(
+            editor_actions()
+                .child(title_action("reopen-file", icon, tooltip).on_click(cx.listener(
+                    move |this, _, window, cx| {
+                        buffer.update(cx, |buffer, cx| buffer.reopen(window, cx));
+                        this.focus_active_tab(window, cx);
+                    },
+                )))
+                .into_any_element(),
+        )
     }
 
     fn move_to_change(&mut self, next: bool, cx: &mut Context<Self>) {
@@ -463,17 +526,24 @@ pub(super) fn tab_id(key: &TabKey) -> SharedString {
     match key {
         TabKey::File(path) => format!("tab-file-{}", path.display()).into(),
         TabKey::Diff { group, path } => format!("tab-{}-{path}", group.key()).into(),
+        TabKey::Revision { path, rev } => {
+            let rev = match rev {
+                Rev::Head => "head",
+                Rev::Index => "index",
+            };
+            format!("tab-{rev}-{path}").into()
+        }
         TabKey::Commit { hash } => format!("tab-commit-{hash}").into(),
         TabKey::Settings => "tab-settings".into(),
     }
 }
 
-/// The settings tab's button: VS Code's 「打开设置(JSON)」, its
+/// The settings tab's button: VS Code's 「打开设置 (json)」, its
 /// `preferences-open-settings` icon being `go-to-file`.
 fn render_settings_tools(cx: &mut Context<Workbench>) -> AnyElement {
     editor_actions()
         .child(
-            title_action("settings-open-json", Codicon::GoToFile, "打开设置(JSON)").on_click(
+            title_action("settings-open-json", Codicon::GoToFile, "打开设置 (json)").on_click(
                 cx.listener(|this, _, window, cx| {
                     this.open_user_settings_json(&crate::OpenUserSettingsJson, window, cx)
                 }),
@@ -494,18 +564,24 @@ fn title_action(id: &'static str, icon: impl Into<Icon>, tooltip: &'static str) 
     icon_button(id, icon, TITLE_ACTION_SIZE, false).tooltip(tooltip)
 }
 
-/// A file tab's content: its editor, or why there is none.
-fn render_file(buffer: &Entity<FileBuffer>, cx: &App) -> AnyElement {
+/// A file or revision tab's content: its editor, or why there is none.
+fn render_content(
+    content: &Content,
+    editor: Option<&Entity<EditorState>>,
+    readonly: bool,
+    cx: &App,
+) -> AnyElement {
     let theme = cx.theme();
     let (muted, danger, background) = (theme.muted_foreground, theme.danger, theme.background);
-    let buffer = buffer.read(cx);
-    match buffer.content() {
+    match content {
         Content::Loading => div().into_any_element(),
-        Content::Text(_) => Editor::new(buffer.editor().expect("text has an editor"))
+        Content::Text(_) => Editor::new(editor.expect("text has an editor"))
             .size_full()
             .bordered(false)
             .appearance(false)
+            .readonly(readonly)
             .into_any_element(),
+        Content::Image(image) => render_preview("image-preview", Some(image), cx),
         Content::Unsupported => {
             centered_message("file-message", UNSUPPORTED_FILE.into(), muted, background)
         }

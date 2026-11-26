@@ -9,6 +9,10 @@ license = "MIT"
 async-channel = "2.5.0"
 dirs = "7.0.0"
 env_logger = "0.11.11"
+# Awaits the commit that waits on its message editor instead of holding a
+# background thread for as long as the message takes. Already in the tree
+# through smol.
+async-process = "2.5.0"
 # The one-shot answer of a picker or input box to the flow awaiting it.
 futures-channel = "0.3.34"
 # Syntax highlighting in the diff: the bundled tree-sitter grammars.
@@ -22,6 +26,16 @@ libc = "0.2.191"
 natord = "1.0.9"
 # Watches the repository (FSEvents on macOS) so edits made elsewhere show up.
 notify = "8.2.2"
+# Moves discarded untracked files to the Trash, as VS Code does, with
+# NSFileManager's synchronous call that reports failure. Already in the tree
+# through gpui; only the classes it needs.
+objc2-foundation = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "NSError",
+    "NSFileManager",
+    "NSString",
+    "NSURL",
+] }
 # Line diff for reloading a file changed on disk without moving the cursor.
 similar = "3.2.1"
 # The vscode-icons file icons, embedded in the binary.
@@ -32,6 +46,8 @@ serde_json = "1.0.154"
 tempfile = "3.27.0"
 
 [dev-dependencies]
+# Runs `git::commit_in_editor` to its end in the git layer's tests.
+futures-lite = "2.6.1"
 gpui-kit = { version = "=0.9.1", features = ["test-support", "tree-sitter-languages"] }
 
 [features]

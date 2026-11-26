@@ -16,13 +16,13 @@ impl Harness {
         cx.run_until_parked();
     }
 
-    fn is_preview(&self, key: &TabKey, cx: &mut TestAppContext) -> bool {
+    pub(super) fn is_preview(&self, key: &TabKey, cx: &mut TestAppContext) -> bool {
         self.view.read_with(cx, |view, _| {
             view.editors.group.is_preview(key)
         })
     }
 
-    fn double_click(&self, id: impl Into<ElementId>, cx: &mut TestAppContext) {
+    pub(super) fn double_click(&self, id: impl Into<ElementId>, cx: &mut TestAppContext) {
         let id = id.into();
         self.update(cx, |window, cx| {
             window.render_frame(cx);
@@ -63,7 +63,10 @@ async fn a_click_previews_and_a_double_click_keeps(cx: &mut TestAppContext) {
     harness
         .wait_for(&[(Changes, "a.txt"), (Changes, "b.txt"), (Changes, "c.txt")], cx)
         .await;
-    // The first file opens as a preview with the repository.
+    // Nothing opens with the repository (worktree-diff「打开仓库」); a
+    // click opens a preview.
+    assert!(harness.tabs(cx).is_empty());
+    harness.click(file_row_id(Changes, "a.txt"), cx);
     assert_eq!(harness.tabs(cx), [diff_tab(Changes, "a.txt")]);
     assert!(harness.is_preview(&diff_tab(Changes, "a.txt"), cx));
 
@@ -92,6 +95,7 @@ async fn the_open_file_button_opens_an_editable_tab(cx: &mut TestAppContext) {
     let repository = repository_with_changes(&["a.txt"]);
     let harness = open_window(Some(repository.path().to_path_buf()), cx);
     harness.wait_for(&[(Changes, "a.txt")], cx).await;
+    harness.click(file_row_id(Changes, "a.txt"), cx);
 
     harness.click_row_action(file_row_id(Changes, "a.txt"), "open-changes-a.txt", cx);
     cx.run_until_parked();
@@ -120,6 +124,7 @@ async fn the_diff_tab_opens_its_file_from_the_tab_bar(cx: &mut TestAppContext) {
     fs::remove_file(repository.path().join("gone.txt")).unwrap();
     let harness = open_window(Some(repository.path().to_path_buf()), cx);
     harness.wait_for(&[(Changes, "a.txt"), (Changes, "gone.txt")], cx).await;
+    harness.click(file_row_id(Changes, "a.txt"), cx);
 
     harness.click("open-file", cx);
     cx.run_until_parked();
@@ -136,12 +141,19 @@ async fn the_diff_tab_opens_its_file_from_the_tab_bar(cx: &mut TestAppContext) {
         assert!(window.try_find("open-file").is_none());
     });
 
-    // A deleted file has nothing to open.
+    // A deleted file opens its HEAD version alone, with nothing to open
+    // and no diff to lay out (worktree-diff「已删除的文件」).
     harness.click(file_row_id(Changes, "gone.txt"), cx);
+    let gone = TabKey::Revision {
+        path: "gone.txt".into(),
+        rev: editor_group::Rev::Head,
+    };
+    assert_eq!(harness.active_tab(cx), Some(gone.clone()));
+    assert_eq!(harness.label(tab_id(&gone), cx).as_deref(), Some("gone.txt (已删除)"));
     harness.update(cx, |window, cx| {
         window.render_frame(cx);
         assert!(window.try_find("open-file").is_none());
-        assert!(window.try_find("toggle-inline").is_some());
+        assert!(window.try_find("toggle-inline").is_none());
     });
 }
 
@@ -150,7 +162,7 @@ async fn editing_a_preview_keeps_it(cx: &mut TestAppContext) {
     let repository = repository_with_changes(&["a.txt", "b.txt"]);
     let harness = open_window(Some(repository.path().to_path_buf()), cx);
     harness.wait_for(&[(Changes, "a.txt"), (Changes, "b.txt")], cx).await;
-    harness.click(tab_id(&diff_tab(Changes, "a.txt")), cx);
+    harness.click(file_row_id(Changes, "a.txt"), cx);
     let close = diff_tab(Changes, "a.txt");
     harness.close_button(&close, cx);
 
@@ -207,28 +219,52 @@ async fn files_of_the_same_name_show_their_folders(cx: &mut TestAppContext) {
 async fn a_binary_file_shows_why_it_is_not_shown(cx: &mut TestAppContext) {
     let repository = new_repository();
     let path = repository.path();
-    write(path, "logo.png", b"\x89PNG\r\n\x1a\n\0\0\0\r");
+    write(path, "data.bin", b"\x89PNG\r\n\x1a\n\0\0\0\r");
     commit_all(path);
     let harness = open_window(Some(path.to_path_buf()), cx);
     cx.run_until_parked();
 
-    harness.open_tab(harness.file_tab("logo.png"), true, cx);
+    harness.open_tab(harness.file_tab("data.bin"), true, cx);
     assert_eq!(harness.label("file-message", cx).as_deref(), Some(UNSUPPORTED_FILE));
 }
 
 #[gpui_kit::test]
-async fn staging_closes_the_diff_tab_and_keeps_the_others(cx: &mut TestAppContext) {
+async fn staging_keeps_every_tab(cx: &mut TestAppContext) {
+    // worktree-diff「换组时保留其它标签」: VS Code's `git.closeDiffOnOperation`
+    // is off, so the diff tab stays with the others.
     let repository = repository_with_changes(&["a.txt", "c.txt"]);
     let harness = open_window(Some(repository.path().to_path_buf()), cx);
     harness.wait_for(&[(Changes, "a.txt"), (Changes, "c.txt")], cx).await;
+    harness.double_click(file_row_id(Changes, "a.txt"), cx);
     harness.open_tab(harness.file_tab("c.txt"), false, cx);
     harness.click(tab_id(&diff_tab(Changes, "a.txt")), cx);
 
     harness.click_row_action(file_row_id(Changes, "a.txt"), "stage-changes-a.txt", cx);
     harness.wait_until_idle(cx).await;
     harness.wait_for(&[(Staged, "a.txt"), (Changes, "c.txt")], cx).await;
-    assert_eq!(harness.tabs(cx), [harness.file_tab("c.txt")]);
-    assert_eq!(harness.active_tab(cx), Some(harness.file_tab("c.txt")));
+    assert_eq!(
+        harness.tabs(cx),
+        [diff_tab(Changes, "a.txt"), harness.file_tab("c.txt")]
+    );
+    assert_eq!(harness.active_tab(cx), Some(diff_tab(Changes, "a.txt")));
+}
+
+#[gpui_kit::test]
+async fn committing_keeps_the_tab(cx: &mut TestAppContext) {
+    // worktree-diff「提交后标签保留」, and nothing else opens.
+    let repository = repository_with_changes(&["a.txt", "b.txt"]);
+    let path = repository.path();
+    git(path, &["add", "a.txt"]);
+    let harness = open_window(Some(path.to_path_buf()), cx);
+    harness.wait_for(&[(Staged, "a.txt"), (Changes, "b.txt")], cx).await;
+    harness.double_click(file_row_id(Staged, "a.txt"), cx);
+
+    harness.type_message("fix", cx);
+    harness.press("cmd-enter", cx);
+    harness.wait_until_idle(cx).await;
+    harness.wait_for(&[(Changes, "b.txt")], cx).await;
+    assert_eq!(harness.tabs(cx), [diff_tab(Staged, "a.txt")]);
+    assert_eq!(harness.open(cx), (Some((Staged, "a.txt".into())), vec!["a.txt".into()]));
 }
 
 impl Harness {
@@ -245,6 +281,7 @@ async fn the_status_bar_shows_the_cursor_of_a_file_tab(cx: &mut TestAppContext) 
     write(repository.path(), "a.txt", "one\ntwo\n");
     let harness = open_window(Some(repository.path().to_path_buf()), cx);
     harness.wait_for(&[(Changes, "a.txt")], cx).await;
+    harness.click(file_row_id(Changes, "a.txt"), cx);
     harness.open_tab(harness.file_tab("a.txt"), false, cx);
 
     let editor = harness.file_editor("a.txt", cx);
@@ -268,6 +305,7 @@ async fn cmd_s_saves_and_cmd_w_closes(cx: &mut TestAppContext) {
     let repository = repository_with_changes(&["a.txt"]);
     let harness = open_window(Some(repository.path().to_path_buf()), cx);
     harness.wait_for(&[(Changes, "a.txt")], cx).await;
+    harness.click(file_row_id(Changes, "a.txt"), cx);
     harness.open_tab(harness.file_tab("a.txt"), false, cx);
     harness.type_in_file("a.txt", "x", cx);
 

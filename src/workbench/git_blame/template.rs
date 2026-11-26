@@ -103,7 +103,7 @@ mod tests {
         let now = commit.author_time;
         assert_eq!(
             format("${authorName} [${authorDateAgo}] • ${subject}", &commit, now),
-            "李飞 [刚刚] • s"
+            "李飞 [现在] • s"
         );
         assert_eq!(
             format("${hashShort} ${hash} ${authorEmail}", &commit, now),

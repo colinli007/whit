@@ -311,7 +311,7 @@ fn a_deleted_file_is_marked_and_saving_recreates_it(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn binary_files_are_not_edited(cx: &mut TestAppContext) {
-    let opened = open(&[("logo.png", b"\x89PNG\r\n\x1a\n\0\0\0\r")], "logo.png", cx);
+    let opened = open(&[("data.bin", b"\x89PNG\r\n\x1a\n\0\0\0\r")], "data.bin", cx);
     opened.buffer.read_with(cx, |buffer, _| {
         assert!(matches!(
             buffer.content(),

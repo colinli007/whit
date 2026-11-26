@@ -7,7 +7,8 @@ use super::*;
 
 impl Harness {
     pub(super) fn settings_file(&self) -> PathBuf {
-        self._recent.path().join(crate::settings::FILE_NAME)
+        let directory = self._recent.as_ref().expect("the first window holds the files");
+        directory.path().join(crate::settings::FILE_NAME)
     }
 
     /// Writes the settings file and lets the store take it in, as the

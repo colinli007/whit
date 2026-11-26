@@ -145,3 +145,19 @@ async fn the_close_button_asks_first(cx: &mut TestAppContext) {
     assert_eq!(read(&repository, "a.txt"), "xafter\n");
     assert!(cx.update_window(harness.handle, |_, _, _| ()).is_err(), "the window closed");
 }
+
+#[gpui_kit::test]
+async fn quitting_asks_about_the_edits_of_every_window(cx: &mut TestAppContext) {
+    let (repository, harness) = edited(cx).await;
+    let other = harness.open_new_window(cx);
+
+    // Asked from the window without edits, the one with them is asked about.
+    other.press("cmd-q", cx);
+    cx.run_until_parked();
+    assert!(cx.has_pending_prompt());
+    assert!(harness.update(cx, |window, _| window.is_window_active()));
+    cx.simulate_prompt_answer("取消");
+    cx.run_until_parked();
+    assert_eq!(cx.update(|cx| cx.windows().len()), 2);
+    assert_eq!(read(&repository, "a.txt"), "after\n");
+}

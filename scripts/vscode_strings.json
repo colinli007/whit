@@ -1,0 +1,689 @@
+{
+  "\n\nThis is IRREVERSIBLE!\nYour current working set will be FOREVER LOST if you proceed.": {
+    "hardcoded": "git 扩展 _cleanAll 混合情况的结尾，写在模板字符串里，没有经过 l10n.t"
+  },
+  "\n\n是否确实要放弃“{}”中的更改?": {
+    "git_message": "\n\nAre you sure you want to discard changes in '{0}'?"
+  },
+  "Git 责任信息": {
+    "git_message": "Git Blame Information"
+  },
+  "{deletions} 个删除{}": {
+    "git_message": "{0} deletion{1}"
+  },
+  "{deletions} 行删除{}": {
+    "git_message": "{0} deletions{1}"
+  },
+  "{insertions} 个插入{}": {
+    "git_message": "{0} insertion{1}"
+  },
+  "{insertions} 行插入{}": {
+    "git_message": "{0} insertions{1}"
+  },
+  "{path} (已删除)": {
+    "git_message": "{0} (Deleted)"
+  },
+  "{seconds} 秒": {
+    "git_message": "{0} secs"
+  },
+  "{seconds} 秒前": {
+    "git_message": "{0} seconds ago"
+  },
+  "{short} 处的标记": {
+    "git_message": "Tag at {0}"
+  },
+  "{short} 处的远程分支": {
+    "git_message": "Remote branch at {0}"
+  },
+  "{} (按 \"Enter\" 以确认或按 \"Esc\" 以取消)": {
+    "core": "vs/platform/quickinput/browser/quickInput#inputModeEntryDescription"
+  },
+  "{} 个月": {
+    "git_message": "{0} mos"
+  },
+  "{} 个月前": {
+    "git_message": "{0} months ago"
+  },
+  "{} 分钟": {
+    "git_message": "{0} mins"
+  },
+  "{} 分钟前": {
+    "git_message": "{0} minutes ago"
+  },
+  "{} 后": {
+    "git_message": "in {0}"
+  },
+  "{} 周": {
+    "git_message": "{0} wks"
+  },
+  "{} 周前": {
+    "git_message": "{0} weeks ago"
+  },
+  "{} 天": {
+    "git_message": "{0} days"
+  },
+  "{} 天前": {
+    "git_message": "{0} days ago"
+  },
+  "{} 小时": {
+    "git_message": "{0} hrs"
+  },
+  "{} 小时前": {
+    "git_message": "{0} hours ago"
+  },
+  "{} 年": {
+    "git_message": "{0} yrs"
+  },
+  "{} 年前": {
+    "git_message": "{0} years ago"
+  },
+  "{}年{}月{}日 {:02}:{:02}": {
+    "whit": "blame 卡片里的日期，VS Code 用 JavaScript 的 toLocaleString 按 zh-CN 格式化，不来自语言包"
+  },
+  "“{name}”分支未被完全合并。是否仍要删除?": {
+    "git_message": "The branch \"{0}\" is not fully merged. Delete anyway?"
+  },
+  "“{name}”的 HEAD 版本不可用。": {
+    "git_message": "HEAD version of \"{0}\" is not available."
+  },
+  "上一个更改": {
+    "core": "vs/workbench/browser/parts/editor/editor.contribution#navigate.prev.label"
+  },
+  "下一个更改": {
+    "core": "vs/workbench/browser/parts/editor/editor.contribution#navigate.next.label"
+  },
+  "中止变基": {
+    "git": "command.rebaseAbort"
+  },
+  "从不": {
+    "git_message": "Never"
+  },
+  "从现有来源创建新的分支...": {
+    "git": "command.branchFrom"
+  },
+  "仓库未配置任何要发布到的远程仓库。": {
+    "git_message": "Your repository has no remotes configured to publish to."
+  },
+  "以下文件具有未保存的更改；如果继续，则提交内容将不包含这些更改: {}。\n\n你想在提交之前保存它吗?": {
+    "git_message": "The following file has unsaved changes which won't be included in the commit if you proceed: {0}.\n\nWould you like to save it before committing?"
+  },
+  "以图像预览形式重新打开": {
+    "whit": "同上"
+  },
+  "以源文本形式重新打开": {
+    "whit": "图片预览的切换按钮，来自工作区里另一个会话未提交的图片预览工作，文字待那份工作对照 VS Code 确认"
+  },
+  "保存": {
+    "core": "vs/workbench/contrib/files/browser/fileActions.contribution#miSave"
+  },
+  "保存并重试": {
+    "core": "vs/workbench/services/configuration/common/configurationEditing#saveAndRetry"
+  },
+  "保存所有和提交更改": {
+    "git_message": "Save All & Commit Changes"
+  },
+  "储藏并签出": {
+    "git_message": "Stash & Checkout"
+  },
+  "共同创作者": {
+    "git_message": "Co-author"
+  },
+  "关于 Whit": {
+    "core": "vs/platform/menubar/electron-main/menubar#mAbout",
+    "args": [
+      "Whit"
+    ]
+  },
+  "关闭": {
+    "core": "vs/workbench/browser/parts/editor/editor.contribution#close"
+  },
+  "关闭文件夹": {
+    "core": "vs/workbench/browser/actions/workspaceActions#miCloseFolder"
+  },
+  "关闭编辑器": {
+    "core": "vs/workbench/contrib/files/browser/fileActions.contribution#miCloseEditor"
+  },
+  "分支": {
+    "git_message": "branches"
+  },
+  "分支“{name}”已存在": {
+    "git_message": "Branch \"{0}\" already exists"
+  },
+  "分支名称": {
+    "git_message": "Branch name"
+  },
+  "分支未被完全合并。": {
+    "whit": "GitError 的描述；界面上的询问用「“{0}”分支未被完全合并。是否仍要删除?」"
+  },
+  "切换为内联视图": {
+    "whit": "VS Code 的 diff 标题栏没有这个按钮；diff-editor-parity 去掉它，改为「更多操作...」里的「内联视图」"
+  },
+  "切换为并排视图": {
+    "whit": "同上"
+  },
+  "创建分支...": {
+    "git": "command.branch"
+  },
+  "创建新分支...": {
+    "git_message": "{0} Create new branch...",
+    "without": "{0} "
+  },
+  "创建新分支依据...": {
+    "git_message": "{0} Create new branch from...",
+    "without": "{0} "
+  },
+  "创建空提交": {
+    "git_message": "Create Empty Commit"
+  },
+  "删除分支": {
+    "git_message": "Delete Branch"
+  },
+  "删除分支...": {
+    "git": "command.deleteBranch"
+  },
+  "删除远程分支...": {
+    "git": "command.deleteRemoteBranch"
+  },
+  "刷新": {
+    "git": "command.refresh"
+  },
+  "加载图片出错。": {
+    "whit": "图片加载失败的提示，来自另一个会话未提交的图片预览工作，待确认"
+  },
+  "发布分支": {
+    "git_message": "Publish Branch"
+  },
+  "发布分支...": {
+    "git": "command.publish"
+  },
+  "取消": {
+    "core": "vs/platform/dialogs/common/dialogs#cancelButton"
+  },
+  "取消暂存所有更改": {
+    "git": "command.unstageAll"
+  },
+  "取消暂存更改": {
+    "git": "command.unstage"
+  },
+  "变基分支…": {
+    "git": "command.rebase"
+  },
+  "合并...": {
+    "git": "command.merge"
+  },
+  "合并更改": {
+    "git_message": "Merge Changes"
+  },
+  "同步": {
+    "git": "command.sync"
+  },
+  "同步 Git 存储库前请先进行确认。": {
+    "git": "config.confirmSync"
+  },
+  "同步更改": {
+    "git_message": "Synchronize Changes"
+  },
+  "启动": {
+    "core": "vs/workbench/contrib/welcomeGettingStarted/browser/gettingStarted#start"
+  },
+  "在主侧栏和辅助侧栏的底部显示活动栏。": {
+    "core": "vs/workbench/browser/workbench.contribution#workbench.activityBar.location.bottom"
+  },
+  "在主侧栏的一侧和辅助侧栏的顶部显示活动栏。": {
+    "core": "vs/workbench/browser/workbench.contribution#workbench.activityBar.location.default"
+  },
+  "在主边栏和辅助边栏上方显示活动栏。": {
+    "core": "vs/workbench/browser/workbench.contribution#workbench.activityBar.location.top"
+  },
+  "在主边栏和辅助边栏中隐藏活动栏。": {
+    "core": "vs/workbench/browser/workbench.contribution#workbench.activityBar.location.hide"
+  },
+  "在左侧选择一个文件": {
+    "whit": "编辑区没有标签时的提示；同上"
+  },
+  "在查找器中显示": {
+    "git": "command.revealFileInOS.mac"
+  },
+  "在没有暂存的更改时提交所有更改。": {
+    "git": "config.enableSmartCommit"
+  },
+  "在终端中打开": {
+    "whit": "VS Code 的文件菜单没有这一项；workbench-shell-parity 去掉它，只留 ⇧⌘C"
+  },
+  "在资源管理器中折叠文件夹": {
+    "core": "vs/workbench/contrib/files/browser/views/explorerView#collapseExplorerFolders"
+  },
+  "在资源管理器视图中显示": {
+    "git": "command.revealInExplorer"
+  },
+  "复制提交哈希": {
+    "git_message": "Copy Commit Hash"
+  },
+  "复制设置 id": {
+    "core": "vs/workbench/contrib/preferences/browser/settingsTree#copySettingIdLabel"
+  },
+  "外观": {
+    "core": "vs/workbench/contrib/preferences/browser/settingsLayout#appearance"
+  },
+  "始终": {
+    "git_message": "Always"
+  },
+  "存在合并冲突。请先解决这些问题，然后再提交更改。": {
+    "git_message": "There are merge conflicts. Please resolve them before committing your changes."
+  },
+  "将设置复制为 JSON 文本": {
+    "core": "vs/workbench/contrib/preferences/browser/settingsTree#copySettingAsJSONLabel"
+  },
+  "尚未提交": {
+    "git_message": "Not Committed Yet"
+  },
+  "尚未提交(暂存)": {
+    "git_message": "Not Committed Yet (Staged)"
+  },
+  "工作台": {
+    "core": "vs/workbench/contrib/preferences/browser/settingsLayout#workbench"
+  },
+  "工作树": {
+    "git_message": "{0} (Working Tree)",
+    "without": [
+      "{0} (",
+      ")"
+    ]
+  },
+  "已删除": {
+    "git_message": "{0} (Deleted)",
+    "without": [
+      "{0} (",
+      ")"
+    ]
+  },
+  "已更改": {
+    "core": "vs/workbench/contrib/preferences/browser/settingsSearchMenu#modifiedSettingsSearch"
+  },
+  "已更改 {files} 个文件": {
+    "git_message": "{0} files changed"
+  },
+  "废纸篓没有给出文件的新位置": {
+    "whit": "NSFileManager 移到废纸篓后没有返回新位置的内部错误"
+  },
+  "建议启用智能提交(在无暂存更改时提交所有更改)。": {
+    "git": "config.suggestSmartCommit"
+  },
+  "强制签出": {
+    "git_message": "Force Checkout"
+  },
+  "当前有 {} 个文件尚未保存。\n\n您要在提交之前保存吗?": {
+    "git_message": "There are {0} unsaved files.\n\nWould you like to save them before committing?"
+  },
+  "您可以从回收站还原此文件。": {
+    "git_message": "You can restore this file from the Trash."
+  },
+  "您可以从回收站还原这些文件。": {
+    "git_message": "You can restore these files from the Trash."
+  },
+  "打开...": {
+    "core": "vs/workbench/contrib/welcomeGettingStarted/common/gettingStartedContent#gettingStarted.openMac.title"
+  },
+  "打开“设置”": {
+    "git_message": "Open Settings"
+  },
+  "打开提交": {
+    "git_message": "Open Commit"
+  },
+  "打开文件": {
+    "git": "command.openFile"
+  },
+  "打开文件 (HEAD)": {
+    "git": "command.openHEADFile"
+  },
+  "打开文件夹...": {
+    "core": "vs/workbench/browser/actions/workspaceActions#miOpenFolder"
+  },
+  "打开更改": {
+    "git": "command.openChange"
+  },
+  "打开设置": {
+    "core": "vs/workbench/services/configuration/common/configurationEditing#open"
+  },
+  "打开设置 (json)": {
+    "core": "vs/workbench/contrib/preferences/browser/preferences.contribution#openSettingsJson"
+  },
+  "执行 git 时出错：{error}": {
+    "whit": "启动 git 进程本身失败（I/O 错误）"
+  },
+  "执行 {command} 失败：{}": {
+    "whit": "git 命令失败的兜底描述，正文是 git 的输出；branches-statusbar-parity 改为 VS Code 的「Git: <一行>」"
+  },
+  "扩展": {
+    "core": "vs/workbench/contrib/preferences/browser/settingsLayout#extensions"
+  },
+  "找不到 git 命令，请先安装 git": {
+    "whit": "git 不在 PATH 里时的错误；VS Code 的 git 扩展此时整个不启用，没有对应提示"
+  },
+  "找到 1 个设置": {
+    "core": "vs/workbench/contrib/preferences/browser/settingsEditor2#oneResult"
+  },
+  "找到 {n} 个设置": {
+    "core": "vs/workbench/contrib/preferences/browser/settingsEditor2#moreThanOneResult"
+  },
+  "抓取": {
+    "git": "command.fetch"
+  },
+  "拉取": {
+    "git": "command.pull"
+  },
+  "拉取，推送": {
+    "git": "submenu.pullpush"
+  },
+  "控制在计算追溯信息时是否忽略空白字符的更改。": {
+    "git": "config.blameIgnoreWhitespace"
+  },
+  "控制是否使用编辑器修饰在编辑器中显示追溯信息。": {
+    "git": "config.blameEditorDecoration.enabled"
+  },
+  "控制是否在状态栏中显示追溯信息。": {
+    "git": "config.blameStatusBarItem.enabled"
+  },
+  "控制是否禁用追溯信息编辑器修饰悬停。": {
+    "git": "config.blameEditorDecoration.disableHover"
+  },
+  "控制活动栏相对于主边栏和辅助侧栏的位置。": {
+    "core": "vs/workbench/browser/workbench.contribution#activityBarLocation"
+  },
+  "推送": {
+    "git": "command.push"
+  },
+  "提交": {
+    "git": "command.commit"
+  },
+  "提交(修改)": {
+    "git": "command.commitAmend"
+  },
+  "提交和同步": {
+    "git_message": "{0} Commit & Sync",
+    "without": "{0} "
+  },
+  "提交和推送": {
+    "git_message": "{0} Commit & Push",
+    "without": "{0} "
+  },
+  "提交更改": {
+    "git_message": "Commit Changes"
+  },
+  "搜索设置": {
+    "core": "vs/workbench/contrib/preferences/browser/settingsEditor2#SearchSettings.AriaLabel"
+  },
+  "支持的变量:\n• “hash”: 提交哈希\n• “hashShort”：提交哈希的前 7 个字符\n• “subject”: 提交消息的第一行\n• “authorName”: 作者姓名\n• “authorEmail”: 作者电子邮件地址\n• “authorDate”: 作者日期\n• “authorDateAgo”: 现在和作者日期之间的时间差": {
+    "whit": "blame 模板设置说明里的变量列表，按 settings-editor「设置项的显示」逐行列出；hashShort 一行因 Whit 没有 git.commitShortHashLength 设置而改写"
+  },
+  "放弃 1 个已跟踪的文件": {
+    "git_message": "Discard 1 Tracked File"
+  },
+  "放弃所有 {} 个文件": {
+    "git_message": "Discard All {0} Files"
+  },
+  "放弃所有 {} 个跟踪的文件": {
+    "git_message": "Discard All {0} Tracked Files"
+  },
+  "放弃所有更改": {
+    "git": "command.cleanAll"
+  },
+  "放弃文件": {
+    "git_message": "Discard File"
+  },
+  "放弃更改": {
+    "git": "command.clean"
+  },
+  "文件": {
+    "core": "vs/platform/menubar/electron-main/menubar#mFile"
+  },
+  "新分支将为“{name}”": {
+    "git_message": "The new branch will be \"{0}\""
+  },
+  "新建窗口": {
+    "core": "vs/platform/menubar/electron-main/menubar#miNewWindow"
+  },
+  "无效的路径：{}": {
+    "whit": "移到废纸篓时路径无法转成 NSURL 的内部错误"
+  },
+  "无法写入用户设置。请打开用户设置并清除错误或警告，然后重试。": {
+    "core": "vs/workbench/services/configuration/common/configurationEditing#errorInvalidConfiguration"
+  },
+  "无法写入用户设置：{reason}": {
+    "whit": "写 settings.json 的 I/O 错误"
+  },
+  "无法创建用户设置：{error}": {
+    "whit": "创建 settings.json 失败的 I/O 错误"
+  },
+  "无法执行 open：{error}": {
+    "whit": "用 open 命令打开 Ghostty 失败；VS Code 的外部终端失败时提示不同，且由 workbench-shell-parity 重做"
+  },
+  "无法读取用户设置：settings.json 有语法错误。在修正之前，继续使用上一次读到的设置。": {
+    "whit": "settings.json 解析失败时的提示；VS Code 此时在编辑器里标出语法错误，不弹提示"
+  },
+  "是": {
+    "git_message": "Yes"
+  },
+  "是否确定要还原全部 {} 个文件?": {
+    "git_message": "Are you sure you want to restore ALL {0} files?"
+  },
+  "是否确实要删除 {} 个未跟踪的文件? {}": {
+    "git_message": "Are you sure you want to DELETE the {0} untracked files?{1}"
+  },
+  "是否确实要删除以下未跟踪的文件： '{}'？{}": {
+    "git_message": "Are you sure you want to DELETE the following untracked file: '{0}'?{1}"
+  },
+  "是否确实要放弃 {} 个文件中的全部更改?\n\n此操作不可撤消!\n如果继续操作，你当前的工作集将永久丢失。": {
+    "git_message": "Are you sure you want to discard ALL changes in {0} files?\n\nThis is IRREVERSIBLE!\nYour current working set will be FOREVER LOST if you proceed."
+  },
+  "是否确实要放弃 {} 文件中的所有更改？": {
+    "git_message": "\n\nAre you sure you want to discard ALL changes in {0} files?"
+  },
+  "是否确实要放弃“{}”中的更改?": {
+    "git_message": "Are you sure you want to discard changes in '{0}'?"
+  },
+  "是否确实要还原“{}”?": {
+    "git_message": "Are you sure you want to restore '{0}'?"
+  },
+  "暂存所有更改": {
+    "git": "command.stageAll"
+  },
+  "暂存更改": {
+    "git": "command.stage"
+  },
+  "暂存的更改": {
+    "git_message": "Staged Changes"
+  },
+  "更多...": {
+    "core": "vs/workbench/contrib/welcomeGettingStarted/browser/gettingStarted#showAll"
+  },
+  "更多操作...": {
+    "core": "vs/base/browser/ui/toolbar/toolbar#moreActions"
+  },
+  "更改": {
+    "git_message": "Changes"
+  },
+  "最近": {
+    "core": "vs/workbench/contrib/welcomeGettingStarted/browser/gettingStarted#recent"
+  },
+  "未找到设置": {
+    "core": "vs/workbench/contrib/preferences/browser/settingsEditor2#noResults"
+  },
+  "未跟踪": {
+    "git_message": "{0} (Untracked)",
+    "without": [
+      "{0} (",
+      ")"
+    ]
+  },
+  "查看": {
+    "core": "vs/platform/menubar/electron-main/menubar#mView"
+  },
+  "查看改动，提交上传": {
+    "whit": "欢迎页标题下的一句介绍，VS Code 欢迎页这里是「编辑进化」，Whit 的定位不同"
+  },
+  "标记": {
+    "git_message": "tags"
+  },
+  "正在读取改动…": {
+    "whit": "diff 标签在 git 输出到达前的占位；VS Code 的 diff 编辑器加载时不显示文字"
+  },
+  "此文件是二进制文件或使用了不受支持的文本编码，所以无法在文本编辑器中显示。": {
+    "core": "vs/workbench/browser/parts/editor/binaryEditor#binaryError"
+  },
+  "没有保存设置的位置": {
+    "whit": "找不到 ~/Library/Application Support 时的内部错误"
+  },
+  "没有匹配的结果": {
+    "whit": "VS Code 的快速选择框筛选为空时不显示文字；quick-input 规格要求显示，是否去掉留给 branches-statusbar-parity"
+  },
+  "没有可提交的暂存更改。\n\n是否要暂存所有更改并直接提交?": {
+    "git_message": "There are no staged changes to commit.\n\nWould you like to stage all your changes and commit them directly?"
+  },
+  "没有最近打开的文件夹": {
+    "whit": "欢迎页没有最近文件夹时的提示；VS Code 显示「你没有最近使用的文件夹，」加打开文件夹的链接，workbench-shell-parity 重做欢迎页时对照"
+  },
+  "没有未提交的改动": {
+    "whit": "编辑区没有标签且仓库没有改动时的提示；VS Code 显示水印快捷键，workbench-shell-parity 处理"
+  },
+  "没有要提交的更改。": {
+    "git_message": "There are no changes to commit."
+  },
+  "添加到 .gitignore": {
+    "git": "command.ignore"
+  },
+  "源代码管理": {
+    "core": "vs/workbench/contrib/scm/browser/scm.contribution#source control"
+  },
+  "源代码管理输入": {
+    "core": "vs/workbench/contrib/scm/browser/scmViewPane#scmInput"
+  },
+  "现在": {
+    "git_message": "now"
+  },
+  "用户": {
+    "core": "vs/workbench/contrib/preferences/browser/preferencesWidgets#userSettings"
+  },
+  "由于提交消息为空，已取消提交操作。": {
+    "git_message": "Commit operation was cancelled due to empty commit message."
+  },
+  "由于该文件具有未保存的更改，因此无法写入到用户设置。请先保存该用户设置文件，然后重试。": {
+    "core": "vs/workbench/services/configuration/common/configurationEditing#errorConfigurationFileDirty"
+  },
+  "确定要暂存含有合并冲突的 {} 个文件吗?": {
+    "git_message": "Are you sure you want to stage {0} files with merge conflicts?"
+  },
+  "确定要暂存含有合并冲突的 {} 吗?": {
+    "git_message": "Are you sure you want to stage {0} with merge conflicts?"
+  },
+  "移动到回收站": {
+    "git_message": "Move to Trash"
+  },
+  "筛选器设置": {
+    "core": "vs/workbench/contrib/preferences/browser/settingsEditor2#filterInput"
+  },
+  "签出会覆盖本地更改。": {
+    "git_message": "Your local changes would be overwritten by checkout."
+  },
+  "签出到...": {
+    "git": "command.checkout"
+  },
+  "签出已分离...": {
+    "git_message": "{0} Checkout detached...",
+    "without": "{0} "
+  },
+  "管理": {
+    "core": "vs/workbench/browser/parts/globalCompositeBar#manage"
+  },
+  "索引": {
+    "git_message": "{0} (Index)",
+    "without": [
+      "{0} (",
+      ")"
+    ]
+  },
+  "继续": {
+    "git_message": "{0} Continue",
+    "without": "{0} "
+  },
+  "行 {}，列 {}": {
+    "core": "vs/workbench/browser/parts/editor/editorStatus#singleSelection"
+  },
+  "解析 diff 失败：{error}": {
+    "whit": "Whit 解析 git 输出失败；VS Code 不解析 patch"
+  },
+  "设置": {
+    "core": "vs/workbench/contrib/preferences/browser/preferences.contribution#miOpenSettings"
+  },
+  "该文件夹不是 git 仓库": {
+    "whit": "打开的文件夹不在 git 仓库里；VS Code 在源代码管理视图里放的是「初始化仓库」按钮，不弹提示"
+  },
+  "请提供新的分支名称": {
+    "git_message": "Please provide a new branch name"
+  },
+  "读取引用失败": {
+    "whit": "读取分支、标记列表失败时快速选择框里的提示"
+  },
+  "资源管理器": {
+    "core": "vs/workbench/contrib/files/browser/explorerViewlet#explore"
+  },
+  "迁移更改": {
+    "git_message": "Migrate Changes"
+  },
+  "还原所有 {} 文件": {
+    "git_message": "Restore All {0} Files"
+  },
+  "还原文件": {
+    "git_message": "Restore File"
+  },
+  "远程分支": {
+    "git_message": "remote branches"
+  },
+  "追溯信息状态栏项的模板。": {
+    "git": "config.blameStatusBarItem.template",
+    "part": true
+  },
+  "追溯信息编辑器修饰的模板。": {
+    "git": "config.blameEditorDecoration.template",
+    "part": true
+  },
+  "退出 Whit": {
+    "core": "vs/platform/menubar/electron-main/menubar#miQuit",
+    "args": [
+      "Whit"
+    ]
+  },
+  "选取要将分支“{branch}”发布到的远程:": {
+    "git_message": "Pick a remote to publish the branch \"{0}\" to:"
+  },
+  "选择一个 ref 以从中创建分支": {
+    "git_message": "Select a ref to create the branch from"
+  },
+  "选择要删除的分支": {
+    "git_message": "Select a branch to delete"
+  },
+  "选择要删除的远程分支": {
+    "git_message": "Select a remote branch to delete"
+  },
+  "选择要变基到的分支": {
+    "git_message": "Select a branch to rebase onto"
+  },
+  "选择要合并的分支或标记": {
+    "git_message": "Select a branch or tag to merge from"
+  },
+  "选择要在分离模式下签出的分支": {
+    "git_message": "Select a branch to checkout in detached mode"
+  },
+  "选择要签出的分支或标记": {
+    "git_message": "Select a branch or tag to checkout"
+  },
+  "重命名分支...": {
+    "git": "command.renameBranch"
+  },
+  "重置此设置": {
+    "core": "vs/workbench/contrib/preferences/browser/settingsTree#resetSettingLabel"
+  },
+  "首选项": {
+    "core": "vs/platform/menubar/electron-main/menubar#miPreferences"
+  }
+}

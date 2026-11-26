@@ -162,20 +162,12 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let active = repository.side_view == view;
-        let (id, icon, label, tooltip) = match view {
-            SideView::Explorer => (
-                "activity-explorer",
-                Codicon::Files,
-                "资源管理器",
-                "资源管理器 (⇧⌘E)",
-            ),
-            SideView::SourceControl => (
-                "activity-scm",
-                Codicon::SourceControl,
-                "源代码管理",
-                "源代码管理 (⌃⇧G)",
-            ),
+        let (id, icon, label, shortcut) = match view {
+            SideView::Explorer => ("activity-explorer", Codicon::Files, "资源管理器", "⇧⌘E"),
+            SideView::SourceControl => ("activity-scm", Codicon::SourceControl, "源代码管理", "⌃⇧G"),
         };
+        // VS Code's activity tooltip: the view's name and its keybinding.
+        let tooltip: SharedString = format!("{label} ({shortcut})").into();
         let upright = orientation == Orientation::Upright;
         let (foreground, inactive) = if upright {
             (colors::activity_bar_foreground(), colors::activity_bar_inactive())
@@ -251,7 +243,7 @@ impl Workbench {
                 this.child(badge.child(text))
             })
             .tooltip(move |window, cx| {
-                gpui_kit::component::tooltip::Tooltip::new(tooltip).build(window, cx)
+                gpui_kit::component::tooltip::Tooltip::new(tooltip.clone()).build(window, cx)
             })
             .on_click(cx.listener(move |this, _, _, cx| this.show_side_view(view, cx)))
             .into_any_element()

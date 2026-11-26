@@ -4,7 +4,10 @@ use gpui_kit::component::{ActiveTheme as _, Icon, h_flex, v_flex};
 use gpui_kit::{TestSupportExt as _, prelude::FluentBuilder as _, *};
 
 use super::Workbench;
-use crate::{codicons::Codicon, recent::display_parts};
+use crate::{
+    codicons::Codicon,
+    recent::{RecentFolders, display_parts},
+};
 
 /// How many recent folders show before "More…".
 const RECENT_SHOWN: usize = 10;
@@ -20,17 +23,17 @@ impl Workbench {
             h_flex()
                 .id("open-folder")
                 .test_support()
-                .aria_label("打开…")
+                .aria_label("打开...")
                 .gap(px(6.))
                 .text_color(link)
                 .cursor_pointer()
                 .hover(|style| style.underline())
                 .child(Icon::new(Codicon::FolderOpened).size(px(16.)))
-                .child("打开…")
+                .child("打开...")
                 .on_click(cx.listener(|this, _, window, cx| this.prompt_open_folder(window, cx))),
         );
 
-        let folders = self.recent.folders();
+        let folders = cx.global::<RecentFolders>().folders().to_vec();
         let shown = if self.show_all_recent {
             folders.len()
         } else {
@@ -70,11 +73,11 @@ impl Workbench {
                     div()
                         .id("recent-more")
                         .test_support()
-                        .aria_label("更多…")
+                        .aria_label("更多...")
                         .text_color(link)
                         .cursor_pointer()
                         .hover(|style| style.underline())
-                        .child("更多…")
+                        .child("更多...")
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.show_all_recent = true;
                             cx.notify();

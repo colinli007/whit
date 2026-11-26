@@ -15,7 +15,7 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use gpui_kit::component::ActiveTheme as _;
@@ -26,6 +26,8 @@ use tempfile::TempDir;
 use whit::{AppAssets, RecentFolders, SettingsStore, Workbench};
 
 fn main() {
+    // A scenario's commit runs this executable as git's editor.
+    whit::git_editor::exit_if_run_by_git();
     let scenarios: &[(&str, fn())] = &[
         ("checkout_picker", checkout_picker),
         ("checkout_over_local_changes", checkout_over_local_changes),
@@ -45,6 +47,9 @@ fn main() {
         ("blame_line_end", blame_line_end),
         ("blame_hover_and_commit_tab", blame_hover_and_commit_tab),
         ("blame_in_whit_itself", blame_in_whit_itself),
+        ("image_previews", image_previews),
+        ("deleted_file_and_progress", deleted_file_and_progress),
+        ("commit_message_in_the_editor", commit_message_in_the_editor),
     ];
     for (name, scenario) in scenarios {
         println!("visual: {name}");
@@ -98,10 +103,13 @@ impl Visual {
         let recent = tempfile::tempdir().expect("temporary directory");
         let recent_file = recent.path().join("recent.json");
         let settings_file = recent.path().join("settings.json");
+        let scm_file = recent.path().join("scm.json");
         let (handle, _) = cx
             .update(|cx| {
                 cx.set_global(SettingsStore::load_from(Some(settings_file)));
                 SettingsStore::watch(cx);
+                cx.set_global(RecentFolders::load_from(Some(recent_file)));
+                cx.set_global(whit::ScmState::load_from(Some(scm_file)));
                 gpui_kit::open_window(
                     WindowOptions {
                         window_bounds: Some(WindowBounds::Windowed(Bounds {
@@ -114,14 +122,7 @@ impl Visual {
                     },
                     cx,
                     |window, cx| {
-                        cx.new(|cx| {
-                            Workbench::new(
-                                folder,
-                                RecentFolders::load_from(Some(recent_file)),
-                                window,
-                                cx,
-                            )
-                        })
+                        cx.new(|cx| Workbench::new(folder, window, cx))
                     },
                 )
             })
@@ -155,6 +156,17 @@ impl Visual {
             self.cx.run_until_parked();
             self.window(|window, cx| window.render_frame(cx));
             waited += frame;
+        }
+    }
+
+    /// Settles until `done`, for work answered from threads of other
+    /// processes, which no settling waits for.
+    fn wait_until(&mut self, what: &str, done: impl Fn(&mut Self) -> bool) {
+        let start = Instant::now();
+        while !done(self) {
+            assert!(start.elapsed() < Duration::from_secs(10), "timed out waiting for {what}");
+            std::thread::sleep(Duration::from_millis(20));
+            self.settle();
         }
     }
 
@@ -522,7 +534,14 @@ fn narrow_side_bar() {
 
     let mut visual = Visual::open(path);
     visual.shot("10-side-bar-wide");
-    visual.drag(point(px(300.), px(400.)), point(px(190.), px(400.)));
+    // The side bar's edge is right of the 48-pixel activity bar.
+    visual.drag(point(px(48. + 300.), px(400.)), point(px(48. + 190.), px(400.)));
+    let width = visual.window(|window, cx| {
+        window.render_frame(cx);
+        // A row spans the side bar but its 1-pixel right border.
+        window.find("scm-file-changes-src/parser/lexer.ts").bounds().size.width + px(1.)
+    });
+    assert!((width - px(190.)).abs() <= px(1.), "dragged to 190 pixels, not {width:?}");
     visual.click("scm-file-changes-src/parser/lexer.ts");
     visual.shot("11-side-bar-narrow");
     visual.hover("scm-file-changes-src/parser/token.ts");
@@ -538,6 +557,8 @@ fn narrow_side_bar() {
 fn popups() {
     let repository = repository();
     let mut visual = Visual::open(repository.path());
+    // Nothing opens with the repository; the diff's buttons need its tab.
+    visual.click("scm-file-changes-a.txt");
     visual.click("scm-more");
     for _ in 0..5 {
         visual.press("down");
@@ -623,6 +644,7 @@ fn tabs_and_file_editor() {
     .unwrap();
 
     let mut visual = Visual::open(path);
+    visual.click("scm-file-changes-Gallery.tsx");
     visual.hover("scm-file-changes-Gallery.tsx");
     visual.click("open-changes-Gallery.tsx");
     let gallery_tab = file_tab(path, "Gallery.tsx");
@@ -687,8 +709,10 @@ fn explorer_tree() {
     write("target/debug/out.o", "");
 
     let mut visual = Visual::open(path);
+    // Opening the change shows its file in the explorer.
+    visual.click("scm-file-changes-src/git/read.rs");
     visual.click("activity-explorer");
-    assert!(visual.has("explorer-src/git/read.rs"), "the first change is revealed");
+    assert!(visual.has("explorer-src/git/read.rs"), "the opened change is revealed");
     visual.hover("explorer-src/git/new.rs");
     visual.shot("22-explorer");
 }
@@ -913,7 +937,7 @@ fn blame_line_end() {
         let element = window.find(("blame-line-end", 1usize));
         (element.label().map(str::to_owned), element.bounds())
     });
-    assert_eq!(label.as_deref(), Some("Answer the question, Li Fei (刚刚)"));
+    assert_eq!(label.as_deref(), Some("Answer the question, Li Fei (现在)"));
     visual.shot("39-blame-line-end");
 
     let image = visual.cx.capture_screenshot(visual.handle).expect("render to an image");
@@ -1053,4 +1077,99 @@ fn blame_in_whit_itself() {
     visual.press("up");
     assert_eq!(line_end(&mut visual).as_deref(), Some("尚未提交"));
     visual.shot("45-whit-uncommitted");
+}
+
+/// An SVG `width` by `height` with a transparent margin, so the checkerboard
+/// shows around a shape of `color`.
+fn svg(width: u32, height: u32, color: &str) -> String {
+    format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}"><circle cx="{}" cy="{}" r="{}" fill="{color}"/></svg>"#,
+        width / 2,
+        height / 2,
+        width.min(height) * 2 / 5,
+    )
+}
+
+/// Images as VS Code's image preview shows them: a changed one side by
+/// side, a new one alone and scaled down to fit, and a file tab of one.
+fn image_previews() {
+    let repository = tempfile::tempdir().expect("temporary directory");
+    let path = repository.path();
+    git(path, &["init", "--quiet", "--initial-branch=main"]);
+    git(path, &["config", "user.name", "Test"]);
+    git(path, &["config", "user.email", "test@example.com"]);
+    git(path, &["config", "commit.gpgsign", "false"]);
+    std::fs::write(path.join("logo.svg"), svg(240, 160, "#e58520")).unwrap();
+    git(path, &["add", "--all"]);
+    git(path, &["commit", "--quiet", "--message", "first"]);
+    std::fs::write(path.join("logo.svg"), svg(160, 160, "#3655b5")).unwrap();
+    std::fs::write(path.join("banner.svg"), svg(3000, 1200, "#86b42b")).unwrap();
+
+    let mut visual = Visual::open(path);
+    visual.click("scm-file-changes-logo.svg");
+    assert!(visual.has("image-original") && visual.has("image-modified"));
+    visual.shot("46-image-diff");
+
+    // Untracked, it opens by itself in its file tab, as VS Code opens a
+    // change with one side.
+    visual.click("scm-file-changes-banner.svg");
+    assert!(visual.has("image-preview") && !visual.has("image-original"));
+    visual.shot("47-image-untracked");
+
+    visual.hover("scm-file-changes-logo.svg");
+    visual.click("open-changes-logo.svg");
+    assert!(visual.has("image-preview"));
+    visual.shot("48-image-file-tab");
+}
+
+
+/// A deleted file struck through in the list, and the progress bar under
+/// the title while a change runs: a fetch started and drawn before anything
+/// lets it run.
+fn deleted_file_and_progress() {
+    let repository = repository();
+    let path = repository.path();
+    std::fs::write(path.join("gone.txt"), "gone\n").unwrap();
+    git(path, &["add", "gone.txt"]);
+    git(path, &["commit", "--quiet", "--message", "gone"]);
+    std::fs::remove_file(path.join("gone.txt")).unwrap();
+    let mut visual = Visual::open(path);
+    assert!(visual.has("scm-file-changes-gone.txt"));
+    visual.window(|window, cx| window.dispatch_action(Box::new(whit::Fetch), cx));
+    assert!(visual.has("scm-progress"), "the progress bar runs");
+    visual.shot("49-deleted-and-progress");
+}
+
+/// 「在编辑器里写提交信息」 end to end, the part no unit test can run: with
+/// the field empty, the commit runs git with this executable as its editor
+/// (`main` hands that run to `whit::git_editor`), the helper asks the
+/// window over the socket, and the window opens git's file in a tab.
+/// Written, saved and closed, the tab answers git, which commits it.
+fn commit_message_in_the_editor() {
+    let repository = repository();
+    // Git names the file under the path it runs in, which is canonical.
+    let path = repository.path().canonicalize().expect("canonical path");
+    git(&path, &["add", "a.txt"]);
+    let mut visual = Visual::open(&path);
+    // Git's process exit and the helper's request wake the window from
+    // threads of their own.
+    visual.cx.background_executor.allow_parking();
+
+    visual.click("commit");
+    let tab = format!("tab-file-{}", path.join(".git/COMMIT_EDITMSG").display());
+    visual.wait_until("git to ask for the message", |visual| visual.has(tab.clone()));
+    assert!(visual.has("scm-progress"), "the commit waits on the tab");
+    visual.type_text("feat: written in whit");
+    visual.shot("50-commit-message-editor");
+
+    visual.press("cmd-s");
+    visual.press("cmd-w");
+    visual.wait_until("the commit", |visual| !visual.has("scm-progress"));
+    assert!(!visual.has(tab), "the tab closed");
+    let message = Command::new("git")
+        .current_dir(&path)
+        .args(["log", "-1", "--format=%B"])
+        .output()
+        .expect("git runs");
+    assert_eq!(String::from_utf8_lossy(&message.stdout).trim(), "feat: written in whit");
 }

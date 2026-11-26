@@ -4,16 +4,25 @@
 mod activity_bar;
 mod blame_hover;
 mod branches;
+mod commit;
+mod confirm;
+mod discard;
 mod editor;
 mod editor_group;
 mod explorer;
 mod explorer_panel;
 mod file_buffer;
 mod git_blame;
+mod image_diff;
+mod image_preview;
 mod outside_files;
 mod quick_input;
 mod relative_time;
+mod revision;
+mod scm_actions;
+mod scm_open;
 mod scm_panel;
+mod scm_selection;
 mod settings_editor;
 mod status_bar;
 mod user_settings;
@@ -43,14 +52,15 @@ use gpui_kit::{prelude::FluentBuilder as _, *};
 
 use crate::{
     APP_NAME, AbortMerge, AbortRebase, About, Checkout, CloseActiveTab, CloseFolder, Commit,
-    Quit,
     CommitAmend,
     CommitAndPush, CommitAndSync, CreateBranch, CreateBranchFrom, DeleteBranch, DeleteRemoteBranch,
     DiscardAll, Fetch, MergeBranch, OpenFolder, OpenTerminal, PublishBranch, Pull, Push,
     RebaseBranch, Refresh, RenameBranch, Save, StageAll, Sync, UnstageAll,
     git::{self, BranchStatus, ChangeGroup, ChangedFile, GitError, Head, Snapshot, StatusLetter},
     workbench::{
+        confirm::confirm,
         editor_group::{EditorGroup, Opened, TabKey},
+        revision::RevisionView,
         git_blame::{BlameStore, GitBlame},
         explorer::{Decorations, Explorer},
         file_buffer::{FileBuffer, FileBufferEvent, SaveError},
@@ -79,7 +89,6 @@ pub struct Workbench {
     /// Whether the pointer is over the explorer's tree, which then shows its
     /// indent guides.
     explorer_hovered: bool,
-    recent: RecentFolders,
     /// Whether the notice about a settings file that does not parse is up.
     settings_error_shown: bool,
     /// The editor area. It belongs to the window, not to the repository:
@@ -99,6 +108,8 @@ pub struct Workbench {
     quick_input: Option<(quick_input::QuickInput, Subscription)>,
     _activation: Subscription,
     _settings_observation: Subscription,
+    /// Another window may record or forget a folder the welcome page lists.
+    _recent_observation: Subscription,
 }
 
 /// The view the side bar shows, picked in the activity bar.
@@ -123,12 +134,30 @@ struct Repository {
     /// The patch in `diff` now. Putting the same patch in again would reset
     /// its scroll position, expanded folds and selection.
     shown_patch: Option<Arc<str>>,
+    /// The versions of the image the active diff tab shows, or the last one
+    /// shown, as `diff` holds one file.
+    image_diff: Option<image_diff::ImageDiff>,
+    /// The diff of each open diff tab whose file left its group, read with
+    /// the snapshot: the group's two sides, the same now.
+    unchanged: HashMap<TabKey, ChangedFile>,
     message: Entity<TextareaState>,
     load_state: LoadState,
     snapshot: Option<Snapshot>,
     collapsed_groups: Vec<ChangeGroup>,
+    /// The changes list's selection, its own as in VS Code.
+    scm_selection: scm_selection::ScmSelection,
+    /// The changes list's scrolling, which brings a selected row into view.
+    scm_scroll: ScrollHandle,
+    /// The active tab the list last followed: VS Code's `scm.autoReveal`
+    /// selects a tab's row when the active tab changes, not on every
+    /// refresh, which would undo the user's selection.
+    revealed_tab: Option<TabKey>,
     /// The repository change in progress; only one runs at a time.
     operation: Option<RunningOperation>,
+    /// The message tab git's editor waits on, while a commit is written.
+    commit_editor: Option<commit::CommitEditor>,
+    /// ↑ and ↓ going through the committed messages in the commit field.
+    history_browse: Option<commit::HistoryBrowse>,
     /// Replacing this task cancels a refresh still in flight, so only the
     /// latest refresh can ever update the view.
     refresh_task: Task<()>,
@@ -172,6 +201,8 @@ struct Editors {
     settings: Option<OpenSettingsEditor>,
     /// What each commit tab shows, by the commit's hash.
     commits: HashMap<SharedString, CommitView>,
+    /// The stored version each revision tab shows, by its tab.
+    revisions: HashMap<TabKey, Entity<RevisionView>>,
 }
 
 /// A commit tab's commit, read once: a commit does not change.
@@ -199,8 +230,15 @@ impl Editors {
     fn active_buffer(&self) -> Option<&Entity<FileBuffer>> {
         match self.group.active()? {
             TabKey::File(path) => self.buffers.get(path).map(|open| &open.buffer),
-            TabKey::Diff { .. } | TabKey::Commit { .. } | TabKey::Settings => None,
+            TabKey::Diff { .. } | TabKey::Revision { .. } | TabKey::Commit { .. } | TabKey::Settings => {
+                None
+            }
         }
+    }
+
+    /// The view of the active tab, when that is a revision tab.
+    fn active_revision(&self) -> Option<&Entity<RevisionView>> {
+        self.revisions.get(self.group.active()?)
     }
 
     /// Closes `key` and drops what it held.
@@ -218,6 +256,9 @@ impl Editors {
             TabKey::Settings => self.settings = None,
             TabKey::Commit { hash } => {
                 self.commits.remove(hash);
+            }
+            TabKey::Revision { .. } => {
+                self.revisions.remove(key);
             }
             TabKey::Diff { .. } => {}
         }
@@ -255,6 +296,7 @@ enum Operation {
     Stage,
     Unstage,
     Discard,
+    Ignore,
     Commit,
     Pull,
     Push,
@@ -279,6 +321,7 @@ impl Operation {
             Operation::Stage => "暂存",
             Operation::Unstage => "取消暂存",
             Operation::Discard => "放弃更改",
+            Operation::Ignore => "添加到 .gitignore",
             Operation::Commit => "提交",
             Operation::Pull => "拉取",
             Operation::Push => "推送",
@@ -336,11 +379,17 @@ impl Repository {
             .find(|changed| changed.group == group && changed.file.path().as_ref() == path)
     }
 
-    /// The changed file `active` shows, when that is a diff tab.
+    /// The changed file `active` shows, when that is a diff tab: its change,
+    /// or both sides unchanged once the file left the group.
     fn diff_of(&self, active: Option<&TabKey>) -> Option<&ChangedFile> {
-        match active? {
-            TabKey::Diff { group, path } => self.file(*group, path),
-            TabKey::File(_) | TabKey::Commit { .. } | TabKey::Settings => None,
+        let key = active?;
+        match key {
+            TabKey::Diff { group, path } => self
+                .file(*group, path)
+                .or_else(|| self.unchanged.get(key)),
+            TabKey::File(_) | TabKey::Revision { .. } | TabKey::Commit { .. } | TabKey::Settings => {
+                None
+            }
         }
     }
 
@@ -366,6 +415,13 @@ impl Repository {
         self.operation.is_some()
     }
 
+    /// Whether a commit runs, its editor's wait included.
+    fn is_committing(&self) -> bool {
+        self.operation
+            .as_ref()
+            .is_some_and(|running| running.operation == Operation::Commit)
+    }
+
     /// Whether the change in progress talks to a remote.
     fn is_syncing(&self) -> bool {
         self.operation
@@ -377,7 +433,12 @@ impl Repository {
     /// already. A file tab leaves the diff as it is, so switching back to the
     /// diff tab finds it where it was.
     fn show_active_diff(&mut self, active: Option<&TabKey>, cx: &mut App) {
-        if matches!(active, Some(TabKey::File(_) | TabKey::Commit { .. } | TabKey::Settings)) {
+        if matches!(
+            active,
+            Some(
+                TabKey::File(_) | TabKey::Revision { .. } | TabKey::Commit { .. } | TabKey::Settings
+            )
+        ) {
             return;
         }
         let active = self.diff_of(active);
@@ -419,10 +480,107 @@ fn paths_of(changed: &ChangedFile) -> Vec<String> {
     }
 }
 
+/// The diff of each of `left`, diff tabs whose file left its group, as the
+/// group's sides show it now. One that cannot be read shows nothing.
+fn unchanged_diffs(
+    root: &Path,
+    left: Vec<(ChangeGroup, SharedString)>,
+) -> HashMap<TabKey, ChangedFile> {
+    left.into_iter()
+        .filter_map(|(group, path)| match git::unchanged(root, group, &path) {
+            Ok(changed) => Some((TabKey::Diff { group, path }, changed?)),
+            Err(error) => {
+                log::warn!("could not read {path} in {group:?}: {error}");
+                None
+            }
+        })
+        .collect()
+}
+
+/// The size of a new window, before it is fitted to the screen.
+const WINDOW_SIZE: Size<Pixels> = size(px(1280.), px(800.));
+/// How far a new window steps down and right off one already there, as VS
+/// Code's `ensureNoOverlap` in `windowsStateHandler.ts`.
+const WINDOW_CASCADE: Pixels = px(30.);
+
 impl Workbench {
+    /// Opens a window on `folder`, or on the welcome page. As in VS Code it
+    /// is centered on the screen, stepped off any window whose left or top
+    /// edge it would share so it does not hide one exactly.
+    pub fn open_window(folder: Option<PathBuf>, cx: &mut App) -> Result<()> {
+        let taken: Vec<Point<Pixels>> = cx
+            .windows()
+            .into_iter()
+            .filter_map(|handle| {
+                handle
+                    .update(cx, |_, window, _| window.bounds().origin)
+                    .ok()
+            })
+            .collect();
+        let mut bounds = Bounds::centered(None, WINDOW_SIZE, cx);
+        let shares_an_edge = |origin: Point<Pixels>| {
+            taken.iter().any(|taken| {
+                taken.x.round() == origin.x.round() || taken.y.round() == origin.y.round()
+            })
+        };
+        while shares_an_edge(bounds.origin) {
+            bounds.origin += point(WINDOW_CASCADE, WINDOW_CASCADE);
+        }
+        let options = WindowOptions {
+            titlebar: Some(TitlebarOptions {
+                title: Some(APP_NAME.into()),
+                ..Default::default()
+            }),
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            ..Default::default()
+        };
+        gpui_kit::open_window(options, cx, |window, cx| {
+            cx.new(|cx| Self::new(folder, window, cx))
+        })?;
+        Ok(())
+    }
+
+    /// ⌘Q: goes through the windows in turn, bringing forward each one with
+    /// unsaved edits to ask about them, and quits once all are saved or
+    /// given up. Cancelling in any window keeps the app running. After Zed's
+    /// `quit` in `crates/zed/src/zed.rs`.
+    pub fn quit(cx: &mut App) {
+        // Run after the dispatch that asked, which holds its window: only
+        // then can that window be asked too.
+        cx.spawn(async move |cx| {
+            let windows = cx.update(|cx| {
+                cx.windows()
+                    .into_iter()
+                    .filter_map(|handle| {
+                        let root = handle.downcast::<base::Root>()?;
+                        let workbench = root.read(cx).ok()?.view().clone().downcast().ok()?;
+                        Some((root, workbench))
+                    })
+                    .collect::<Vec<(WindowHandle<base::Root>, Entity<Self>)>>()
+            });
+            for (root, workbench) in windows {
+                let confirmed = root.update(cx, |_, window, cx| {
+                    workbench.update(cx, |workbench, cx| {
+                        if !workbench.dirty_files(None, cx).is_empty() {
+                            window.activate_window();
+                        }
+                        workbench.confirm_unsaved_files(window, cx)
+                    })
+                });
+                // A window closed meanwhile has nothing left to ask about.
+                if let Ok(confirmed) = confirmed
+                    && !confirmed.await
+                {
+                    return;
+                }
+            }
+            cx.update(|cx| cx.quit());
+        })
+        .detach();
+    }
+
     pub fn new(
         initial_folder: Option<PathBuf>,
-        recent: RecentFolders,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -463,7 +621,6 @@ impl Workbench {
             scm_hovered_row: None,
             explorer_focus: cx.focus_handle(),
             explorer_hovered: false,
-            recent,
             settings_error_shown: false,
             editors: Editors::default(),
             outside_watcher: None,
@@ -489,6 +646,7 @@ impl Workbench {
                     cx.notify();
                 },
             ),
+            _recent_observation: cx.observe_global::<RecentFolders>(|_, cx| cx.notify()),
         };
         // A file broken before the start is told about once the window is up.
         cx.defer_in(window, |this, window, cx| this.settings_error_changed(window, cx));
@@ -586,23 +744,21 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let answer = window.prompt(
+        let answer = confirm(
+            window,
             PromptLevel::Warning,
             &format!("无法打开 {}", folder.display()),
             Some(&format!("{reason}。是否从最近打开的列表中移除？")),
             &["移除", "保留"],
             cx,
         );
-        cx.spawn(async move |this, cx| {
-            if answer.await != Ok(0) {
+        cx.spawn(async move |_, cx| {
+            if answer.await.is_none() {
                 return;
             }
-            if let Err(error) = this.update(cx, |this, cx| {
-                this.recent.remove(&folder);
-                cx.notify();
-            }) {
-                log::warn!("view released before forgetting a folder: {error:#}");
-            }
+            cx.update(|cx| {
+                cx.update_global::<RecentFolders, _>(|recent, _| recent.remove(&folder))
+            });
         })
         .detach();
     }
@@ -731,16 +887,19 @@ impl Workbench {
     /// Closes the open repository's tabs: its diffs and its files. The
     /// tabs of other files and the settings stay.
     fn leave_repository(&mut self, cx: &mut Context<Self>) {
-        let Some(repository) = self.repository.take() else {
+        let Some(mut repository) = self.repository.take() else {
             return;
         };
+        if let Some(images) = repository.image_diff.take() {
+            images.release(cx);
+        }
         let gone: Vec<TabKey> = self
             .editors
             .group
             .tabs()
             .iter()
             .filter(|key| match key {
-                TabKey::Diff { .. } | TabKey::Commit { .. } => true,
+                TabKey::Diff { .. } | TabKey::Revision { .. } | TabKey::Commit { .. } => true,
                 TabKey::File(path) => path.starts_with(&repository.root),
                 TabKey::Settings => false,
             })
@@ -755,7 +914,7 @@ impl Workbench {
     fn show_repository(&mut self, root: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         self.leave_repository(cx);
         window.set_window_title(&folder_name(&root));
-        self.recent.record(&root);
+        cx.update_global::<RecentFolders, _>(|recent, _| recent.record(&root));
         let diff = cx.new(|cx| {
             DiffState::new(Vec::new(), cx)
                 .with_mode(DiffMode::Split)
@@ -778,11 +937,18 @@ impl Workbench {
             decorations: Decorations::default(),
             diff,
             shown_patch: None,
+            image_diff: None,
+            unchanged: HashMap::new(),
             message,
             load_state: LoadState::Loading,
             snapshot: None,
             collapsed_groups: Vec::new(),
+            scm_selection: scm_selection::ScmSelection::default(),
+            scm_scroll: ScrollHandle::new(),
+            revealed_tab: None,
             operation: None,
+            commit_editor: None,
+            history_browse: None,
             refresh_task: Task::ready(()),
             blame_store,
             blame: None,
@@ -835,9 +1001,39 @@ impl Workbench {
             .snapshot
             .as_ref()
             .map(|snapshot| snapshot.key.to_string());
+        // The diff tabs open now, and those whose file has left its group,
+        // for when the snapshot comes back the same.
+        let open_diffs: Vec<(ChangeGroup, SharedString)> = self
+            .editors
+            .group
+            .tabs()
+            .iter()
+            .filter_map(|key| match key {
+                TabKey::Diff { group, path } => Some((*group, path.clone())),
+                _ => None,
+            })
+            .collect();
+        let left_now: Vec<(ChangeGroup, SharedString)> = open_diffs
+            .iter()
+            .filter(|(group, path)| repository.file(*group, path).is_none())
+            .cloned()
+            .collect();
         let load = cx.background_spawn(async move {
-            git::load_snapshot(&root, shown_key.as_deref())
-                .map_err(|error| SharedString::from(error.to_string()))
+            let snapshot = git::load_snapshot(&root, shown_key.as_deref())
+                .map_err(|error| SharedString::from(error.to_string()))?;
+            let left = match &snapshot {
+                Some(snapshot) => open_diffs
+                    .into_iter()
+                    .filter(|(group, path)| {
+                        !snapshot
+                            .files
+                            .iter()
+                            .any(|changed| changed.group == *group && changed.file.path() == path)
+                    })
+                    .collect(),
+                None => left_now,
+            };
+            Ok((snapshot, unchanged_diffs(&root, left)))
         });
         repository.refresh_task = cx.spawn_in(window, async move |this, cx| {
             let snapshot = load.await;
@@ -852,29 +1048,33 @@ impl Workbench {
 
     fn apply_snapshot(
         &mut self,
-        snapshot: Result<Option<Snapshot>, SharedString>,
+        loaded: Result<(Option<Snapshot>, HashMap<TabKey, ChangedFile>), SharedString>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(repository) = self.repository.as_mut() else {
             return;
         };
-        match snapshot {
-            Ok(None) => repository.load_state = LoadState::Loaded,
-            Ok(Some(snapshot)) => {
-                let first = repository.snapshot.is_none();
+        match loaded {
+            Ok((None, unchanged)) => {
+                repository.load_state = LoadState::Loaded;
+                repository.unchanged = unchanged;
+                self.show_active_tab(cx);
+            }
+            Ok((Some(snapshot), unchanged)) => {
                 let placeholder_changed =
                     repository.branch().map(|branch| &branch.head) != Some(&snapshot.branch.head);
-                // VS Code fills the commit field with git's merge message
-                // once, when a merge stops; never over what was typed.
-                let merge_started = snapshot.in_progress == Some(git::InProgress::Merge)
+                // VS Code fills the commit field once, when a merge or a
+                // rebase stops: git's merge message, or the message of the
+                // commit being rebased; never over what was typed.
+                let stopped = snapshot.in_progress.is_some()
                     && repository
                         .snapshot
                         .as_ref()
                         .and_then(|shown| shown.in_progress)
-                        != Some(git::InProgress::Merge);
-                if merge_started
-                    && let Some(message) = snapshot.merge_message.clone()
+                        != snapshot.in_progress;
+                if stopped
+                    && let Some(message) = snapshot.in_progress_message.clone()
                     && repository.message.read(cx).value().is_empty()
                 {
                     repository
@@ -888,44 +1088,22 @@ impl Workbench {
                     .blame_store
                     .update(cx, |store, cx| store.set_head(head, cx));
                 repository.snapshot = Some(snapshot);
+                repository.unchanged = unchanged;
+                let rows = repository.scm_row_keys();
+                repository.scm_selection.retain(&rows);
                 if placeholder_changed {
                     let placeholder = commit_placeholder(repository.branch());
                     repository.message.update(cx, |state, cx| {
                         state.set_placeholder(placeholder, window, cx)
                     });
                 }
-                // A diff tab whose file left its group has nothing to show.
-                let stale: Vec<TabKey> = self
-                    .editors
-                    .group
-                    .tabs()
-                    .iter()
-                    .filter(|key| match key {
-                        TabKey::Diff { group, path } => repository.file(*group, path).is_none(),
-                        TabKey::File(_) | TabKey::Commit { .. } | TabKey::Settings => false,
-                    })
-                    .cloned()
-                    .collect();
-                for key in &stale {
-                    self.editors.close(key);
-                }
-                // The first file opens with the repository, and again when the
-                // closing above left no tab; not after the user closed them.
-                let emptied = !stale.is_empty() && self.editors.group.tabs().is_empty();
-                if (first || emptied)
-                    && let Some(changed) = repository.files().first()
-                {
-                    let key = TabKey::Diff {
-                        group: changed.group,
-                        path: changed.file.path().clone(),
-                    };
-                    self.editors.group.open(key, true);
+                // Every tab stays, as with VS Code's `git.closeDiffOnOperation`
+                // off: a diff tab whose file left its group shows its sides
+                // unchanged, a stored version is read again.
+                for view in self.editors.revisions.values() {
+                    view.update(cx, |view, cx| view.load(window, cx));
                 }
                 self.show_active_tab(cx);
-                // The tabs changed under the user: show the new active file.
-                if first || !stale.is_empty() {
-                    self.reveal_active_file(cx);
-                }
             }
             Err(message) => repository.load_state = LoadState::Failed(message),
         }
@@ -934,6 +1112,15 @@ impl Workbench {
 
     /// Shows the active tab's content and scrolls its tab into view.
     fn show_active_tab(&mut self, cx: &mut Context<Self>) {
+        let active = self.editors.group.active().cloned();
+        if let Some(repository) = self.repository.as_mut()
+            && repository.revealed_tab != active
+        {
+            repository.revealed_tab = active.clone();
+            if let Some(active) = &active {
+                repository.reveal_row_of(active);
+            }
+        }
         if let Some(repository) = self.repository.as_mut() {
             match self.editors.group.active() {
                 Some(TabKey::Commit { hash }) => {
@@ -944,6 +1131,7 @@ impl Workbench {
                 active => repository.show_active_diff(active, cx),
             }
         }
+        self.sync_image_diff(cx);
         self.editors.scroll_to_active();
         self.sync_blame(cx);
     }
@@ -1102,6 +1290,43 @@ impl Workbench {
 
     /// Opens `key` in a tab, as a preview tab or for good, and shows it.
     fn open_tab(&mut self, key: TabKey, preview: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_tab_with_suffix(key, preview, None, window, cx)
+    }
+
+    /// Opens what a change opens, as VS Code's `git.openChange`: its diff,
+    /// or one side alone (see `scm_open`).
+    fn open_change(
+        &mut self,
+        changed: &ChangedFile,
+        preview: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(repository) = self.repository.as_ref() else {
+            return;
+        };
+        let target = scm_open::open_target(changed, &repository.root);
+        self.open_tab_with_suffix(target.key, preview, target.suffix, window, cx)
+    }
+
+    /// [`Self::open_tab`], a new tab titled with `suffix` after its name.
+    fn open_tab_with_suffix(
+        &mut self,
+        key: TabKey,
+        preview: bool,
+        suffix: Option<&'static str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let TabKey::Revision { path, rev } = &key
+            && !self.editors.revisions.contains_key(&key)
+        {
+            let Some(repository) = self.repository.as_ref() else {
+                return;
+            };
+            let view = RevisionView::open(repository.root.clone(), path.clone(), *rev, window, cx);
+            self.editors.revisions.insert(key.clone(), view);
+        }
         if let TabKey::File(path) = &key
             && !self.editors.buffers.contains_key(path)
         {
@@ -1135,7 +1360,7 @@ impl Workbench {
             let buffer = self.editors.buffers[path].buffer.clone();
             buffer.update(cx, |buffer, cx| buffer.focus(window, cx));
         }
-        if let Opened::Replaced(replaced) = self.editors.group.open(key, preview) {
+        if let Opened::Replaced(replaced) = self.editors.group.open_with_suffix(key, preview, suffix) {
             self.editors.tab_gone(&replaced);
         }
         self.show_active_tab(cx);
@@ -1167,6 +1392,12 @@ impl Workbench {
                 if let Some(open) = &self.editors.settings {
                     let focus = open.editor.focus_handle(cx);
                     window.focus(&focus, cx);
+                }
+            }
+            // Read-only, its text still takes a selection to copy.
+            Some(TabKey::Revision { .. }) => {
+                if let Some(view) = self.editors.active_revision().cloned() {
+                    view.update(cx, |view, cx| view.focus(window, cx));
                 }
             }
             Some(TabKey::Diff { .. } | TabKey::Commit { .. }) | None => {
@@ -1262,18 +1493,6 @@ impl Workbench {
         window.push_notification(notification, cx);
     }
 
-    /// ⌘Q: quits once the unsaved edits are saved or given up. Without a
-    /// window the app-wide handler quits at once.
-    fn quit(&mut self, _: &Quit, window: &mut Window, cx: &mut Context<Self>) {
-        let confirmed = self.confirm_unsaved_files(window, cx);
-        cx.spawn(async move |_, cx| {
-            if confirmed.await {
-                cx.update(|cx| cx.quit());
-            }
-        })
-        .detach();
-    }
-
     /// ⌘W: closes the active tab.
     fn close_active_tab(&mut self, _: &CloseActiveTab, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(active) = self.editors.group.active().cloned() {
@@ -1291,7 +1510,9 @@ impl Workbench {
                 .get(path)
                 .is_some_and(|open| open.buffer.read(cx).is_dirty(cx))
                 .then(|| path.clone()),
-            TabKey::Diff { .. } | TabKey::Commit { .. } | TabKey::Settings => None,
+            TabKey::Diff { .. } | TabKey::Revision { .. } | TabKey::Commit { .. } | TabKey::Settings => {
+                None
+            }
         };
         let Some(path) = dirty else {
             self.close_tab(&key, window, cx);
@@ -1318,7 +1539,9 @@ impl Workbench {
             .iter()
             .filter_map(|key| match key {
                 TabKey::File(path) => Some(path),
-                TabKey::Diff { .. } | TabKey::Commit { .. } | TabKey::Settings => None,
+                TabKey::Diff { .. } | TabKey::Revision { .. } | TabKey::Commit { .. } | TabKey::Settings => {
+                    None
+                }
             })
             .filter(|path| within.is_none_or(|within| path.starts_with(within)))
             .filter(|path| {
@@ -1343,7 +1566,8 @@ impl Workbench {
     ) -> Task<bool> {
         let answer = match paths.as_slice() {
             [] => return Task::ready(true),
-            [path] => window.prompt(
+            [path] => confirm(
+                window,
                 PromptLevel::Warning,
                 &format!("是否要保存对“{}”的更改？", file_name(path)),
                 Some("如果不保存，你的更改将丢失。"),
@@ -1352,7 +1576,8 @@ impl Workbench {
             ),
             paths => {
                 let names: Vec<String> = paths.iter().map(|path| file_name(path)).collect();
-                window.prompt(
+                confirm(
+                    window,
                     PromptLevel::Warning,
                     &format!("是否要保存对下列 {} 个文件的更改？", paths.len()),
                     Some(&format!("{}\n\n如果不保存，你的更改将丢失。", names.join("\n"))),
@@ -1362,7 +1587,7 @@ impl Workbench {
             }
         };
         cx.spawn_in(window, async move |this, cx| match answer.await {
-            Ok(0) => {
+            Some(0) => {
                 let saves = this.update_in(cx, |this, window, cx| {
                     paths
                         .into_iter()
@@ -1378,8 +1603,8 @@ impl Workbench {
                 }
                 saved
             }
-            Ok(1) => true,
-            _ => false,
+            Some(_) => true,
+            None => false,
         })
     }
 
@@ -1395,6 +1620,7 @@ impl Workbench {
     fn close_tab(&mut self, key: &TabKey, window: &mut Window, cx: &mut Context<Self>) {
         let was_active = self.editors.group.active() == Some(key);
         self.editors.close(key);
+        self.commit_editor_closed(key);
         self.show_active_tab(cx);
         if was_active {
             self.focus_active_tab(window, cx);
@@ -1427,14 +1653,29 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<oneshot::Receiver<Result<(), GitError>>> {
+        self.start_awaited_operation(operation, move |root| async move { work(&root) }, window, cx)
+    }
+
+    /// [`Self::start_operation`] for work that awaits what it waits on, as
+    /// a commit awaits git while git waits on the message editor.
+    fn start_awaited_operation<F>(
+        &mut self,
+        operation: Operation,
+        work: impl FnOnce(PathBuf) -> F,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<oneshot::Receiver<Result<(), GitError>>>
+    where
+        F: Future<Output = Result<(), GitError>> + Send + 'static,
+    {
         let repository = self.repository.as_mut()?;
         if repository.is_busy() {
             return None;
         }
-        let root = repository.root.clone();
+        let work = work(repository.root.clone());
         let (done, result) = oneshot::channel();
         let task = cx.spawn_in(window, async move |this, cx| {
-            let outcome = cx.background_spawn(async move { work(&root) }).await;
+            let outcome = cx.background_spawn(work).await;
             let finished = this.update_in(cx, |this, window, cx| {
                 if let Some(repository) = this.repository.as_mut() {
                     repository.operation = None;
@@ -1467,7 +1708,21 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(result) = self.start_operation(operation, work, window, cx) else {
+        self.run_awaited_operation(operation, move |root| async move { work(&root) }, then, window, cx);
+    }
+
+    /// [`Self::run_operation`] for work that awaits what it waits on.
+    fn run_awaited_operation<F>(
+        &mut self,
+        operation: Operation,
+        work: impl FnOnce(PathBuf) -> F,
+        then: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) where
+        F: Future<Output = Result<(), GitError>> + Send + 'static,
+    {
+        let Some(result) = self.start_awaited_operation(operation, work, window, cx) else {
             return;
         };
         cx.spawn_in(window, async move |this, cx| {
@@ -1523,72 +1778,6 @@ impl Workbench {
         );
     }
 
-    /// Asks before discarding: tracked files lose their unstaged changes,
-    /// untracked files are deleted for good.
-    fn discard(&mut self, files: Vec<ChangedFile>, window: &mut Window, cx: &mut Context<Self>) {
-        if files.is_empty() || self.repository.as_ref().is_none_or(Repository::is_busy) {
-            return;
-        }
-        let (untracked, tracked): (Vec<_>, Vec<_>) = files
-            .iter()
-            .partition(|changed| changed.letter == git::StatusLetter::Untracked);
-        let (message, detail, confirm) = match files.as_slice() {
-            [only] if tracked.is_empty() => (
-                format!("确定要删除 {} 吗？", only.file.path()),
-                Some("此操作不可撤销！如果继续，该文件将永久丢失。".to_owned()),
-                "删除文件",
-            ),
-            [only] => (
-                format!("确定要放弃 {} 中的更改吗？", only.file.path()),
-                None,
-                "放弃文件",
-            ),
-            _ => (
-                format!("确定要放弃全部 {} 个文件中的更改吗？", files.len()),
-                (!untracked.is_empty()).then(|| {
-                    format!(
-                        "其中 {} 个未跟踪文件将被永久删除，此操作不可撤销。",
-                        untracked.len()
-                    )
-                }),
-                "放弃所有文件",
-            ),
-        };
-        let tracked: Vec<String> = tracked
-            .iter()
-            .flat_map(|changed| paths_of(changed))
-            .collect();
-        let untracked: Vec<String> = untracked
-            .iter()
-            .map(|changed| changed.file.path().to_string())
-            .collect();
-        let answer = window.prompt(
-            PromptLevel::Warning,
-            &message,
-            detail.as_deref(),
-            &[confirm, "取消"],
-            cx,
-        );
-        cx.spawn_in(window, async move |this, cx| {
-            if answer.await != Ok(0) {
-                return;
-            }
-            let started = this.update_in(cx, |this, window, cx| {
-                this.run_operation(
-                    Operation::Discard,
-                    move |root| git::discard(root, &tracked, &untracked),
-                    |_, _, _| {},
-                    window,
-                    cx,
-                )
-            });
-            if let Err(error) = started {
-                log::warn!("view released before discarding: {error:#}");
-            }
-        })
-        .detach();
-    }
-
     /// The files of a group, as the group header's buttons act on them.
     fn group_files(&self, group: ChangeGroup) -> Vec<ChangedFile> {
         self.repository
@@ -1601,115 +1790,6 @@ impl Workbench {
         self.group_files(group).iter().map(paths_of).collect()
     }
 
-    fn commit(
-        &mut self,
-        amend: bool,
-        after: AfterCommit,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(repository) = self.repository.as_ref() else {
-            return;
-        };
-        if repository.is_busy() {
-            return;
-        }
-        let message = repository.message.read(cx).value().to_string();
-        if amend {
-            self.start_commit(message, true, false, after, window, cx);
-            return;
-        }
-        if message.trim().is_empty() {
-            window.push_notification(Notification::warning("请输入提交信息"), cx);
-            return;
-        }
-        let has_staged = repository.group_files(ChangeGroup::Staged).next().is_some();
-        if has_staged {
-            self.start_commit(message, false, false, after, window, cx);
-            return;
-        }
-        if repository
-            .group_files(ChangeGroup::Changes)
-            .next()
-            .is_none()
-        {
-            window.push_notification(Notification::info("没有可提交的更改"), cx);
-            return;
-        }
-        // Nothing staged: VS Code commits everything, asks first, or, told
-        // never to ask, commits nothing.
-        let settings = SettingsStore::global(cx).values().clone();
-        if settings.enable_smart_commit {
-            self.start_commit(message, false, true, after, window, cx);
-            return;
-        }
-        if !settings.suggest_smart_commit {
-            return;
-        }
-        let answer = window.prompt(
-            PromptLevel::Info,
-            "没有暂存的更改，是否暂存全部更改并直接提交？",
-            None,
-            &["是", "始终", "从不", "取消"],
-            cx,
-        );
-        cx.spawn_in(window, async move |this, cx| {
-            let answer = answer.await;
-            let started = this.update_in(cx, |this, window, cx| match answer {
-                Ok(0) => this.start_commit(message, false, true, after, window, cx),
-                Ok(1) => {
-                    // Remembered or not, this commit goes ahead.
-                    this.write_setting("git.enableSmartCommit", true.into(), window, cx);
-                    this.start_commit(message, false, true, after, window, cx)
-                }
-                Ok(2) => {
-                    this.write_setting("git.suggestSmartCommit", false.into(), window, cx);
-                    // Unstaged changes no longer count: the button disables.
-                    cx.notify();
-                }
-                _ => {}
-            });
-            if let Err(error) = started {
-                log::warn!("view released before committing: {error:#}");
-            }
-        })
-        .detach();
-    }
-
-    fn start_commit(
-        &mut self,
-        message: String,
-        amend: bool,
-        stage_everything: bool,
-        after: AfterCommit,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.run_operation(
-            Operation::Commit,
-            move |root| {
-                if stage_everything {
-                    git::stage_all(root)?;
-                }
-                git::commit(root, &message, amend)
-            },
-            move |this, window, cx| {
-                if let Some(repository) = this.repository.as_ref() {
-                    repository
-                        .message
-                        .update(cx, |state, cx| state.set_value("", window, cx));
-                }
-                match after {
-                    AfterCommit::Nothing => {}
-                    AfterCommit::Push => this.push(window, cx),
-                    AfterCommit::Sync => this.sync(window, cx),
-                }
-            },
-            window,
-            cx,
-        );
-    }
-
     /// Pushes to the upstream, or publishes a branch that has none.
     fn push(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(branch) = self.repository.as_ref().and_then(Repository::branch) else {
@@ -1719,8 +1799,39 @@ impl Workbench {
             self.run_operation(Operation::Push, git::push, |_, _, _| {}, window, cx);
             return;
         }
-        match branch.head {
-            Head::Branch(_) => self.publish(window, cx),
+        match &branch.head {
+            Head::Branch(name) => {
+                // VS Code asks first, unless told not to again.
+                if !cx.global::<crate::ScmState>().confirm_branch_publish() {
+                    self.publish(window, cx);
+                    return;
+                }
+                let answer = confirm(
+                    window,
+                    PromptLevel::Warning,
+                    &format!("分支“{name}”没有远程分支。是否要发布此分支?"),
+                    None,
+                    &["确定", "确定，且不再询问", "取消"],
+                    cx,
+                );
+                cx.spawn_in(window, async move |this, cx| {
+                    let Some(answer) = answer.await else {
+                        return;
+                    };
+                    let published = this.update_in(cx, |this, window, cx| {
+                        if answer == 1 {
+                            cx.update_global::<crate::ScmState, _>(|scm, _| {
+                                scm.stop_confirming_branch_publish()
+                            });
+                        }
+                        this.publish(window, cx)
+                    });
+                    if let Err(error) = published {
+                        log::warn!("view released before publishing: {error:#}");
+                    }
+                })
+                .detach();
+            }
             Head::Detached(_) => window.push_notification(
                 Notification::warning("当前处于分离头指针状态，没有可推送的分支"),
                 cx,
@@ -1742,7 +1853,8 @@ impl Workbench {
             self.start_sync(window, cx);
             return;
         }
-        let answer = window.prompt(
+        let answer = confirm(
+            window,
             PromptLevel::Info,
             &format!(
                 "此操作将从“{}”拉取提交，并将本地提交推送到该分支。",
@@ -1755,12 +1867,12 @@ impl Workbench {
         cx.spawn_in(window, async move |this, cx| {
             let answer = answer.await;
             let started = this.update_in(cx, |this, window, cx| match answer {
-                Ok(0) => this.start_sync(window, cx),
-                Ok(1) => {
+                Some(0) => this.start_sync(window, cx),
+                Some(_) => {
                     this.write_setting("git.confirmSync", false.into(), window, cx);
                     this.start_sync(window, cx)
                 }
-                _ => {}
+                None => {}
             });
             if let Err(error) = started {
                 log::warn!("view released before syncing: {error:#}");
@@ -1810,19 +1922,16 @@ impl Workbench {
     }
 
     fn about(&mut self, _: &About, window: &mut Window, cx: &mut Context<Self>) {
-        let answer = window.prompt(
+        // Its only button dismisses it, as Escape does.
+        let answer = confirm(
+            window,
             PromptLevel::Info,
             APP_NAME,
             Some(concat!("版本 ", env!("CARGO_PKG_VERSION"))),
             &["好"],
             cx,
         );
-        cx.background_spawn(async move {
-            if answer.await.is_err() {
-                log::warn!("about prompt dismissed without an answer");
-            }
-        })
-        .detach();
+        cx.background_spawn(answer).detach();
     }
 
     fn render_repository(
@@ -1842,10 +1951,18 @@ impl Workbench {
                         div().flex_1().min_w_0().h_full().child(
                             h_resizable("workbench-panels")
                                 // One panel for either view, so switching
-                                // keeps the width.
-                                .child(resizable_panel().size(px(300.)).child(
-                                    self.render_side_bar(repository, window, cx),
-                                ))
+                                // keeps the width. Fixed like VS Code's side
+                                // bar (`LayoutPriority.Low` in a grid with
+                                // `proportionalLayout: false`): a window
+                                // resize goes entirely to the editor. Its
+                                // minimum is VS Code's `minimumWidth = 170`.
+                                .child(
+                                    resizable_panel()
+                                        .size(px(300.))
+                                        .size_range(px(170.)..Pixels::MAX)
+                                        .fixed()
+                                        .child(self.render_side_bar(repository, window, cx)),
+                                )
                                 .child(
                                     resizable_panel().child(self.render_editor(cx)),
                                 ),
@@ -1907,7 +2024,6 @@ impl Render for Workbench {
             )
             .on_action(cx.listener(Self::close_folder))
             .on_action(cx.listener(Self::save))
-            .on_action(cx.listener(Self::quit))
             .on_action(cx.listener(Self::close_active_tab))
             .on_action(cx.listener(Self::open_user_settings_json))
             .on_action(cx.listener(Self::open_settings))
@@ -1916,6 +2032,9 @@ impl Render for Workbench {
             .on_action(cx.listener(|this, _: &Refresh, window, cx| this.refresh(window, cx)))
             .on_action(cx.listener(Self::open_terminal))
             .on_action(cx.listener(Self::about))
+            .on_action(cx.listener(Self::clear_commit_message))
+            .on_action(cx.listener(Self::show_previous_commit_message))
+            .on_action(cx.listener(Self::show_next_commit_message))
             .on_action(cx.listener(|this, _: &Commit, window, cx| {
                 this.commit(false, AfterCommit::Nothing, window, cx)
             }))
@@ -1995,6 +2114,12 @@ impl Render for Workbench {
 }
 
 fn report_failure(operation: Operation, error: &GitError, window: &mut Window, cx: &mut App) {
+    // Closing the editor with no message is no failure: VS Code's
+    // `EmptyCommitMessage` only informs.
+    if matches!(error, GitError::EmptyCommitMessage) {
+        window.push_notification(Notification::info(error.to_string()), cx);
+        return;
+    }
     let message = if error.needs_authentication() {
         format!("需要认证，请在终端中完成 git 认证配置后重试。\n\n{error}")
     } else {

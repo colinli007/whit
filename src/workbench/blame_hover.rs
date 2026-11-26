@@ -100,20 +100,32 @@ fn person(person_icon: Codicon, name: &str) -> Div {
         .child(div().font_weight(FontWeight::BOLD).child(name.to_owned()))
 }
 
-/// `已更改 32 个文件, 590 行插入(+), 142 行删除(-)`, in the language pack's
-/// words: one line counts as 「个」, more as 「行」.
+/// `已更改 32 个文件, 590 行插入(+), 142 行删除(-)`: the git extension's
+/// singular and plural messages, which the language pack words 「个」 and
+/// 「行」. (Its singular 「{0} file changed」 reads as the plural.)
 fn stat_parts(files: u32, insertions: u32, deletions: u32) -> (String, Option<String>, Option<String>) {
     let changed = format!("已更改 {files} 个文件");
     let inserted = (insertions > 0).then(|| {
-        let unit = if insertions == 1 { "个" } else { "行" };
-        format!(", {insertions} {unit}插入(+)")
+        let text = if insertions == 1 {
+            format!("{insertions} 个插入{}", "(+)")
+        } else {
+            format!("{insertions} 行插入{}", "(+)")
+        };
+        format!(", {text}")
     });
     let deleted = (deletions > 0).then(|| {
-        let unit = if deletions == 1 { "个" } else { "行" };
-        format!(", {deletions} {unit}删除(-)")
+        let text = if deletions == 1 {
+            format!("{deletions} 个删除{}", "(-)")
+        } else {
+            format!("{deletions} 行删除{}", "(-)")
+        };
+        format!(", {text}")
     });
     (changed, inserted, deleted)
 }
+
+/// The git extension's 「Co-author」, which its hover puts in parentheses.
+const CO_AUTHOR: &str = "共同创作者";
 
 impl Render for BlameHover {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
@@ -200,7 +212,7 @@ impl Render for BlameHover {
             .compact()
             .text_color(link)
             .child(Icon::new(Codicon::Gear).size(px(13.)))
-            .tooltip("打开设置")
+            .tooltip("打开“设置”")
             .on_click(move |_, window, cx| {
                 workbench
                     .update(cx, |workbench, cx| {
@@ -235,9 +247,9 @@ impl Render for BlameHover {
                 person(Codicon::Account, &co_author.name)
                     .id(("blame-hover-co-author", ix))
                     .test_support()
-                    .aria_label(format!("{} (共同创作者)", co_author.name))
+                    .aria_label(format!("{} ({CO_AUTHOR})", co_author.name))
                     .mt(px(PARAGRAPH_GAP))
-                    .child(div().ml(px(4.)).italic().child("(共同创作者)"))
+                    .child(div().ml(px(4.)).italic().child(format!("({CO_AUTHOR})")))
             }))
             .child(
                 v_flex()

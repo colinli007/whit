@@ -4,6 +4,7 @@
 mod blame;
 mod branches;
 mod commits;
+mod objects;
 mod read;
 mod refs;
 mod write;
@@ -15,6 +16,7 @@ use std::{
 };
 
 pub use blame::{Blame, BlameCommit, blame, revisions};
+pub use objects::objects;
 pub use commits::{CommitDetails, CommitPatch, Person, commit_details, commit_patch};
 pub use branches::{
     checkout, checkout_detached, checkout_tracking, create_branch, delete_branch,
@@ -23,10 +25,13 @@ pub use branches::{
 };
 pub use read::{
     BranchStatus, ChangeGroup, ChangedFile, Head, InProgress, Remote, Snapshot, StatusLetter,
-    head_commit, load_snapshot, remotes,
+    head_commit, load_snapshot, remotes, unchanged,
 };
 pub use refs::{RefKind, Reference, list_references, sanitize_branch_name};
-pub use write::{commit, discard, fetch, publish, pull, push, stage, stage_all, unstage};
+pub use write::{
+    CommitOptions, commit, commit_in_editor, discard, fetch, ignore, publish, pull, push, stage,
+    stage_all, unstage,
+};
 
 #[derive(Debug)]
 pub enum GitError {
@@ -47,6 +52,8 @@ pub enum GitError {
     BranchNotFullyMerged,
     /// A merge, rebase or stash pop stopped with unmerged paths.
     Conflict,
+    /// The commit editor was closed with no message.
+    EmptyCommitMessage,
 }
 
 impl fmt::Display for GitError {
@@ -63,8 +70,9 @@ impl fmt::Display for GitError {
             GitError::DirtyWorkTree => write!(formatter, "签出会覆盖本地更改。"),
             GitError::BranchNotFullyMerged => write!(formatter, "分支未被完全合并。"),
             GitError::Conflict => {
-                write!(formatter, "存在合并冲突。请在提交之前解决这些冲突。")
+                write!(formatter, "存在合并冲突。请先解决这些问题，然后再提交更改。")
             }
+            GitError::EmptyCommitMessage => write!(formatter, "由于提交消息为空，已取消提交操作。"),
         }
     }
 }
@@ -231,6 +239,41 @@ pub(crate) mod fixtures {
         String::from_utf8(output.stdout).expect("utf-8 output")
     }
 
+    /// A file name no other test run uses, for an untracked file a test
+    /// discards: discarding moves it to the user's Trash, where it is found by
+    /// this name and taken out again when the guard drops, passed or failed.
+    pub(crate) struct Trashed(String);
+
+    impl Trashed {
+        pub(crate) fn new(stem: &str) -> Self {
+            use std::sync::atomic::{AtomicU32, Ordering};
+            static NEXT: AtomicU32 = AtomicU32::new(0);
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock after 1970")
+                .subsec_nanos();
+            let next = NEXT.fetch_add(1, Ordering::Relaxed);
+            Trashed(format!("whit-{stem}-{}-{nanos}-{next}.txt", std::process::id()))
+        }
+
+        pub(crate) fn name(&self) -> &str {
+            &self.0
+        }
+
+        /// Where the Trash keeps it. The Trash cannot be listed without Full
+        /// Disk Access, but a known name can be looked up.
+        pub(crate) fn in_trash(&self) -> std::path::PathBuf {
+            dirs::home_dir().expect("home directory").join(".Trash").join(&self.0)
+        }
+    }
+
+    impl Drop for Trashed {
+        fn drop(&mut self) {
+            // Nothing to take out when the test never got to discard it.
+            let _ = fs::remove_file(self.in_trash());
+        }
+    }
+
     /// A bare repository added as `origin`, with `main` pushed and tracked.
     pub(crate) fn add_remote(path: &Path) -> TempDir {
         let remote = tempfile::tempdir().expect("temporary directory");
@@ -260,6 +303,21 @@ pub(crate) mod fixtures {
         git(directory.path(), &["config", "commit.gpgsign", "false"]);
         directory
     }
+
+    /// A red PNG two pixels wide and one high.
+    pub(crate) const PNG_2X1: &[u8] = &[
+        137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 2, 0, 0, 0, 1, 8,
+        6, 0, 0, 0, 244, 34, 127, 138, 0, 0, 0, 14, 73, 68, 65, 84, 120, 156, 99, 248, 207, 192,
+        240, 31, 132, 1, 17, 247, 3, 253, 227, 197, 245, 239, 0, 0, 0, 0, 73, 69, 78, 68, 174,
+        66, 96, 130,
+    ];
+    /// A red PNG three pixels wide and two high.
+    pub(crate) const PNG_3X2: &[u8] = &[
+        137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 3, 0, 0, 0, 2, 8,
+        6, 0, 0, 0, 157, 116, 102, 26, 0, 0, 0, 17, 73, 68, 65, 84, 120, 156, 99, 248, 207, 192,
+        240, 31, 134, 25, 144, 57, 0, 155, 126, 11, 245, 114, 176, 185, 60, 0, 0, 0, 0, 73, 69,
+        78, 68, 174, 66, 96, 130,
+    ];
 
     pub(crate) fn write(path: &Path, relative: &str, content: impl AsRef<[u8]>) {
         let file = path.join(relative);

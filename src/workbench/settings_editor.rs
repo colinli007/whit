@@ -329,7 +329,7 @@ impl SettingsEditor {
             .ghost()
             .xsmall()
             .icon(Icon::new(Codicon::Filter))
-            .tooltip("筛选设置")
+            .tooltip("筛选器设置")
             .dropdown_menu(move |menu: PopupMenu, _, _| {
                 let editor = editor.clone();
                 menu.item(

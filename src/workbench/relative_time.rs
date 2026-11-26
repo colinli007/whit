@@ -1,4 +1,5 @@
-//! "3 分钟前": how long ago a commit was, with VS Code's `fromNow` thresholds,
+//! "3 分钟前": how long ago a commit was, in the words and thresholds of the
+//! git extension's `fromNow`,
 //! and the date itself as VS Code writes it in Chinese.
 
 const MINUTE: i64 = 60;
@@ -8,29 +9,51 @@ const WEEK: i64 = 7 * DAY;
 const MONTH: i64 = 30 * DAY;
 const YEAR: i64 = 365 * DAY;
 
-/// Describes `then` relative to `now`, both in seconds since the epoch. Under
-/// 30 seconds — or a little in the future, from clock skew — is 刚刚.
+/// Describes `then` relative to `now`, both in seconds since the epoch, as
+/// the git extension's `fromNow(date, true, true)` does for blame: within 30
+/// seconds either way is 现在; further in the future, how long until then.
 pub fn relative_time(then: i64, now: i64) -> String {
     let seconds = now - then;
-    if seconds < 30 {
-        return "刚刚".to_owned();
+    if seconds < -30 {
+        return format!("{} 后", duration(-seconds));
     }
-    let (count, unit) = if seconds < MINUTE {
-        (seconds, "秒")
+    if seconds < 30 {
+        return "现在".to_owned();
+    }
+    if seconds < MINUTE {
+        format!("{seconds} 秒前")
     } else if seconds < HOUR {
-        (seconds / MINUTE, "分钟")
+        format!("{} 分钟前", seconds / MINUTE)
     } else if seconds < DAY {
-        (seconds / HOUR, "小时")
+        format!("{} 小时前", seconds / HOUR)
     } else if seconds < WEEK {
-        (seconds / DAY, "天")
+        format!("{} 天前", seconds / DAY)
     } else if seconds < MONTH {
-        (seconds / WEEK, "周")
+        format!("{} 周前", seconds / WEEK)
     } else if seconds < YEAR {
-        (seconds / MONTH, "个月")
+        format!("{} 个月前", seconds / MONTH)
     } else {
-        (seconds / YEAR, "年")
-    };
-    format!("{count} {unit}前")
+        format!("{} 年前", seconds / YEAR)
+    }
+}
+
+/// `fromNow` without the 「前」, for a time to come.
+fn duration(seconds: i64) -> String {
+    if seconds < MINUTE {
+        format!("{seconds} 秒")
+    } else if seconds < HOUR {
+        format!("{} 分钟", seconds / MINUTE)
+    } else if seconds < DAY {
+        format!("{} 小时", seconds / HOUR)
+    } else if seconds < WEEK {
+        format!("{} 天", seconds / DAY)
+    } else if seconds < MONTH {
+        format!("{} 周", seconds / WEEK)
+    } else if seconds < YEAR {
+        format!("{} 个月", seconds / MONTH)
+    } else {
+        format!("{} 年", seconds / YEAR)
+    }
 }
 
 /// Seconds since the epoch.
@@ -97,8 +120,11 @@ mod tests {
     fn thresholds_match_vs_code() {
         let now = 1_700_000_000;
         let ago = |seconds| relative_time(now - seconds, now);
-        assert_eq!(ago(-10), "刚刚");
-        assert_eq!(ago(29), "刚刚");
+        assert_eq!(ago(-10), "现在");
+        assert_eq!(ago(-30), "现在");
+        assert_eq!(ago(-31), "31 秒 后");
+        assert_eq!(ago(-2 * HOUR), "2 小时 后");
+        assert_eq!(ago(29), "现在");
         assert_eq!(ago(30), "30 秒前");
         assert_eq!(ago(59), "59 秒前");
         assert_eq!(ago(MINUTE), "1 分钟前");

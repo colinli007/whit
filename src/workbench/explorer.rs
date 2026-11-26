@@ -16,6 +16,12 @@ use crate::git::{ChangeGroup, Snapshot, StatusLetter};
 /// VS Code's `files.exclude` defaults: never shown.
 const EXCLUDED: &[&str] = &[".git", ".svn", ".hg", "CVS", ".DS_Store", "Thumbs.db"];
 
+/// Whether `path` (relative to the root) is in or under an excluded entry,
+/// which the tree never shows: `.git/COMMIT_EDITMSG` has no row to reveal.
+pub(crate) fn is_excluded(path: &str) -> bool {
+    path.split('/').any(|part| EXCLUDED.contains(&part))
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct DirEntry {
     pub name: String,

@@ -197,12 +197,12 @@ pub static SETTINGS: &[SettingItem] = &[
         id: "workbench.activityBar.location",
         category: Category::Appearance,
         title: ("Activity Bar", "Location"),
-        description: "控制活动栏相对于主侧边栏的位置。",
+        description: "控制活动栏相对于主边栏和辅助侧栏的位置。",
         kind: Kind::Enum(&[
-            ("default", "在主侧边栏的侧边显示活动栏。"),
-            ("top", "在主侧边栏的顶部显示活动栏。"),
-            ("bottom", "在主侧边栏的底部显示活动栏。"),
-            ("hidden", "隐藏活动栏。"),
+            ("default", "在主侧栏的一侧和辅助侧栏的顶部显示活动栏。"),
+            ("top", "在主边栏和辅助边栏上方显示活动栏。"),
+            ("bottom", "在主侧栏和辅助侧栏的底部显示活动栏。"),
+            ("hidden", "在主边栏和辅助边栏中隐藏活动栏。"),
         ]),
         get: |values| values.activity_bar_location.as_str().into(),
         set: |values, value| {

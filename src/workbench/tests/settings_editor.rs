@@ -102,6 +102,7 @@ async fn the_page_opens_once_with_or_without_a_folder(cx: &mut TestAppContext) {
     let repository = repository_with_changes(&["a.txt"]);
     let harness = open_window(Some(repository.path().to_path_buf()), cx);
     harness.wait_for(&[(Changes, "a.txt")], cx).await;
+    harness.click(file_row_id(Changes, "a.txt"), cx);
     let view = harness.view.clone();
     let key = harness.file_tab("a.txt");
     harness.update(cx, |window, cx| {

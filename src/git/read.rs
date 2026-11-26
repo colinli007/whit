@@ -125,8 +125,10 @@ pub struct Snapshot {
     /// Merge changes, then staged changes, then changes; git's order within each.
     pub files: Vec<ChangedFile>,
     pub in_progress: Option<InProgress>,
-    /// The message git prepared for the merge in progress.
-    pub merge_message: Option<String>,
+    /// The message to commit the stopped operation with, as VS Code fills
+    /// the commit field: git's merge message, or the message of the commit
+    /// a rebase stopped on.
+    pub in_progress_message: Option<String>,
     /// The paths git ignores, as it lists them: an ignored folder is one
     /// entry ending in `/`, files inside it are not listed.
     pub ignored: Vec<String>,
@@ -197,18 +199,75 @@ pub fn load_snapshot(root: &Path, shown: Option<&str>) -> Result<Option<Snapshot
             letter_for(file)
         }
     })?);
-    let merge_message = match in_progress {
+    let in_progress_message = match in_progress {
         Some(InProgress::Merge) => merge_message(root)?,
-        _ => None,
+        Some(InProgress::Rebase) => rebase_message(root)?,
+        None => None,
     };
     Ok(Some(Snapshot {
         branch: status.branch,
         files,
         in_progress,
-        merge_message,
+        in_progress_message,
         ignored: status.ignored,
         key,
     }))
+}
+
+/// A diff tab's file after it left `group`: the group's two sides are the
+/// same now (staged, the index is on both sides of 更改), so its diff is the
+/// right side as unchanged lines. `None` for a group whose right side is not
+/// one version, 合并更改.
+pub fn unchanged(root: &Path, group: ChangeGroup, path: &str) -> Result<Option<ChangedFile>, GitError> {
+    let bytes = match group {
+        ChangeGroup::Changes => match fs::read(root.join(path)) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
+            Err(error) => return Err(GitError::Io(error)),
+        },
+        ChangeGroup::Staged => super::objects(root, &[format!(":{path}")])?
+            .pop()
+            .flatten()
+            .unwrap_or_default(),
+        ChangeGroup::Merge => return Ok(None),
+    };
+    let patch = unchanged_patch(path, &bytes);
+    let file = DiffFile::parse(&patch)
+        .map_err(|error| GitError::Parse(error.to_string()))?
+        .pop()
+        .ok_or_else(|| GitError::Parse(format!("no file in the patch of {path}")))?;
+    Ok(Some(ChangedFile {
+        group,
+        letter: StatusLetter::Modified,
+        file,
+        patch: patch.into(),
+    }))
+}
+
+/// `bytes` of `path` as a patch with no changes: every line a context line
+/// of one hunk, or git's binary notice for what is not text.
+fn unchanged_patch(path: &str, bytes: &[u8]) -> String {
+    let header = format!("diff --git a/{path} b/{path}\n");
+    let text = std::str::from_utf8(bytes)
+        .ok()
+        .filter(|text| !text.contains('\0'));
+    let Some(text) = text else {
+        return format!("{header}Binary files a/{path} and b/{path} differ\n");
+    };
+    let mut patch = format!("{header}--- a/{path}\n+++ b/{path}\n");
+    let lines = text.split_inclusive('\n').count();
+    if lines == 0 {
+        return patch;
+    }
+    patch.push_str(&format!("@@ -1,{lines} +1,{lines} @@\n"));
+    for line in text.split_inclusive('\n') {
+        patch.push(' ');
+        patch.push_str(line);
+    }
+    if !text.ends_with('\n') {
+        patch.push_str("\n\\ No newline at end of file\n");
+    }
+    patch
 }
 
 fn letter_for(file: &DiffFile) -> StatusLetter {
@@ -356,6 +415,18 @@ fn in_progress(root: &Path) -> Result<Option<InProgress>, GitError> {
 
 /// The message git prepared for the merge in progress, without its comment
 /// lines, as VS Code puts it in the commit field.
+/// The message of the commit a rebase stopped on, `REBASE_HEAD`, as VS
+/// Code's `getRebaseCommit` reads it; none while no commit is being applied.
+fn rebase_message(root: &Path) -> Result<Option<String>, GitError> {
+    let output = run(
+        git_command(root).args(["log", "-1", "--format=%B", "REBASE_HEAD", "--"]),
+        &[0, 128],
+    )?;
+    let message = String::from_utf8_lossy(&output);
+    let message = message.trim();
+    Ok((!message.is_empty()).then(|| message.to_owned()))
+}
+
 fn merge_message(root: &Path) -> Result<Option<String>, GitError> {
     let [path] = git_paths(root, ["MERGE_MSG"])?;
     let Ok(text) = fs::read_to_string(path) else {
@@ -547,6 +618,35 @@ mod tests {
     }
 
     use ChangeGroup::{Changes, Merge, Staged};
+
+    /// Added and deleted lines, and whether the parser sees any change.
+    fn sides(file: &DiffFile) -> (usize, usize, bool) {
+        (file.additions(), file.deletions(), file.has_changes())
+    }
+
+    #[test]
+    fn a_file_that_left_its_group_shows_without_changes() {
+        let repository = new_repository();
+        let path = repository.path();
+        write(path, "a.txt", "one\ntwo\n");
+        commit_all(path);
+        write(path, "a.txt", "one\n2\nthree");
+        git(path, &["add", "a.txt"]);
+
+        let changes = unchanged(path, Changes, "a.txt").expect("read").expect("a file");
+        assert_eq!(changes.file.path().as_ref(), "a.txt");
+        assert_eq!(sides(&changes.file), (0, 0, false));
+        assert!(changes.patch.contains("@@ -1,3 +1,3 @@\n one\n 2\n three\n\\ No newline at end of file\n"));
+        let staged = unchanged(path, Staged, "a.txt").expect("read").expect("a file");
+        assert_eq!(staged.patch, changes.patch);
+
+        write(path, "empty.txt", "");
+        let empty = unchanged(path, Changes, "empty.txt").expect("read").expect("a file");
+        assert_eq!(sides(&empty.file), (0, 0, false));
+        write(path, "data.bin", [0u8, 1]);
+        assert!(unchanged(path, Changes, "data.bin").expect("read").expect("a file").file.is_binary());
+        assert!(unchanged(path, Merge, "a.txt").expect("read").is_none());
+    }
 
     #[test]
     fn staged_and_unstaged_changes_are_separate_groups() {
@@ -820,6 +920,8 @@ mod tests {
 
         git_fails(path, &["rebase", "theirs"]);
         assert_eq!(snapshot(path).in_progress, Some(InProgress::Rebase));
+        // The commit it stopped on, to fill the commit field with.
+        assert_eq!(snapshot(path).in_progress_message.as_deref(), Some("commit"));
         git(path, &["rebase", "--abort"]);
         assert_eq!(snapshot(path).in_progress, None);
     }

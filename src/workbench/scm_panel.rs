@@ -5,16 +5,22 @@ use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     h_flex,
     input::Textarea,
-    menu::{DropdownMenu as _, PopupMenu},
+    menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu},
     spinner::Spinner,
     tooltip::Tooltip,
     v_flex,
 };
 use gpui_kit::{TestSupportExt as _, prelude::FluentBuilder as _, *};
 
-use super::{Repository, Workbench, editor_group::TabKey, paths_of};
+use super::{
+    Repository, Workbench,
+    editor_group::TabKey,
+    paths_of, scm_actions,
+    scm_open::row_of,
+    scm_selection::Row,
+};
 use crate::{
-    AbortMerge, AbortRebase, Checkout, Commit, CommitAmend, CommitAndPush, CommitAndSync,
+    AbortRebase, Checkout, Commit, CommitAmend, CommitAndPush, CommitAndSync,
     CreateBranch, CreateBranchFrom, DeleteBranch, DeleteRemoteBranch, DiscardAll, Fetch,
     MergeBranch, PublishBranch, Pull, Push, RebaseBranch, RenameBranch, StageAll, Sync, UnstageAll,
     codicons::Codicon,
@@ -157,8 +163,6 @@ struct MoreMenuState {
     on_branch: bool,
     has_upstream: bool,
     in_progress: Option<InProgress>,
-    has_changes: bool,
-    has_staged: bool,
 }
 
 impl MoreMenuState {
@@ -173,11 +177,6 @@ impl MoreMenuState {
                 .snapshot
                 .as_ref()
                 .and_then(|snapshot| snapshot.in_progress),
-            has_changes: repository
-                .group_files(ChangeGroup::Changes)
-                .next()
-                .is_some(),
-            has_staged: repository.group_files(ChangeGroup::Staged).next().is_some(),
         }
     }
 }
@@ -201,15 +200,8 @@ fn more_menu(
     };
     menu.action_context(focus.clone())
         .menu_with_disabled("拉取", Box::new(Pull), busy)
-        .menu_with_disabled(
-            if state.on_branch && !state.has_upstream {
-                "发布分支"
-            } else {
-                "推送"
-            },
-            Box::new(Push),
-            busy,
-        )
+        // 「推送」 even without an upstream, which it asks to publish.
+        .menu_with_disabled("推送", Box::new(Push), busy)
         .menu_with_disabled("签出到...", Box::new(Checkout), busy)
         .menu_with_disabled("抓取", Box::new(Fetch), busy)
         .separator()
@@ -226,28 +218,20 @@ fn commit_submenu(menu: PopupMenu, state: MoreMenuState) -> PopupMenu {
             Box::new(CommitAmend),
             state.busy || !state.has_commits,
         )
-        .when(state.in_progress == Some(InProgress::Rebase), |menu| {
-            menu.separator()
-                .menu_with_disabled("中止变基", Box::new(AbortRebase), state.busy)
-        })
+        .separator()
+        .menu_with_disabled(
+            "中止变基",
+            Box::new(AbortRebase),
+            state.busy || state.in_progress != Some(InProgress::Rebase),
+        )
 }
 
+/// Off only while a change runs, as VS Code's; on an empty group they do
+/// nothing.
 fn changes_submenu(menu: PopupMenu, state: MoreMenuState) -> PopupMenu {
-    menu.menu_with_disabled(
-        "暂存所有更改",
-        Box::new(StageAll),
-        state.busy || !state.has_changes,
-    )
-    .menu_with_disabled(
-        "取消暂存所有更改",
-        Box::new(UnstageAll),
-        state.busy || !state.has_staged,
-    )
-    .menu_with_disabled(
-        "放弃所有更改",
-        Box::new(DiscardAll),
-        state.busy || !state.has_changes,
-    )
+    menu.menu_with_disabled("暂存所有更改", Box::new(StageAll), state.busy)
+        .menu_with_disabled("取消暂存所有更改", Box::new(UnstageAll), state.busy)
+        .menu_with_disabled("放弃所有更改", Box::new(DiscardAll), state.busy)
 }
 
 fn pull_push_submenu(menu: PopupMenu, state: MoreMenuState) -> PopupMenu {
@@ -264,9 +248,6 @@ fn branch_submenu(menu: PopupMenu, state: MoreMenuState) -> PopupMenu {
     let busy = state.busy;
     menu.menu_with_disabled("合并...", Box::new(MergeBranch), busy)
         .menu_with_disabled("变基分支…", Box::new(RebaseBranch), busy)
-        .when(state.in_progress == Some(InProgress::Merge), |menu| {
-            menu.menu_with_disabled("中止合并", Box::new(AbortMerge), busy)
-        })
         .separator()
         .menu_with_disabled("创建分支...", Box::new(CreateBranch), busy)
         .menu_with_disabled(
@@ -317,7 +298,7 @@ impl Workbench {
                     .gap(px(4.))
                     .child(
                         icon_button("scm-commit", Codicon::Check, TITLE_ACTION_SIZE, busy)
-                            .tooltip("提交 (⌘Enter)")
+                            .tooltip(format!("{} ({})", "提交", "⌘Enter"))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.commit(false, super::AfterCommit::Nothing, window, cx)
                             })),
@@ -329,7 +310,7 @@ impl Workbench {
                     )
                     .child(
                         icon_button("scm-more", Codicon::Ellipsis, TITLE_ACTION_SIZE, false)
-                            .tooltip("更多操作…")
+                            .tooltip("更多操作...")
                             .dropdown_menu({
                                 let focus = focus.clone();
                                 let state = MoreMenuState::of(repository);
@@ -358,7 +339,10 @@ impl Workbench {
                     .text_size(px(13.))
                     .line_height(px(20.))
                     .bg(colors::input_background())
-                    .aria_label("提交信息"),
+                    // Not to be edited while committing, the editor's wait
+                    // included, as VS Code's input is not.
+                    .disabled(repository.is_committing())
+                    .aria_label("源代码管理输入"),
             );
 
         let action_button = div()
@@ -368,36 +352,37 @@ impl Workbench {
             .child(self.render_action_button(repository, cx));
 
         let list_focused = self.scm_list_focus.is_focused(window);
-        let mut groups = Vec::new();
-        // The groups count what git reported; before its first answer there
-        // is nothing to count, and 「更改 0」 would claim a clean tree.
-        if repository.snapshot.is_some() {
-            for group in [
-                ChangeGroup::Merge,
-                ChangeGroup::Staged,
-                ChangeGroup::Changes,
-            ] {
-                groups.extend(self.render_group(repository, group, list_focused, cx));
-            }
-        }
+        // One child per row, so that a row's index scrolls it into view.
+        let rows: Vec<AnyElement> = repository
+            .scm_rows()
+            .into_iter()
+            .map(|(row, changed)| match changed {
+                Some(changed) => self.render_file_row(repository, row, changed, list_focused, cx),
+                None => self.render_group_header(repository, row.group(), list_focused, cx),
+            })
+            .collect();
 
         v_flex()
+            .relative()
             .size_full()
             .bg(sidebar)
             .border_r_1()
             .border_color(sidebar_border)
             .child(title)
+            .when(repository.is_busy(), |this| this.child(progress_bar()))
             .child(message)
             .child(action_button)
             .child(
                 div()
                     .id("scm-groups")
                     .track_focus(&self.scm_list_focus)
+                    .on_key_down(cx.listener(Self::scm_key_down))
                     .flex_1()
                     .min_h_0()
                     .pt(px(6.))
                     .overflow_y_scroll()
-                    .children(groups),
+                    .track_scroll(&repository.scm_scroll)
+                    .children(rows),
             )
     }
 
@@ -423,7 +408,7 @@ impl Workbench {
                     )
                     .child(
                         menu_half("commit-menu", disabled, cx)
-                            .accessibility_label("提交操作")
+                            .accessibility_label("更多操作...")
                             .dropdown_menu(move |menu, _, _| {
                                 menu.action_context(focus.clone())
                                     .menu("提交", Box::new(Commit))
@@ -433,8 +418,8 @@ impl Workbench {
                                         !has_commits,
                                     )
                                     .separator()
-                                    .menu("提交并推送", Box::new(CommitAndPush))
-                                    .menu("提交并同步", Box::new(CommitAndSync))
+                                    .menu("提交和推送", Box::new(CommitAndPush))
+                                    .menu("提交和同步", Box::new(CommitAndSync))
                             }),
                     )
                     .into_any_element()
@@ -474,36 +459,40 @@ impl Workbench {
         }
     }
 
-    fn render_group(
+    /// A group's header: its name and count, and its actions on hover.
+    fn render_group_header(
         &self,
         repository: &Repository,
         group: ChangeGroup,
         list_focused: bool,
         cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
+    ) -> AnyElement {
         let files: Vec<ChangedFile> = repository.group_files(group).cloned().collect();
-        if files.is_empty() && group.hides_when_empty() {
-            return None;
-        }
-        let list_hover = cx.theme().list_hover;
+        let (list_active, list_hover) = list_colors(list_focused, cx);
         let collapsed = repository.collapsed_groups.contains(&group);
         let busy = repository.is_busy();
+        let row = Row::Group(group);
+        let selected = repository.scm_selection.is_selected(&row);
+        let focused = list_focused && repository.scm_selection.focus() == Some(&row);
         let header_id: SharedString = format!("scm-group-{}", group.key()).into();
         let actions = self
             .is_scm_row_hovered(&header_id)
             .then(|| self.group_actions(group, &files, busy, cx));
 
-        let header = h_flex()
+        h_flex()
             .id(header_id.clone())
             .test_support()
             .aria_label(group.title())
             .on_hover(self.scm_row_hover_listener(header_id, cx))
+            .relative()
             .h(px(ROW_HEIGHT))
             .pl(px(10.))
             .pr(px(8.))
             .gap(px(4.))
             .cursor_pointer()
-            .hover(move |style| style.bg(list_hover))
+            .when(selected, |this| this.bg(list_active))
+            .when(!selected, |this| this.hover(move |style| style.bg(list_hover)))
+            .when(focused, |this| this.child(focus_outline()))
             .child(
                 Icon::new(if collapsed {
                     Codicon::ChevronRight
@@ -529,20 +518,19 @@ impl Workbench {
                     .text_size(px(11.))
                     .child(files.len().to_string()),
             )
-            .on_click(cx.listener(move |this, _, _, cx| this.toggle_group(group, cx)));
-
-        let rows = (!collapsed).then(|| {
-            files
-                .iter()
-                .map(|changed| self.render_file_row(changed, busy, list_focused, cx))
-                .collect::<Vec<_>>()
-        });
-        Some(
-            v_flex()
-                .child(header)
-                .children(rows.into_iter().flatten())
-                .into_any_element(),
-        )
+            .on_click(cx.listener(move |this, _, window, cx| {
+                window.focus(&this.scm_list_focus, cx);
+                if let Some(repository) = this.repository.as_mut() {
+                    repository.scm_selection.select(Row::Group(group));
+                }
+                this.toggle_group(group, cx)
+            }))
+            .on_mouse_down(MouseButton::Right, self.right_click_listener(Row::Group(group), cx))
+            .context_menu({
+                let this = cx.entity().downgrade();
+                move |menu, _, _| scm_actions::group_menu(menu, &this, group, busy)
+            })
+            .into_any_element()
     }
 
     fn is_scm_row_hovered(&self, row: &SharedString) -> bool {
@@ -614,39 +602,35 @@ impl Workbench {
                         .into_any_element(),
                 );
             }
-            ChangeGroup::Merge => actions.push(
-                row_button(id("stage-all"), Codicon::Add, "暂存所有更改", busy)
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        cx.stop_propagation();
-                        this.stage(all_paths.clone(), window, cx)
-                    }))
-                    .into_any_element(),
-            ),
+            ChangeGroup::Merge => {
+                let files = files.to_vec();
+                actions.push(
+                    row_button(id("stage-all"), Codicon::Add, "暂存所有更改", busy)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.stage_changes(files.clone(), window, cx)
+                        }))
+                        .into_any_element(),
+                )
+            }
         }
         actions
     }
 
     fn render_file_row(
         &self,
+        repository: &Repository,
+        row: Row,
         changed: &ChangedFile,
-        busy: bool,
         list_focused: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let (list_active, list_hover, muted) = {
-            let theme = cx.theme();
-            let list_active = if list_focused {
-                colors::list_focused_selection()
-            } else {
-                theme.list_active
-            };
-            (list_active, theme.list_hover, theme.muted_foreground)
-        };
+        let (list_active, list_hover) = list_colors(list_focused, cx);
+        let muted = cx.theme().muted_foreground;
         let group = changed.group;
         let path = changed.file.path().clone();
-        let selected = self
-            .active_diff()
-            .is_some_and(|active| active.group == group && active.file.path() == &path);
+        let selected = repository.scm_selection.is_selected(&row);
+        let focused = repository.scm_selection.focus() == Some(&row);
         let (directory, name) = match path.rsplit_once('/') {
             Some((directory, name)) => (directory.to_owned(), name.to_owned()),
             None => (String::new(), path.to_string()),
@@ -658,11 +642,14 @@ impl Workbench {
             .filter(|original| original.as_str() != path.as_str())
             .map(|original| SharedString::from(format!("{original} → {path}")));
         // VS Code shows a row's actions while the pointer is over it or it
-        // is the focused row, and leaves them out of the layout otherwise,
-        // so a narrow side bar gives their room to the label.
-        let actions = (selected || self.is_scm_row_hovered(&row_id))
-            .then(|| self.file_actions(changed, busy, cx));
-        let open_path = path.clone();
+        // is selected or focused, and leaves them out of the layout
+        // otherwise, so a narrow side bar gives their room to the label.
+        let actions = (selected || focused || self.is_scm_row_hovered(&row_id))
+            .then(|| self.file_actions(&row, changed, cx));
+        let opened = changed.clone();
+        let menu_row = row.clone();
+        let letter = changed.letter;
+        let busy = repository.is_busy();
 
         h_flex()
             .id(row_id.clone())
@@ -676,17 +663,7 @@ impl Workbench {
             .gap(px(6.))
             .cursor_pointer()
             .when(selected, |this| this.bg(list_active))
-            // `list.focusOutline`, drawn inside the row as VS Code's
-            // `outline-offset: -1px` does, so it shifts nothing.
-            .when(selected && list_focused, |this| {
-                this.child(
-                    div()
-                        .absolute()
-                        .inset_0()
-                        .border_1()
-                        .border_color(colors::list_focus_outline()),
-                )
-            })
+            .when(focused && list_focused, |this| this.child(focus_outline()))
             .when(!selected, |this| {
                 this.hover(move |style| style.bg(list_hover))
             })
@@ -699,7 +676,17 @@ impl Workbench {
                     .min_w_0()
                     .overflow_hidden()
                     .gap(px(6.))
-                    .child(div().flex_none().max_w_full().truncate().child(name))
+                    .child(
+                        div()
+                            .flex_none()
+                            .max_w_full()
+                            .truncate()
+                            // VS Code strikes a deleted file through.
+                            .when(changed.letter == StatusLetter::Deleted, |this| {
+                                this.line_through()
+                            })
+                            .child(name),
+                    )
                     .child(
                         div()
                             .min_w_0()
@@ -721,31 +708,124 @@ impl Workbench {
             .when_some(rename, |this, rename| {
                 this.tooltip(move |window, cx| Tooltip::new(rename.clone()).build(window, cx))
             })
-            // A click opens a preview tab, a double click one for good.
+            // A click selects the row and opens a preview tab, a double click
+            // one for good; ⌘ and ⇧ only change the selection, as in VS Code.
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                 window.focus(&this.scm_list_focus, cx);
-                let key = TabKey::Diff {
-                    group,
-                    path: open_path.clone(),
+                let modifiers = event.modifiers();
+                let Some(repository) = this.repository.as_mut() else {
+                    return;
                 };
-                this.open_tab(key, event.click_count() < 2, window, cx)
+                if modifiers.platform {
+                    repository.scm_selection.toggle(row.clone());
+                } else if modifiers.shift {
+                    let rows = repository.scm_row_keys();
+                    repository.scm_selection.extend(row.clone(), &rows);
+                } else {
+                    repository.scm_selection.select(row.clone());
+                    this.open_change(&opened, event.click_count() < 2, window, cx);
+                }
+                cx.notify();
             }))
+            .on_mouse_down(MouseButton::Right, self.right_click_listener(menu_row.clone(), cx))
+            .context_menu({
+                let this = cx.entity().downgrade();
+                move |menu, _, _| scm_actions::file_menu(menu, &this, &menu_row, letter, busy)
+            })
             .into_any_element()
+    }
+
+    /// A right click on a row outside the selection selects it alone first,
+    /// so that the menu acts on it, as in VS Code.
+    fn right_click_listener(
+        &self,
+        row: Row,
+        cx: &mut Context<Self>,
+    ) -> impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static {
+        cx.listener(move |this, _: &MouseDownEvent, window, cx| {
+            window.focus(&this.scm_list_focus, cx);
+            if let Some(repository) = this.repository.as_mut()
+                && !repository.scm_selection.is_selected(&row)
+            {
+                repository.scm_selection.select(row.clone());
+                cx.notify();
+            }
+        })
+    }
+
+    /// What a row's button acts on: the selected files of its group when it
+    /// is selected, itself otherwise.
+    pub(super) fn scm_targets(&self, clicked: &Row) -> Vec<ChangedFile> {
+        let Some(repository) = self.repository.as_ref() else {
+            return Vec::new();
+        };
+        let rows = repository.scm_row_keys();
+        repository
+            .scm_selection
+            .targets(clicked, &rows)
+            .iter()
+            .filter_map(|row| match row {
+                Row::File(group, path) => repository.file(*group, path).cloned(),
+                Row::Group(_) => None,
+            })
+            .collect()
+    }
+
+    /// The changes list's keys while it has focus, as VS Code's tree takes
+    /// them: ↑↓ move, ⇧↑↓ extend, Enter opens, ← goes up to the group and
+    /// folds it, → unfolds it, ⌘A selects every file.
+    fn scm_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(repository) = self.repository.as_mut() else {
+            return;
+        };
+        let rows = repository.scm_row_keys();
+        let keystroke = &event.keystroke;
+        let modifiers = keystroke.modifiers;
+        let focus = repository.scm_selection.focus().cloned();
+        match (keystroke.key.as_str(), focus) {
+            ("down" | "up", _) if !modifiers.platform => {
+                let step = if keystroke.key == "down" { 1 } else { -1 };
+                if let Some(row) = repository.scm_selection.step(step, modifiers.shift, &rows) {
+                    repository.scroll_to_row(&row);
+                }
+            }
+            ("a", _) if modifiers.platform => repository.scm_selection.select_all(&rows),
+            ("enter", Some(Row::File(group, path))) => {
+                let Some(changed) = repository.file(group, &path).cloned() else {
+                    return;
+                };
+                self.open_change(&changed, true, window, cx);
+            }
+            ("enter", Some(Row::Group(group))) => self.toggle_group(group, cx),
+            ("left", Some(Row::File(group, _))) => {
+                let row = Row::Group(group);
+                repository.scm_selection.select(row.clone());
+                repository.scroll_to_row(&row);
+            }
+            ("left", Some(Row::Group(group))) if !repository.collapsed_groups.contains(&group) => {
+                self.toggle_group(group, cx)
+            }
+            ("right", Some(Row::Group(group))) if repository.collapsed_groups.contains(&group) => {
+                self.toggle_group(group, cx)
+            }
+            _ => return,
+        }
+        cx.stop_propagation();
+        cx.notify();
     }
 
     /// The buttons a file row shows on hover, by group as in VS Code.
     fn file_actions(
         &self,
+        row: &Row,
         changed: &ChangedFile,
-        busy: bool,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         let key = format!("{}-{}", changed.group.key(), changed.file.path());
         let id = |name: &str| SharedString::from(format!("{name}-{key}"));
-        let paths = paths_of(changed);
         let mut actions = Vec::new();
         if changed.letter != StatusLetter::Deleted {
-            let path = changed.file.path().clone();
+            let row = row.clone();
             actions.push(
                 row_button(
                     id("open"),
@@ -755,49 +835,193 @@ impl Workbench {
                 )
                 .on_click(cx.listener(move |this, _, window, cx| {
                     cx.stop_propagation();
-                    this.open_changed_file(&path, window, cx)
+                    for target in this.scm_targets(&row) {
+                        if target.letter != StatusLetter::Deleted {
+                            this.open_changed_file(target.file.path(), window, cx)
+                        }
+                    }
                 }))
                 .into_any_element(),
             );
         }
         match changed.group {
-            ChangeGroup::Staged => actions.push(
-                row_button(id("unstage"), Codicon::Remove, "取消暂存更改", busy)
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        cx.stop_propagation();
-                        this.unstage(vec![paths.clone()], window, cx)
-                    }))
-                    .into_any_element(),
-            ),
+            ChangeGroup::Staged => actions.push(self.target_button(
+                id("unstage"),
+                Codicon::Remove,
+                "取消暂存更改",
+                row,
+                |this, targets, window, cx| {
+                    this.unstage(targets.iter().map(paths_of).collect(), window, cx)
+                },
+                cx,
+            )),
             ChangeGroup::Changes => {
-                let file = changed.clone();
-                actions.push(
-                    row_button(id("discard"), Codicon::Discard, "放弃更改", busy)
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            cx.stop_propagation();
-                            this.discard(vec![file.clone()], window, cx)
-                        }))
-                        .into_any_element(),
-                );
-                actions.push(
-                    row_button(id("stage"), Codicon::Add, "暂存更改", busy)
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            cx.stop_propagation();
-                            this.stage(vec![paths.clone()], window, cx)
-                        }))
-                        .into_any_element(),
-                );
+                actions.push(self.target_button(
+                    id("discard"),
+                    Codicon::Discard,
+                    "放弃更改",
+                    row,
+                    |this, targets, window, cx| this.discard(targets, window, cx),
+                    cx,
+                ));
+                actions.push(self.target_button(
+                    id("stage"),
+                    Codicon::Add,
+                    "暂存更改",
+                    row,
+                    |this, targets, window, cx| this.stage_changes(targets, window, cx),
+                    cx,
+                ));
             }
-            ChangeGroup::Merge => actions.push(
-                row_button(id("stage"), Codicon::Add, "暂存更改", busy)
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        cx.stop_propagation();
-                        this.stage(vec![paths.clone()], window, cx)
-                    }))
-                    .into_any_element(),
-            ),
+            ChangeGroup::Merge => actions.push(self.target_button(
+                id("stage"),
+                Codicon::Add,
+                "暂存更改",
+                row,
+                |this, targets, window, cx| this.stage_changes(targets, window, cx),
+                cx,
+            )),
         }
         actions
+    }
+
+    /// A row's button acting on [`Self::scm_targets`] when clicked; off
+    /// while another change runs.
+    fn target_button(
+        &self,
+        id: SharedString,
+        icon: Codicon,
+        tooltip: &'static str,
+        row: &Row,
+        act: fn(&mut Workbench, Vec<ChangedFile>, &mut Window, &mut Context<Workbench>),
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let busy = self.repository.as_ref().is_some_and(Repository::is_busy);
+        let row = row.clone();
+        row_button(id, icon, tooltip, busy)
+            .on_click(cx.listener(move |this, _, window, cx| {
+                cx.stop_propagation();
+                let targets = this.scm_targets(&row);
+                act(this, targets, window, cx)
+            }))
+            .into_any_element()
+    }
+}
+
+/// VS Code's infinite `.monaco-progress-container` under the view's title:
+/// 2 pixels tall, a bit 2% wide crossing it every 4 seconds, stretched to
+/// three times its width halfway (its `@keyframes progress`). Laid over the
+/// view, so it moves nothing.
+fn progress_bar() -> impl IntoElement {
+    div()
+        .id("scm-progress")
+        .test_support()
+        .absolute()
+        .top(px(35.))
+        .left_0()
+        .w_full()
+        .h(px(2.))
+        .overflow_hidden()
+        .child(
+            div()
+                .absolute()
+                .top_0()
+                .h_full()
+                .bg(colors::progress_bar())
+                .with_animation(
+                    "scm-progress-bit",
+                    Animation::new(std::time::Duration::from_secs(4)).repeat(),
+                    |bit, delta| {
+                        let (left, width) = progress_bit(delta);
+                        bit.left(relative(left)).w(relative(width))
+                    },
+                ),
+        )
+}
+
+/// Where the bit is at `delta` of the animation, as fractions of the bar:
+/// `translate(0) scaleX(1)` → `translate(2500%) scaleX(3)` →
+/// `translate(4900%) scaleX(1)`, the translation in bit widths and the
+/// scaling about the bit's center.
+fn progress_bit(delta: f32) -> (f32, f32) {
+    const WIDTH: f32 = 0.02;
+    let (translate, scale) = if delta < 0.5 {
+        let t = delta / 0.5;
+        (25. * t, 1. + 2. * t)
+    } else {
+        let t = (delta - 0.5) / 0.5;
+        (25. + 24. * t, 3. - 2. * t)
+    };
+    let width = WIDTH * scale;
+    (WIDTH * translate + (WIDTH - width) / 2., width)
+}
+
+/// The selected row's background, `list.activeSelectionBackground` while
+/// the list has focus, and the hovered row's.
+fn list_colors(list_focused: bool, cx: &App) -> (Hsla, Hsla) {
+    let theme = cx.theme();
+    let active = if list_focused {
+        colors::list_focused_selection()
+    } else {
+        theme.list_active
+    };
+    (active, theme.list_hover)
+}
+
+/// `list.focusOutline` around the focused row, drawn inside it as VS Code's
+/// `outline-offset: -1px` does, so it shifts nothing.
+fn focus_outline() -> Div {
+    div()
+        .absolute()
+        .inset_0()
+        .border_1()
+        .border_color(colors::list_focus_outline())
+}
+
+impl Repository {
+    /// The list's rows in order, each file with its change: the groups git
+    /// reported (none before its first answer, when 「更改 0」 would claim a
+    /// clean tree), their files unless folded.
+    pub(super) fn scm_rows(&self) -> Vec<(Row, Option<&ChangedFile>)> {
+        let mut rows = Vec::new();
+        if self.snapshot.is_none() {
+            return rows;
+        }
+        for group in [ChangeGroup::Merge, ChangeGroup::Staged, ChangeGroup::Changes] {
+            let mut files = self.group_files(group).peekable();
+            if files.peek().is_none() && group.hides_when_empty() {
+                continue;
+            }
+            rows.push((Row::Group(group), None));
+            if !self.collapsed_groups.contains(&group) {
+                rows.extend(files.map(|changed| {
+                    (Row::File(group, changed.file.path().clone()), Some(changed))
+                }));
+            }
+        }
+        rows
+    }
+
+    pub(super) fn scm_row_keys(&self) -> Vec<Row> {
+        self.scm_rows().into_iter().map(|(row, _)| row).collect()
+    }
+
+    pub(super) fn scroll_to_row(&self, row: &Row) {
+        if let Some(ix) = self.scm_row_keys().iter().position(|shown| shown == row) {
+            self.scm_scroll.scroll_to_item(ix);
+        }
+    }
+
+    /// VS Code's `scm.autoReveal`: selects the row of the file `active`
+    /// shows, unfolding its group, and scrolls to it.
+    pub(super) fn reveal_row_of(&mut self, active: &TabKey) {
+        let Some((group, path)) = row_of(active, self.files(), &self.root) else {
+            return;
+        };
+        self.collapsed_groups.retain(|collapsed| *collapsed != group);
+        let row = Row::File(group, path);
+        self.scm_selection.select(row.clone());
+        self.scroll_to_row(&row);
     }
 }
 
@@ -901,4 +1125,22 @@ fn text_button(
                 .child(icon)
                 .child(div().min_w_0().truncate().text_size(px(12.)).child(label)),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use core::prelude::v1::test;
+
+    use super::progress_bit;
+
+    #[test]
+    fn the_progress_bit_crosses_as_vs_code_animates_it() {
+        let close = |(left, width): (f32, f32), expected: (f32, f32)| {
+            (left - expected.0).abs() < 1e-5 && (width - expected.1).abs() < 1e-5
+        };
+        assert!(close(progress_bit(0.), (0., 0.02)));
+        // Halfway, 25 widths along and three times as wide about its center.
+        assert!(close(progress_bit(0.5), (0.48, 0.06)));
+        assert!(close(progress_bit(1.), (0.98, 0.02)));
+    }
 }

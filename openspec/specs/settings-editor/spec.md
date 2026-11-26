@@ -42,7 +42,7 @@
   - 左侧是目录，默认宽 200 像素；右侧是设置列表。编辑区宽度小于 700 像素时，SHALL 隐藏目录。
   - 目录项：「工作台」下有「外观」，「扩展」下有「Git」。当前分类以粗体显示。
   - 点击目录项 SHALL 把列表滚动到该分类；滚动列表时，目录 SHALL 高亮当前可见的分类。
-- **标签栏右侧**：设置标签为当前标签时，标签栏右侧 SHALL 显示「打开设置(JSON)」按钮（VS Code 的 `go-to-file` codicon），点击后在编辑器中打开 `settings.json`，规则见 `file-editor` 的「多标签」。文件不存在时，SHALL 先以内容 `{` 换行 `}` 创建该文件再打开（VS Code 的 `createIfNotExists`），空对象不改变任何设置。
+- **标签栏右侧**：设置标签为当前标签时，标签栏右侧 SHALL 显示「打开设置 (json)」按钮（VS Code 的 `go-to-file` codicon），点击后在编辑器中打开 `settings.json`，规则见 `file-editor` 的「多标签」。文件不存在时，SHALL 先以内容 `{` 换行 `}` 创建该文件再打开（VS Code 的 `createIfNotExists`），空对象不改变任何设置。
 
 #### Scenario: 目录跳转
 
@@ -56,7 +56,7 @@
 
 #### Scenario: 打开 JSON
 
-- **WHEN** 用户点击标签栏右侧的「打开设置(JSON)」
+- **WHEN** 用户点击标签栏右侧的「打开设置 (json)」
 - **THEN** 新增 `settings.json` 文件标签并成为当前标签，可编辑并用 ⌘S 保存
 
 ### Requirement: 设置项的显示
@@ -72,7 +72,7 @@
 
 | 分类 | 标题 | 说明 | 控件 |
 |---|---|---|---|
-| 工作台 > 外观 | Activity Bar: Location | 控制活动栏相对于主侧边栏的位置。 | 下拉框：`default`（在主侧边栏的侧边显示活动栏。）、`top`（在主侧边栏的顶部显示活动栏。）、`bottom`（在主侧边栏的底部显示活动栏。）、`hidden`（隐藏活动栏。） |
+| 工作台 > 外观 | Activity Bar: Location | 控制活动栏相对于主边栏和辅助侧栏的位置。 | 下拉框：`default`（在主侧栏的一侧和辅助侧栏的顶部显示活动栏。）、`top`（在主边栏和辅助边栏上方显示活动栏。）、`bottom`（在主侧栏和辅助侧栏的底部显示活动栏。）、`hidden`（在主边栏和辅助边栏中隐藏活动栏。） |
 | 扩展 > Git | Git › Blame › Editor Decoration: Disable Hover | 控制是否禁用追溯信息编辑器修饰悬停。 | 复选框 |
 | 扩展 > Git | Git › Blame › Editor Decoration: Enabled | 控制是否使用编辑器修饰在编辑器中显示追溯信息。 | 复选框 |
 | 扩展 > Git | Git › Blame › Editor Decoration: Template | 追溯信息编辑器修饰的模板。支持的变量:（变量列表见下） | 输入框 |

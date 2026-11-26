@@ -9,6 +9,7 @@ use gpui_kit::*;
 
 use super::{
     Operation, Workbench,
+    confirm::ask,
     quick_input::{self, InputOptions, PickGroup, PickItem, PickList, Validation},
     relative_time::{now, relative_time},
     report_failure,
@@ -52,7 +53,7 @@ const STASH_AND_CHECKOUT: usize = 0;
 const MIGRATE_CHANGES: usize = 1;
 const FORCE_CHECKOUT: usize = 2;
 
-const CONFLICT_MESSAGE: &str = "存在合并冲突。请在提交之前解决这些冲突。";
+const CONFLICT_MESSAGE: &str = "存在合并冲突。请先解决这些问题，然后再提交更改。";
 
 impl Workbench {
     /// What a branch flow starts from, or `None` while a change is running.
@@ -292,7 +293,7 @@ fn checkout_list(references: &[Reference], now: i64, detached: bool) -> PickList
                 CheckoutChoice::CreateBranchFrom,
             ),
             (
-                PickItem::new("签出已分离…").icon(Icon::new(Codicon::DebugDisconnect)),
+                PickItem::new("签出已分离...").icon(Icon::new(Codicon::DebugDisconnect)),
                 CheckoutChoice::Detached,
             ),
         ]
@@ -576,7 +577,7 @@ async fn delete_branch_flow(
         finish(this, cx, Operation::DeleteBranch, result);
         return Some(());
     };
-    let answer = ask(
+    ask(
         this,
         cx,
         PromptLevel::Warning,
@@ -585,9 +586,6 @@ async fn delete_branch_flow(
         &["删除分支", "取消"],
     )
     .await?;
-    if answer != 0 {
-        return None;
-    }
     let result = run(this, cx, Operation::DeleteBranch, move |root| {
         git::delete_branch(root, &name, true)
     })
@@ -808,23 +806,6 @@ fn notify(this: &WeakEntity<Workbench>, cx: &mut AsyncWindowContext, note: Notif
     if let Err(error) = this.update_in(cx, |_, window, cx| window.push_notification(note, cx)) {
         log::warn!("view released before notifying: {error:#}");
     }
-}
-
-/// Asks with a native dialog and returns the chosen button's index.
-async fn ask(
-    this: &WeakEntity<Workbench>,
-    cx: &mut AsyncWindowContext,
-    level: PromptLevel,
-    message: &str,
-    detail: Option<&str>,
-    answers: &[&str],
-) -> Option<usize> {
-    let answer = this
-        .update_in(cx, |_, window, cx| {
-            window.prompt(level, message, detail, answers, cx)
-        })
-        .ok()?;
-    answer.await.ok()
 }
 
 #[cfg(test)]

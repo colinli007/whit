@@ -5,6 +5,7 @@
 //! Zed's `Pane` (`crates/workspace/src/pane.rs`: `items`, `preview_item_id`,
 //! `activation_history`) has the same parts; this is a rewrite for the kinds
 //! of tab Whit has, keyed by what they show.
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -24,11 +25,32 @@ pub(crate) enum TabKey {
         group: ChangeGroup,
         path: SharedString,
     },
+    /// A file of the open repository as stored in HEAD or the index,
+    /// read-only, as VS Code opens a `git:` URI; the path is relative to the
+    /// root.
+    Revision { path: SharedString, rev: Rev },
     /// One commit's changes against its first parent, read-only, by its
     /// full hash; one per commit.
     Commit { hash: SharedString },
     /// The settings page; one in the window.
     Settings,
+}
+
+/// Which stored version a revision tab shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Rev {
+    Head,
+    Index,
+}
+
+impl Rev {
+    /// The object name git reads it by: `HEAD:<path>` or `:<path>`.
+    pub(crate) fn object(self, path: &str) -> String {
+        match self {
+            Rev::Head => format!("HEAD:{path}"),
+            Rev::Index => format!(":{path}"),
+        }
+    }
 }
 
 /// How a file's path shows in its tab, its tooltip and the breadcrumbs:
@@ -63,6 +85,9 @@ pub(crate) struct EditorGroup {
     preview: Option<TabKey>,
     /// Least recently active first; the last one is the active tab.
     used: Vec<TabKey>,
+    /// The words after a tab's name, given when it opened: VS Code's
+    /// `label` of `vscode.open`, which an editor open already keeps.
+    suffixes: HashMap<TabKey, &'static str>,
 }
 
 /// The tab an open displaced.
@@ -87,6 +112,27 @@ impl EditorGroup {
         self.preview.as_ref() == Some(key)
     }
 
+    /// What follows the tab's name in parentheses, such as 「未跟踪」.
+    pub(crate) fn suffix(&self, key: &TabKey) -> Option<&'static str> {
+        self.suffixes.get(key).copied()
+    }
+
+    /// [`Self::open`], naming a new tab with `suffix` after its name. A tab
+    /// open already keeps its title, as VS Code activates it unchanged.
+    pub(crate) fn open_with_suffix(
+        &mut self,
+        key: TabKey,
+        preview: bool,
+        suffix: Option<&'static str>,
+    ) -> Opened {
+        if let Some(suffix) = suffix
+            && !self.tabs.contains(&key)
+        {
+            self.suffixes.insert(key.clone(), suffix);
+        }
+        self.open(key, preview)
+    }
+
     /// Opens `key` and makes it active. A tab that is open already is reused;
     /// opened as a preview, a new tab replaces the current preview tab in
     /// place, otherwise it goes right of the active tab. Opening a preview
@@ -104,6 +150,7 @@ impl EditorGroup {
                 let ix = self.position(&previous).expect("the preview tab is open");
                 self.tabs[ix] = key.clone();
                 self.used.retain(|used| used != &previous);
+                self.suffixes.remove(&previous);
                 Some(previous)
             }
             previous => {
@@ -142,6 +189,7 @@ impl EditorGroup {
     pub(crate) fn close(&mut self, key: &TabKey) {
         self.tabs.retain(|tab| tab != key);
         self.used.retain(|used| used != key);
+        self.suffixes.remove(key);
         self.pin(key);
     }
 
@@ -175,6 +223,7 @@ mod tests {
             .map(|tab| match tab {
                 TabKey::File(path) => display_path(path, Some(Path::new("/repo")), None),
                 TabKey::Diff { path, .. } => format!("{path} (diff)"),
+                TabKey::Revision { path, .. } => format!("{path} (revision)"),
                 TabKey::Commit { hash } => format!("{hash} (commit)"),
                 TabKey::Settings => "settings".to_owned(),
             })
@@ -270,6 +319,30 @@ mod tests {
         // The closed preview is gone: the next preview is a new tab.
         group.open(file("b.rs"), true);
         assert_eq!(names(&group), ["b.rs"]);
+    }
+
+    #[test]
+    fn a_suffix_is_given_when_the_tab_opens() {
+        let mut group = EditorGroup::default();
+        group.open_with_suffix(file("new.rs"), false, Some("未跟踪"));
+        assert_eq!(group.suffix(&file("new.rs")), Some("未跟踪"));
+        // Opened again from elsewhere, the open tab keeps its title.
+        group.open_with_suffix(file("new.rs"), false, None);
+        group.open_with_suffix(file("new.rs"), false, Some("工作树"));
+        assert_eq!(group.suffix(&file("new.rs")), Some("未跟踪"));
+        // Closed, it is gone with the tab: the next open names it afresh.
+        group.close(&file("new.rs"));
+        assert_eq!(group.suffix(&file("new.rs")), None);
+        group.open(file("new.rs"), false);
+        assert_eq!(group.suffix(&file("new.rs")), None);
+    }
+
+    #[test]
+    fn a_replaced_preview_takes_its_suffix_along() {
+        let mut group = EditorGroup::default();
+        group.open_with_suffix(file("new.rs"), true, Some("未跟踪"));
+        group.open(file("b.rs"), true);
+        assert_eq!(group.suffix(&file("new.rs")), None);
     }
 
     #[test]

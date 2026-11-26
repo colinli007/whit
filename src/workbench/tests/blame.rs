@@ -118,7 +118,7 @@ async fn each_line_shows_the_commit_that_last_changed_it(cx: &mut TestAppContext
 
     harness.move_to(1, cx);
     assert_eq!(hash(harness.primary(cx)), Some(second.clone()));
-    assert_eq!(harness.line_end(1, cx).as_deref(), Some("second, Test (刚刚)"));
+    assert_eq!(harness.line_end(1, cx).as_deref(), Some("second, Test (现在)"));
     harness.move_to(2, cx);
     assert_eq!(hash(harness.primary(cx)), Some(first));
     assert_eq!(harness.line_end(1, cx), None, "only the cursor's line");
@@ -225,8 +225,8 @@ async fn every_cursor_line_shows_and_the_status_bar_takes_the_main_one(cx: &mut 
         })
     });
     cx.run_until_parked();
-    assert_eq!(harness.line_end(1, cx).as_deref(), Some("second, Test (刚刚)"));
-    assert_eq!(harness.line_end(3, cx).as_deref(), Some("second, Test (刚刚)"));
+    assert_eq!(harness.line_end(1, cx).as_deref(), Some("second, Test (现在)"));
+    assert_eq!(harness.line_end(3, cx).as_deref(), Some("second, Test (现在)"));
     assert_eq!(harness.line_end(2, cx), None);
     let main_row = cx.read(|cx| {
         let editor = editor.read(cx);
@@ -304,7 +304,7 @@ async fn the_line_end_follows_its_settings(cx: &mut TestAppContext) {
         r#"{ "git.blame.editorDecoration.template": "${authorName} [${authorDateAgo}] • ${subject}" }"#,
         cx,
     );
-    assert_eq!(harness.line_end(1, cx).as_deref(), Some("Test [刚刚] • second"));
+    assert_eq!(harness.line_end(1, cx).as_deref(), Some("Test [现在] • second"));
 
     harness.write_settings(r#"{ "git.blame.editorDecoration.enabled": false }"#, cx);
     assert_eq!(harness.line_end(1, cx), None);
@@ -354,7 +354,7 @@ async fn co_authored(cx: &mut TestAppContext) -> (TempDir, Harness, String) {
 #[gpui_kit::test]
 async fn the_status_bar_shows_the_main_cursor_s_blame(cx: &mut TestAppContext) {
     let (_repository, harness, hash) = co_authored(cx).await;
-    assert_eq!(harness.label("status-blame", cx).as_deref(), Some("Test (刚刚)"));
+    assert_eq!(harness.label("status-blame", cx).as_deref(), Some("Test (现在)"));
     let (blame, cursor) = harness.update(cx, |window, cx| {
         window.render_frame(cx);
         (window.find("status-blame").bounds(), window.find("status-cursor").bounds())
@@ -405,7 +405,7 @@ async fn the_hover_shows_the_commit_and_its_links(cx: &mut TestAppContext) {
         Some("已更改 2 个文件, 2 行插入(+), 2 行删除(-)")
     );
     let author = harness.label("blame-hover-author", cx).expect("author");
-    assert!(author.starts_with("Test, 刚刚 ("), "{author}");
+    assert!(author.starts_with("Test, 现在 ("), "{author}");
     assert_eq!(
         harness.label(("blame-hover-co-author", 0usize), cx).as_deref(),
         Some("Li Fei (共同创作者)")

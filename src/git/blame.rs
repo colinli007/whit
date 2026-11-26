@@ -5,15 +5,9 @@
 //! (`extensions/git`, `blame2` and `_updateTextEditorBlameInformation`).
 //! Parsing `--incremental` output follows Zed's `crates/git/src/blame.rs`;
 //! this is a rewrite.
-use std::{
-    collections::HashMap,
-    io::Write,
-    path::Path,
-    process::Stdio,
-    sync::Arc,
-};
+use std::{collections::HashMap, path::Path, sync::Arc};
 
-use super::{GitError, finish, git_command, spawn_failed};
+use super::{GitError, git_command};
 
 /// A commit as blame reports it: enough for the line-end text and the status
 /// bar without another git call.
@@ -148,52 +142,11 @@ pub struct Revisions {
 
 /// Reads both versions with one `git cat-file --batch`.
 pub fn revisions(root: &Path, commit: &str, path: &str) -> Result<Revisions, GitError> {
-    let mut command = git_command(root);
-    command
-        .args(["cat-file", "--batch"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = command.spawn().map_err(spawn_failed)?;
-    let request = format!("{commit}:{path}\n:{path}\n");
-    child
-        .stdin
-        .take()
-        .expect("piped stdin")
-        .write_all(request.as_bytes())
-        .map_err(GitError::Io)?;
-    let output = child.wait_with_output().map_err(GitError::Io)?;
-    let output = finish(&command, output, &[0])?;
-    let mut objects = parse_batch(&output).into_iter();
-    Ok(Revisions {
-        head: objects.next().flatten(),
-        index: objects.next().flatten(),
-    })
-}
-
-/// Splits `cat-file --batch` output into its objects: `<oid> <type> <size>`,
-/// the content and a newline, or `<name> missing`.
-fn parse_batch(output: &[u8]) -> Vec<Option<Vec<u8>>> {
-    let mut objects = Vec::new();
-    let mut rest = output;
-    while let Some(end) = rest.iter().position(|&byte| byte == b'\n') {
-        let header = String::from_utf8_lossy(&rest[..end]);
-        rest = &rest[end + 1..];
-        // A missing object's header ends in `missing`, which is no size.
-        let size = header
-            .rsplit(' ')
-            .next()
-            .and_then(|size| size.parse::<usize>().ok());
-        match size {
-            Some(size) if size <= rest.len() => {
-                objects.push(Some(rest[..size].to_vec()));
-                // The content is followed by a newline of its own.
-                rest = rest.get(size + 1..).unwrap_or_default();
-            }
-            _ => objects.push(None),
-        }
-    }
-    objects
+    let names = [format!("{commit}:{path}"), format!(":{path}")];
+    let [head, index]: [Option<Vec<u8>>; 2] = super::objects(root, &names)?
+        .try_into()
+        .expect("one object per name");
+    Ok(Revisions { head, index })
 }
 
 #[cfg(test)]
@@ -280,14 +233,5 @@ mod tests {
         let only_index = revisions(path, &head(path), "new.txt").expect("revisions");
         assert_eq!(only_index.head, None);
         assert_eq!(only_index.index.as_deref(), Some(&b"new\n"[..]));
-    }
-
-    #[test]
-    fn empty_and_binary_contents_keep_their_bytes() {
-        let output = b"aaa blob 0\n\nbbb blob 3\na\0b\nc:x missing\n";
-        assert_eq!(
-            parse_batch(output),
-            [Some(Vec::new()), Some(b"a\0b".to_vec()), None]
-        );
     }
 }

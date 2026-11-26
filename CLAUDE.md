@@ -12,7 +12,7 @@ Whit 是仿 VS Code 1.117「源代码管理」的 macOS git 客户端（查看�
   - 样式：`/Applications/Visual Studio Code.app/Contents/Resources/app/out/vs/workbench/workbench.desktop.main.css`；命令、菜单、图标注册：同目录的 `workbench.desktop.main.js`；内置扩展（如 git）：`extensions/<名字>/package.json`。
   - 图标用 VS Code 的 codicons：先查出 VS Code 在这个位置用的 codicon 名（如 `git.openFile` → `go-to-file`），把 `@vscode/codicons` 包里的 SVG 原样放进 `assets/codicons/icons`，再在 `src/codicons.rs` 的 `Codicon` 枚举里加一项。组件库内部按名字画的 Lucide 图标（菜单勾选、通知、diff 折叠条等），由 `codicons.rs` 的 `COMPONENT_ICONS` 在加载时换成对应的 codicon，组件新用到一个图标就在表里补一行。代码里不要再直接用 Lucide。action 栏图标用 `icon.foreground`（#C5C5C5），禁用时透明度 0.6，都已经收在 `scm_panel.rs` 的 `icon_button` 里。
   - 颜色取 Monokai Dimmed 主题的值；主题没设的，用 VS Code 暗色默认值（放在 `src/theme.rs` 的 `colors`）。
-  - 界面文字用简体中文，与装了中文语言包的 VS Code 一致。
+  - 界面文字与 VS Code 1.117 装上中文语言包 1.110.2026050117（能装在 1.117 上的最新版）后显示的逐字相同，包括标点、空格和 `...`；语言包没有译文的、VS Code 源码里写死的英文照样用英文，译文的怪写法也照抄。每条界面字面量都要在 `scripts/vscode_strings.json` 登记它在 VS Code 里的来源（本体按模块和键，git 扩展按命令键或 `l10n.t` 的英文原文），VS Code 没有对应的登记为 Whit 自有并写明原因；改了文字就跑 `python3 scripts/vscode_strings.py`，它会列出未登记、不一致、已失效的条目。
 - **代码实现，尤其是性能相关的部分，参考 Zed**：渲染与重绘、虚拟列表、文件监听、git 调用、增量更新、后台任务等。参考时注明 Zed 的文件路径，只重写、不复制 GPL 许可的代码。
 - 两者冲突时：用户看到的效果和行为按 VS Code，背后怎么实现按 Zed。
 
@@ -25,6 +25,7 @@ cargo test --lib workbench::tests::tabs     # 只跑某一组界面测试；单�
 cargo test --features visual-tests --test visual   # 屏幕外截图测试，截图写到 target/visual-shots/
 cargo clippy -- -D warnings                 # 每组任务的检查点之一
 python3 scripts/file_icons.py               # VS Code 或 vscode-icons 升级后重新生成 assets/file-icons/
+python3 scripts/vscode_strings.py           # 核对界面文字与 VS Code 中文版逐字相同（首次运行下载语言包到 target/）
 ```
 
 - 编译需要 Xcode 的 Metal Toolchain（gpui 编译着色器）。
@@ -50,7 +51,7 @@ python3 scripts/file_icons.py               # VS Code 或 vscode-icons 升级后
 ## 测试里的坑
 
 - 界面测试在 `src/workbench/tests/`，用 `#[gpui_kit::test]`；模块里需要 `use core::prelude::v1::test;`，否则 `gpui_kit::*` 带进来的 `test` 宏会导致递归展开。git 仓库夹具在 `src/git/mod.rs` 的 `fixtures`。
-- 测试调度器是确定性的，任何其它 OS 线程（如真实文件监听线程）唤醒它都会 panic；单测里直接喂监听批次，真实监听放到截图测试里验证。
+- 测试调度器是确定性的，任何其它 OS 线程（如真实文件监听线程）唤醒它都会 panic；单测里直接喂监听批次，真实监听放到截图测试里验证。要 await 真实子进程或其它线程的测试（如走 `git::commit_in_editor` 的提交），先调用 `allow_parking()`（单测 `cx.executor()`，截图测试 `cx.background_executor`），只在这些测试里开。
 - `window.dispatch_action` 延迟到本次 update 结束才派发；`run_until_parked` 会等后台 git 进程结束，测「进行中」状态时不要 park。
 - 截图测试里计时器走模拟时钟，等提示/通知动画用 `Visual::wait`。
 - gpui-kit 的 rem 是 13px，组件预设尺寸都比 VS Code 小：按 VS Code 的 px 精确写，图标和文字包成一个子元素传给按钮（见 `scm_panel.rs` 的 `icon_button` / `text_button`）。`group_hover` 不能切换 display（会 panic），按悬停改布局用 `on_hover` 把状态记进视图。

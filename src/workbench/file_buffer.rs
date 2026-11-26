@@ -20,11 +20,15 @@ use gpui_kit::component::{
 };
 use gpui_kit::*;
 
+use super::image_preview::{PreviewImage, image_format};
+
 /// What the editor tab shows.
 pub(crate) enum Content {
     Loading,
     /// The text, in the editor.
     Text(TextFormat),
+    /// A file VS Code opens in its image preview, or why it cannot show.
+    Image(Result<PreviewImage, SharedString>),
     /// Binary or not UTF-8; VS Code shows a notice instead of the text.
     Unsupported,
     /// The file could not be read, with the system's reason.
@@ -67,6 +71,9 @@ pub(crate) struct FileBuffer {
     /// read; it shows only while the content is text.
     editor: Entity<EditorState>,
     content: Content,
+    /// The format to show the file in as an image, while it opens in the
+    /// image preview; an SVG reopened as text has none.
+    image: Option<ImageFormat>,
     /// The editor's version when the text last matched the file.
     saved_version: u64,
     /// The file's stamp when the text last matched it; a different stamp on
@@ -108,10 +115,15 @@ impl FileBuffer {
                     }
                 }),
             ];
+            // The texture goes with the buffer, as Zed's image viewer frees
+            // its image on release.
+            cx.on_release(|this, cx| this.release_image(cx)).detach();
+            let image = image_format(&abs_path.to_string_lossy());
             let mut buffer = Self {
                 abs_path,
                 editor,
                 content: Content::Loading,
+                image,
                 saved_version: 0,
                 synced: None,
                 deleted: false,
@@ -141,6 +153,38 @@ impl FileBuffer {
         self.deleted
     }
 
+    /// Whether the file can switch between the image preview and its source
+    /// text: an SVG, as VS Code's `imagePreview.reopenAsText` and
+    /// `reopenAsPreview` offer. Unsaved text stays in the editor.
+    pub(crate) fn can_reopen(&self, cx: &App) -> Option<Reopen> {
+        let svg = image_format(&self.abs_path.to_string_lossy()) == Some(ImageFormat::Svg);
+        if !svg || self.is_dirty(cx) {
+            return None;
+        }
+        Some(match self.image {
+            Some(_) => Reopen::AsText,
+            None => Reopen::AsPreview,
+        })
+    }
+
+    /// Shows the file the other way, read again from disk.
+    pub(crate) fn reopen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(reopen) = self.can_reopen(cx) else {
+            return;
+        };
+        self.image = match reopen {
+            Reopen::AsText => None,
+            Reopen::AsPreview => Some(ImageFormat::Svg),
+        };
+        self.load(window, cx);
+    }
+
+    fn release_image(&mut self, cx: &mut App) {
+        if let Content::Image(Ok(image)) = std::mem::replace(&mut self.content, Content::Loading) {
+            image.release(cx);
+        }
+    }
+
     pub(crate) fn is_dirty(&self, cx: &App) -> bool {
         self.editor()
             .is_some_and(|editor| editor.read(cx).version() != self.saved_version)
@@ -149,7 +193,8 @@ impl FileBuffer {
     /// Reads the whole file into the editor.
     fn load(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let abs_path = self.abs_path.clone();
-        let read = cx.background_spawn(async move { read_file(&abs_path) });
+        let image = self.image.map(|format| (format, cx.svg_renderer()));
+        let read = cx.background_spawn(async move { read_file(&abs_path, image) });
         self.load_task = cx.spawn_in(window, async move |this, cx| {
             let read = read.await;
             let applied = this.update_in(cx, |this, window, cx| this.show(read, window, cx));
@@ -160,9 +205,10 @@ impl FileBuffer {
     }
 
     /// Shows the file as read, replacing whatever the editor held.
-    fn show(&mut self, read: io::Result<(Decoded, Stamp)>, window: &mut Window, cx: &mut Context<Self>) {
+    fn show(&mut self, read: io::Result<(Read, Stamp)>, window: &mut Window, cx: &mut Context<Self>) {
+        self.release_image(cx);
         match read {
-            Ok((Decoded::Text { text, format }, stamp)) => {
+            Ok((Read::Text(Decoded::Text { text, format }), stamp)) => {
                 self.saved_version = self.editor.update(cx, |editor, cx| {
                     editor.set_value(text, window, cx);
                     editor.version()
@@ -171,8 +217,13 @@ impl FileBuffer {
                 self.synced = Some(stamp);
                 self.deleted = false;
             }
-            Ok((Decoded::Unsupported, stamp)) => {
+            Ok((Read::Text(Decoded::Unsupported), stamp)) => {
                 self.content = Content::Unsupported;
+                self.synced = Some(stamp);
+                self.deleted = false;
+            }
+            Ok((Read::Image(image), stamp)) => {
+                self.content = Content::Image(image);
                 self.synced = Some(stamp);
                 self.deleted = false;
             }
@@ -240,6 +291,7 @@ impl FileBuffer {
         let dirty = self.is_dirty(cx);
         let version = self.editor().map(|editor| editor.read(cx).version());
         let old_text = self.editor().map(|editor| editor.read(cx).value());
+        let image = self.image.map(|format| (format, cx.svg_renderer()));
         let check = cx.background_spawn(async move {
             let Some(on_disk) = stamp(&abs_path)? else {
                 return Ok(DiskChange::Deleted);
@@ -248,13 +300,15 @@ impl FileBuffer {
             if Some(on_disk) == synced || dirty {
                 return Ok(DiskChange::Kept);
             }
-            let (decoded, on_disk) = read_file(&abs_path)?;
-            let edits = match (&decoded, old_text) {
-                (Decoded::Text { text, .. }, Some(old_text)) => Some(line_edits(&old_text, text)),
+            let (read, on_disk) = read_file(&abs_path, image)?;
+            let edits = match (&read, old_text) {
+                (Read::Text(Decoded::Text { text, .. }), Some(old_text)) => {
+                    Some(line_edits(&old_text, text))
+                }
                 _ => None,
             };
             Ok(DiskChange::Changed {
-                decoded,
+                read,
                 on_disk,
                 edits,
             })
@@ -266,10 +320,10 @@ impl FileBuffer {
                     Ok(DiskChange::Deleted) => this.deleted = true,
                     Ok(DiskChange::Kept) => this.deleted = false,
                     Ok(DiskChange::Changed {
-                        decoded,
+                        read,
                         on_disk,
                         edits,
-                    }) => this.reload(decoded, on_disk, edits, version, window, cx),
+                    }) => this.reload(read, on_disk, edits, version, window, cx),
                     Err(error) => log::warn!("could not re-read {}: {error:#}", this.abs_path.display()),
                 }
                 cx.notify();
@@ -285,7 +339,7 @@ impl FileBuffer {
     /// the conflict.
     fn reload(
         &mut self,
-        decoded: Decoded,
+        read: Read,
         on_disk: Stamp,
         edits: Option<Vec<(Range<usize>, String)>>,
         version: Option<u64>,
@@ -297,8 +351,8 @@ impl FileBuffer {
         if editor.as_ref().map(|editor| editor.read(cx).version()) != version {
             return;
         }
-        match (editor, decoded, edits) {
-            (Some(editor), Decoded::Text { format, .. }, Some(edits)) => {
+        match (editor, read, edits) {
+            (Some(editor), Read::Text(Decoded::Text { format, .. }), Some(edits)) => {
                 // One undo step that leaves the cursors on their text.
                 self.saved_version = editor.update(cx, |editor, cx| {
                     editor.apply_edits(&edits, window, cx);
@@ -307,7 +361,7 @@ impl FileBuffer {
                 self.content = Content::Text(format);
                 self.synced = Some(on_disk);
             }
-            (_, decoded, _) => self.show(Ok((decoded, on_disk)), window, cx),
+            (_, read, _) => self.show(Ok((read, on_disk)), window, cx),
         }
     }
 }
@@ -319,7 +373,7 @@ enum DiskChange {
     /// has unsaved edits.
     Kept,
     Changed {
-        decoded: Decoded,
+        read: Read,
         on_disk: Stamp,
         /// From the text to the new content, when both are text.
         edits: Option<Vec<(Range<usize>, String)>>,
@@ -333,10 +387,31 @@ pub(crate) enum Decoded {
     Unsupported,
 }
 
-fn read_file(path: &Path) -> io::Result<(Decoded, Stamp)> {
+/// Which of VS Code's editors a file switches to: the text editor or the
+/// image preview.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Reopen {
+    AsText,
+    AsPreview,
+}
+
+/// A file as its tab shows it.
+enum Read {
+    Text(Decoded),
+    Image(Result<PreviewImage, SharedString>),
+}
+
+/// Reads the file as text, or as an image in `image`'s format.
+fn read_file(path: &Path, image: Option<(ImageFormat, SvgRenderer)>) -> io::Result<(Read, Stamp)> {
     let bytes = fs::read(path)?;
     let stamp = stamp(path)?.ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
-    Ok((decode(bytes), stamp))
+    let read = match image {
+        Some((format, svg_renderer)) => {
+            Read::Image(PreviewImage::decode(bytes, format, &svg_renderer))
+        }
+        None => Read::Text(decode(bytes)),
+    };
+    Ok((read, stamp))
 }
 
 /// The file's stamp, or `None` when it does not exist. Symbolic links are

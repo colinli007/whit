@@ -584,7 +584,7 @@ impl Render for InputBox {
                     .text_size(px(12.))
                     .text_color(muted)
                     .child(format!(
-                        "{}(按 \"Enter\" 以确认或按 \"Esc\" 以取消)",
+                        "{} (按 \"Enter\" 以确认或按 \"Esc\" 以取消)",
                         self.prompt
                     ))
             }

@@ -409,8 +409,22 @@ impl Workbench {
                 Some(path) => path,
                 None => return,
             },
-            Some(TabKey::Commit { .. } | TabKey::Settings) | None => return,
+            // A stored version is no file in the tree, as a `git:` URI is not.
+            Some(TabKey::Revision { .. } | TabKey::Commit { .. } | TabKey::Settings) | None => return,
         };
+        self.reveal_in_explorer(path, cx);
+    }
+
+    /// Shows `path` (relative to the root) in the tree, expanding the
+    /// folders above it, but not inside ignored folders, whose files are
+    /// selected only when already in view.
+    pub(super) fn reveal_in_explorer(&mut self, path: String, cx: &mut Context<Self>) {
+        let Some(repository) = self.repository.as_mut() else {
+            return;
+        };
+        if explorer::is_excluded(&path) {
+            return;
+        }
         let ignored = repository
             .snapshot
             .as_ref()

@@ -109,6 +109,51 @@ async fn switching_views_keeps_the_side_bar_width(cx: &mut TestAppContext) {
     assert_eq!(width("explorer-section", cx), widened);
 }
 
+/// The side bar narrows no further than VS Code's `minimumWidth`, 170px.
+#[gpui_kit::test]
+async fn the_side_bar_stops_at_its_minimum_width(cx: &mut TestAppContext) {
+    let repository = project();
+    let harness = open_window(Some(repository.path().to_path_buf()), cx);
+    harness.wait_for(&[(Changes, "src/main.rs")], cx).await;
+    let bounds = |cx: &mut TestAppContext| {
+        harness.update(cx, |window, cx| {
+            window.render_frame(cx);
+            window.find("scm-group-changes").bounds()
+        })
+    };
+    let before = bounds(cx);
+    let edge = point(before.right() + px(1.), before.top());
+    harness.update(cx, |window, cx| {
+        window.drag(edge, edge - point(px(250.), px(0.)), cx)
+    });
+    cx.run_until_parked();
+    // The side bar starts at 300px.
+    assert_eq!(bounds(cx).size.width, before.size.width - px(300. - 170.));
+}
+
+/// Like VS Code, resizing the window (maximizing it, say) goes entirely
+/// to the editor; the side bar keeps the width it has.
+#[gpui_kit::test]
+async fn resizing_the_window_keeps_the_side_bar_width(cx: &mut TestAppContext) {
+    let repository = project();
+    let harness = open_window(Some(repository.path().to_path_buf()), cx);
+    harness.wait_for(&[(Changes, "src/main.rs")], cx).await;
+    let width = |cx: &mut TestAppContext| {
+        harness.update(cx, |window, cx| {
+            window.render_frame(cx);
+            window.find("scm-group-changes").bounds().size.width
+        })
+    };
+    let before = width(cx);
+
+    let window = VisualTestContext::from_window(harness.handle, cx);
+    for size in [size(px(2000.), px(1200.)), size(px(900.), px(700.))] {
+        window.simulate_resize(size);
+        window.run_until_parked();
+        assert_eq!(width(cx), before, "{size:?}");
+    }
+}
+
 #[gpui_kit::test]
 async fn the_welcome_page_has_no_activity_bar(cx: &mut TestAppContext) {
     let harness = open_window(None, cx);
@@ -142,8 +187,10 @@ async fn clicks_expand_folders_and_open_files(cx: &mut TestAppContext) {
     let repository = project();
     let harness = open_window(Some(repository.path().to_path_buf()), cx);
     harness.wait_for(&[(Changes, "src/main.rs")], cx).await;
+    // Opening the change shows its file in the explorer.
+    harness.click(file_row_id(Changes, "src/main.rs"), cx);
     harness.show_explorer(cx);
-    // The first change opened with the repository, and its folder with it.
+    // The change opened above, and its folder with it.
     assert_eq!(
         harness.explorer_rows(cx),
         ["src", "  git", "  main.rs", "Cargo.toml", "README.md"]
@@ -184,6 +231,8 @@ async fn the_keyboard_moves_and_folds(cx: &mut TestAppContext) {
     let repository = project();
     let harness = open_window(Some(repository.path().to_path_buf()), cx);
     harness.wait_for(&[(Changes, "src/main.rs")], cx).await;
+    // Opening the change shows its file in the explorer.
+    harness.click(file_row_id(Changes, "src/main.rs"), cx);
     harness.show_explorer(cx);
     harness.click_row("src/main.rs", cx);
 
@@ -214,6 +263,8 @@ async fn collapse_all_folds_every_folder(cx: &mut TestAppContext) {
     let repository = project();
     let harness = open_window(Some(repository.path().to_path_buf()), cx);
     harness.wait_for(&[(Changes, "src/main.rs")], cx).await;
+    // Opening the change shows its file in the explorer.
+    harness.click(file_row_id(Changes, "src/main.rs"), cx);
     harness.show_explorer(cx);
     harness.click_row("src/git", cx);
     assert_eq!(harness.explorer_rows(cx).len(), 7);
@@ -271,6 +322,8 @@ async fn a_new_file_shows_in_its_open_folder(cx: &mut TestAppContext) {
     let repository = project();
     let harness = open_window(Some(repository.path().to_path_buf()), cx);
     harness.wait_for(&[(Changes, "src/main.rs")], cx).await;
+    // Opening the change shows its file in the explorer.
+    harness.click(file_row_id(Changes, "src/main.rs"), cx);
     harness.show_explorer(cx);
 
     write(repository.path(), "src/util.rs", "pub fn run() {}\n");

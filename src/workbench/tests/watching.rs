@@ -7,7 +7,7 @@ use crate::watcher::{Batch, Change};
 
 impl Harness {
     /// What the watcher would report after these paths changed.
-    fn changed(&self, changes: &[Change], cx: &mut TestAppContext) {
+    pub(super) fn changed(&self, changes: &[Change], cx: &mut TestAppContext) {
         let batch = Batch {
             changes: changes.iter().cloned().collect(),
             rescan: false,

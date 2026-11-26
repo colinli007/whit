@@ -49,6 +49,8 @@ pub(crate) enum Codicon {
     GoToFile,
     /// When a commit was made, in the blame hover.
     History,
+    /// An SVG's「以图像预览形式重新打开」.
+    Preview,
     Refresh,
     Remove,
     /// The settings editor's tab.
@@ -91,6 +93,7 @@ impl Codicon {
             Self::GitCommit => "git-commit",
             Self::GoToFile => "go-to-file",
             Self::History => "history",
+            Self::Preview => "preview",
             Self::Refresh => "refresh",
             Self::Remove => "remove",
             Self::Settings => "settings",
@@ -186,6 +189,7 @@ mod tests {
             GitCommit,
             GoToFile,
             History,
+            Preview,
             Refresh,
             Remove,
             Settings,

@@ -2,6 +2,7 @@
 //! VS Code's "Recent" list on its welcome page.
 use std::path::{Path, PathBuf};
 
+use gpui_kit::Global;
 use serde::{Deserialize, Serialize};
 
 use crate::json_file;
@@ -16,11 +17,15 @@ struct Stored {
     folders: Vec<PathBuf>,
 }
 
+/// One list for the whole app: every window records into it and shows it,
+/// so the windows never write over each other's entries.
 pub struct RecentFolders {
     /// The file the list is kept in; `None` when there is nowhere to keep it.
     file: Option<PathBuf>,
     folders: Vec<PathBuf>,
 }
+
+impl Global for RecentFolders {}
 
 impl RecentFolders {
     /// The list in `~/Library/Application Support/Whit`.

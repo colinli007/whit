@@ -324,9 +324,14 @@ mod tests {
         let message = load_snapshot(path, None)
             .unwrap()
             .unwrap()
-            .merge_message
+            .in_progress_message
             .expect("a merge message");
-        crate::git::commit(path, &message, false).unwrap();
+        crate::git::commit(
+            path,
+            &message,
+            crate::git::CommitOptions::default(),
+        )
+        .unwrap();
         let snapshot = load_snapshot(path, None).unwrap().unwrap();
         assert_eq!(snapshot.in_progress, None);
         let parents = git_output(path, &["log", "-1", "--format=%P"]);

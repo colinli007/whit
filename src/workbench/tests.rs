@@ -3,17 +3,25 @@ use super::*;
 mod activity_bar;
 mod blame;
 mod branches;
+mod commit;
+mod commit_field;
 mod commit_tab;
+mod context_menu;
+mod discard;
 mod editor_area;
 mod explorer;
 mod file_buffer;
+mod images;
+mod opening;
 mod outside_files;
 mod quick_input;
+mod selection;
 mod settings;
 mod settings_editor;
 mod tabs;
 mod unsaved;
 mod watching;
+mod windows;
 
 // `super::*` carries GPUI's `test` macro in through the `gpui_kit::*` glob;
 // `#[gpui_kit::test]` expands to `#[test]`, which must stay the built-in.
@@ -42,8 +50,9 @@ struct Harness {
     view: Entity<Workbench>,
     /// The folder opened at the start, as the repository names its files.
     folder: Option<PathBuf>,
-    /// Holds the recent-folder list, kept out of the user's own.
-    _recent: TempDir,
+    /// Holds the recent-folder list, kept out of the user's own. A window
+    /// opened later shares the first one's.
+    _recent: Option<TempDir>,
 }
 
 fn open_window(folder: Option<PathBuf>, cx: &mut TestAppContext) -> Harness {
@@ -59,10 +68,13 @@ fn open_window_with_recent(
     let recent_file = recent.path().join("recent.json");
     // The settings of a test are not the user's either.
     let settings_file = recent.path().join("settings.json");
+    let scm_file = recent.path().join("scm.json");
     let opened = folder.as_deref().map(canonical);
     let (handle, view) = cx.update(|cx| {
         crate::init(cx);
         cx.set_global(SettingsStore::load_from(Some(settings_file)));
+        cx.set_global(RecentFolders::load_from(Some(recent_file)));
+        cx.set_global(crate::ScmState::load_from(Some(scm_file)));
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds {
                 origin: Point::default(),
@@ -71,14 +83,7 @@ fn open_window_with_recent(
             ..Default::default()
         };
         gpui_kit::open_window(options, cx, |window, cx| {
-            cx.new(|cx| {
-                Workbench::new(
-                    folder,
-                    RecentFolders::load_from(Some(recent_file)),
-                    window,
-                    cx,
-                )
-            })
+            cx.new(|cx| Workbench::new(folder, window, cx))
         })
         .expect("open window")
     });
@@ -86,7 +91,7 @@ fn open_window_with_recent(
         handle,
         view,
         folder: opened,
-        _recent: recent,
+        _recent: Some(recent),
     }
 }
 
@@ -132,6 +137,30 @@ impl Harness {
 
     fn press(&self, key: &str, cx: &mut TestAppContext) {
         self.update(cx, |window, cx| window.press(key, cx));
+    }
+
+    /// Presses ⌘⇧N here and takes hold of the window it opens.
+    fn open_new_window(&self, cx: &mut TestAppContext) -> Harness {
+        let before = cx.update(|cx| cx.windows());
+        self.press("cmd-shift-n", cx);
+        cx.run_until_parked();
+        let handle = cx
+            .update(|cx| cx.windows())
+            .into_iter()
+            .find(|handle| !before.contains(handle))
+            .expect("a new window");
+        let view = cx
+            .update(|cx| {
+                let root = handle.downcast::<gpui_kit::base::Root>()?;
+                root.read(cx).ok()?.view().clone().downcast().ok()
+            })
+            .expect("the new window shows a workbench");
+        Harness {
+            handle,
+            view,
+            folder: None,
+            _recent: None,
+        }
     }
 
     /// Group and path of every changed file once a load has finished.
@@ -226,8 +255,7 @@ impl Harness {
     }
 
     fn recent(&self, cx: &mut TestAppContext) -> Vec<PathBuf> {
-        self.view
-            .read_with(cx, |view, _| view.recent.folders().to_vec())
+        cx.read(|cx| cx.global::<RecentFolders>().folders().to_vec())
     }
 
     fn type_message(&self, text: &str, cx: &mut TestAppContext) {
@@ -403,7 +431,9 @@ async fn a_partly_staged_file_opens_from_either_group(cx: &mut TestAppContext) {
         )
         .await;
 
-    // The first file opens by itself.
+    // Nothing opens by itself (worktree-diff「打开仓库」); the user picks.
+    assert_eq!(harness.open(cx), (None, vec![]));
+    harness.click(file_row_id(Staged, "a.txt"), cx);
     assert_eq!(
         harness.open(cx),
         (Some((Staged, "a.txt".into())), vec!["a.txt".into()])
@@ -436,6 +466,7 @@ async fn closing_the_tab_leaves_the_editor_empty(cx: &mut TestAppContext) {
     let repository = repository_with_changes(&["a.txt"]);
     let harness = open_window(Some(repository.path().to_path_buf()), cx);
     harness.wait_for(&[(Changes, "a.txt")], cx).await;
+    harness.click(file_row_id(Changes, "a.txt"), cx);
 
     let close = format!("{}-close", tab_id(&diff_tab(Changes, "a.txt")));
     harness.click(SharedString::from(close), cx);
@@ -457,6 +488,7 @@ async fn toggling_inline_keeps_the_file(cx: &mut TestAppContext) {
     let repository = repository_with_changes(&["a.txt"]);
     let harness = open_window(Some(repository.path().to_path_buf()), cx);
     harness.wait_for(&[(Changes, "a.txt")], cx).await;
+    harness.click(file_row_id(Changes, "a.txt"), cx);
 
     harness.click("toggle-inline", cx);
     let mode = harness.view.read_with(cx, |view, cx| {
@@ -485,6 +517,7 @@ async fn changes_to_other_files_leave_the_shown_diff_alone(cx: &mut TestAppConte
     let repository = repository_with_changes(&["a.txt"]);
     let harness = open_window(Some(repository.path().to_path_buf()), cx);
     harness.wait_for(&[(Changes, "a.txt")], cx).await;
+    harness.click(file_row_id(Changes, "a.txt"), cx);
     // Replacing the shown file would clear this, like its scroll position.
     let range = DiffLineRange::new("a.txt", DiffSide::Modified, 1, 1);
     let diff = harness
@@ -515,15 +548,17 @@ async fn changes_to_other_files_leave_the_shown_diff_alone(cx: &mut TestAppConte
 async fn staging_unstaging_and_discarding_from_the_rows(cx: &mut TestAppContext) {
     let repository = repository_with_changes(&["a.txt", "b.txt"]);
     let path = repository.path();
-    write(path, "new.txt", "n\n");
+    let untracked = crate::git::fixtures::Trashed::new("rows");
+    write(path, untracked.name(), "n\n");
     let harness = open_window(Some(path.to_path_buf()), cx);
     harness
         .wait_for(
-            &[(Changes, "a.txt"), (Changes, "b.txt"), (Changes, "new.txt")],
+            &[(Changes, "a.txt"), (Changes, "b.txt"), (Changes, untracked.name())],
             cx,
         )
         .await;
 
+    harness.click(file_row_id(Changes, "a.txt"), cx);
     harness.click_row_action(file_row_id(Changes, "a.txt"), "stage-changes-a.txt", cx);
     // Only one change runs at a time.
     harness.view.read_with(cx, |view, _| {
@@ -532,23 +567,28 @@ async fn staging_unstaging_and_discarding_from_the_rows(cx: &mut TestAppContext)
     harness.wait_until_idle(cx).await;
     harness
         .wait_for(
-            &[(Staged, "a.txt"), (Changes, "b.txt"), (Changes, "new.txt")],
+            &[(Staged, "a.txt"), (Changes, "b.txt"), (Changes, untracked.name())],
             cx,
         )
         .await;
-    // The open file left its group, so the first file opens instead.
-    assert_eq!(harness.open(cx).0, Some((Staged, "a.txt".into())));
+    // The open file left its group and its tab stays, both sides the same
+    // (worktree-diff「暂存后当前文件换组」).
+    assert_eq!(harness.open(cx), (Some((Changes, "a.txt".into())), vec!["a.txt".into()]));
+    harness.view.read_with(cx, |view, _| {
+        assert!(!view.active_diff().unwrap().file.has_changes())
+    });
 
     harness.click_row_action(file_row_id(Staged, "a.txt"), "unstage-staged-a.txt", cx);
     harness.wait_until_idle(cx).await;
     harness
         .wait_for(
-            &[(Changes, "a.txt"), (Changes, "b.txt"), (Changes, "new.txt")],
+            &[(Changes, "a.txt"), (Changes, "b.txt"), (Changes, untracked.name())],
             cx,
         )
         .await;
 
-    // Cancelling the confirmation changes nothing.
+    // Cancelling the confirmation changes nothing. Escape picks the same
+    // button: it is the dialog's cancel button (see `confirm::buttons`).
     harness.click_row_action(file_row_id(Changes, "b.txt"), "discard-changes-b.txt", cx);
     assert!(cx.has_pending_prompt());
     cx.simulate_prompt_answer("取消");
@@ -566,14 +606,16 @@ async fn staging_unstaging_and_discarding_from_the_rows(cx: &mut TestAppContext)
         "before\n"
     );
 
+    // Discarded, the untracked file goes to the Trash.
     harness.click_row_action(
-        file_row_id(Changes, "new.txt"),
-        "discard-changes-new.txt",
+        file_row_id(Changes, untracked.name()),
+        format!("discard-changes-{}", untracked.name()),
         cx,
     );
-    cx.simulate_prompt_answer("删除文件");
+    cx.simulate_prompt_answer("移动到回收站");
     harness.wait_until_idle(cx).await;
-    assert!(!path.join("new.txt").exists());
+    assert!(!path.join(untracked.name()).exists());
+    assert!(untracked.in_trash().exists());
     harness.wait_for(&[(Changes, "a.txt")], cx).await;
 }
 
@@ -604,28 +646,6 @@ async fn committing_with_cmd_enter_commits_the_index(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-async fn an_empty_message_does_not_commit(cx: &mut TestAppContext) {
-    let repository = repository_with_changes(&["a.txt"]);
-    let path = repository.path();
-    git(path, &["add", "a.txt"]);
-    let harness = open_window(Some(path.to_path_buf()), cx);
-    harness.wait_for(&[(Staged, "a.txt")], cx).await;
-
-    assert_eq!(harness.notification_count(cx), 0);
-    harness.click("commit", cx);
-    cx.run_until_parked();
-    // Asked for a message instead of committing.
-    assert_eq!(harness.notification_count(cx), 1);
-    assert_eq!(
-        git_output(path, &["rev-list", "--count", "HEAD"]).trim(),
-        "1"
-    );
-    harness.view.read_with(cx, |view, _| {
-        assert!(!view.repository.as_ref().unwrap().is_busy())
-    });
-}
-
-#[gpui_kit::test]
 async fn committing_with_nothing_staged_asks_to_commit_everything(cx: &mut TestAppContext) {
     let repository = repository_with_changes(&["a.txt"]);
     let path = repository.path();
@@ -637,6 +657,8 @@ async fn committing_with_nothing_staged_asks_to_commit_everything(cx: &mut TestA
 
     harness.type_message("everything", cx);
     harness.click("commit", cx);
+    // The commit's checks run in turn, each awaiting its answer.
+    cx.run_until_parked();
     assert!(cx.has_pending_prompt());
     cx.simulate_prompt_answer("是");
     cx.run_until_parked();
@@ -688,6 +710,7 @@ async fn always_commits_everything_from_then_on(cx: &mut TestAppContext) {
 
     harness.type_message("first", cx);
     harness.click("commit", cx);
+    cx.run_until_parked();
     cx.simulate_prompt_answer("始终");
     cx.run_until_parked();
     harness.wait_until_idle(cx).await;
@@ -724,6 +747,7 @@ async fn never_commits_only_what_is_staged(cx: &mut TestAppContext) {
 
     harness.type_message("message", cx);
     harness.click("commit", cx);
+    cx.run_until_parked();
     cx.simulate_prompt_answer("从不");
     cx.run_until_parked();
     assert_eq!(
@@ -945,7 +969,7 @@ async fn opening_records_the_folder_and_closing_returns_to_welcome(cx: &mut Test
 fn choose_commit_menu_item(harness: &Harness, item: &str, cx: &mut TestAppContext) {
     harness.update(cx, |window, cx| {
         window.render_frame(cx);
-        for label in ["提交操作", item] {
+        for label in ["更多操作...", item] {
             let target = window.find_by_label(label);
             let id = target.path().last().cloned().expect("target id");
             let offset = target.bounds().center() - target.bounds().origin;
@@ -958,6 +982,8 @@ fn choose_commit_menu_item(harness: &Harness, item: &str, cx: &mut TestAppContex
 
 #[gpui_kit::test]
 async fn amending_is_unavailable_before_the_first_commit(cx: &mut TestAppContext) {
+    // Git, awaited, wakes the window from a thread of its own when it exits.
+    cx.executor().allow_parking();
     let repository = new_repository();
     let path = repository.path();
     write(path, "a.txt", "a\n");

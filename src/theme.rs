@@ -116,6 +116,11 @@ pub mod colors {
     pub fn list_focused_selection() -> Hsla {
         rgb(0x707070).into()
     }
+    /// `progressBar.background`, which Monokai Dimmed leaves at VS Code's
+    /// default.
+    pub fn progress_bar() -> Hsla {
+        rgb(0x0E70C0).into()
+    }
     /// `list.focusOutline`, which is `focusBorder`.
     pub fn list_focus_outline() -> Hsla {
         rgb(0x3655B5).into()
@@ -210,6 +215,18 @@ pub mod colors {
     /// `editorInlayHint.foreground`; Monokai Dimmed sets neither.
     pub fn blame_decoration() -> Hsla {
         rgb(0x969696).into()
+    }
+
+    /// The dark squares behind an image, from the image preview's
+    /// `.vscode-dark` checkerboard (`media-preview/media/imagePreview.css`).
+    pub fn image_checkerboard() -> Hsla {
+        rgb(0x141414).into()
+    }
+
+    /// `sideBySideEditor.verticalBorder`, which is `editorGroup.border`;
+    /// Monokai Dimmed sets neither.
+    pub fn side_by_side_border() -> Hsla {
+        rgb(0x444444).into()
     }
 }
 

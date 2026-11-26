@@ -77,7 +77,7 @@ async fn clicking_the_branch_checks_out_another_one(cx: &mut TestAppContext) {
     let shown = harness.shown(cx);
     assert_eq!(
         &shown[..4],
-        ["创建新分支...", "创建新分支依据...", "签出已分离…", "—"]
+        ["创建新分支...", "创建新分支依据...", "签出已分离...", "—"]
     );
     assert!(shown.contains(&"dev [分支]".to_owned()) || shown.contains(&"main [分支]".to_owned()));
 
@@ -183,7 +183,7 @@ async fn cancelling_leaves_everything_as_it_was(cx: &mut TestAppContext) {
 }
 
 impl Harness {
-    fn dispatch(&self, action: impl Action, cx: &mut TestAppContext) {
+    pub(super) fn dispatch(&self, action: impl Action, cx: &mut TestAppContext) {
         self.update(cx, |window, cx| {
             window.dispatch_action(Box::new(action), cx)
         });
@@ -293,7 +293,7 @@ async fn checking_out_detached_shows_the_commit(cx: &mut TestAppContext) {
     harness.wait_for(&[], cx).await;
 
     harness.click("status-branch", cx);
-    harness.choose("签出已分离…", cx).await;
+    harness.choose("签出已分离...", cx).await;
     let pick = harness.wait_for_pick(cx).await;
     assert_eq!(
         pick.read_with(cx, |pick, _| pick.placeholder().clone()),
@@ -614,7 +614,8 @@ async fn the_more_menu_follows_vs_code(cx: &mut TestAppContext) {
         &harness,
         &[
             "拉取",
-            "发布分支",
+            // 「推送」 even without an upstream (「没有上游时的推送」).
+            "推送",
             "签出到...",
             "抓取",
             "提交",
@@ -646,6 +647,28 @@ async fn the_more_menu_follows_vs_code(cx: &mut TestAppContext) {
         ],
         cx
     )));
+    harness.update(cx, |window, cx| {
+        window.render_frame(cx);
+        assert!(window.within(MENU).try_find_by_label("中止合并").is_none());
+    });
+
+    // 「中止变基不在变基中」: listed. (Off too, which the component's menu
+    // items do not expose to tests.)
+    harness.press("escape", cx);
+    harness.press("escape", cx);
+    cx.run_until_parked();
+    harness.click("scm-more", cx);
+    harness.update(cx, |window, cx| {
+        window.render_frame(cx);
+        let target = window.within(MENU).find_by_label("提交");
+        let id = target.path().last().cloned().expect("target id");
+        window.hover(id, cx);
+    });
+    cx.run_until_parked();
+    harness.update(cx, |window, cx| {
+        window.render_frame(cx);
+        assert!(window.within(MENU).try_find_by_label("中止变基").is_some());
+    });
 }
 
 #[gpui_kit::test]
