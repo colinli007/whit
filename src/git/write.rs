@@ -7,9 +7,12 @@ use std::{
     os::unix::process::CommandExt as _,
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
+    time::Instant,
 };
 
 use super::{GitError, base_command, finish, run, spawn_failed};
+#[cfg(test)]
+use super::FailureCode;
 
 /// A command that changes the repository. Unlike reading, it takes the locks it
 /// needs and lets fsmonitor run as configured.
@@ -161,12 +164,13 @@ pub fn commit(root: &Path, message: &str, options: CommitOptions) -> Result<(), 
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    let started = Instant::now();
     let mut child = command.spawn().map_err(spawn_failed)?;
     if let Some(mut stdin) = child.stdin.take() {
         stdin.write_all(message.as_bytes()).map_err(GitError::Io)?;
     }
     let output = child.wait_with_output().map_err(GitError::Io)?;
-    committed(&command, output)
+    committed(&command, output, started)
 }
 
 /// Commits the index with the message written in the editor these
@@ -184,31 +188,37 @@ pub async fn commit_in_editor(
     command.envs(editor.iter().map(|(name, value)| (name, value)));
     // async-process takes the command; the same arguments describe a failure.
     let described = commit_command(root, options);
+    let started = Instant::now();
     let output = async_process::Command::from(command)
         .output()
         .await
         .map_err(spawn_failed)?;
-    committed(&described, output)
+    committed(&described, output, started)
 }
 
-fn committed(command: &Command, output: Output) -> Result<(), GitError> {
+fn committed(command: &Command, output: Output, started: Instant) -> Result<(), GitError> {
     // An editor closed on an empty file: VS Code's `EmptyCommitMessage`.
     if !output.status.success()
         && String::from_utf8_lossy(&output.stderr).contains("Aborting commit due to empty commit message")
     {
+        // Logged all the same.
+        super::log::record(super::described(command), started, &output.stderr);
         return Err(GitError::EmptyCommitMessage);
     }
-    finish(command, output, &[0]).map(drop)
+    finish(command, output, &[0], started).map(drop)
 }
 
 /// `git pull`, following the user's configuration such as `pull.rebase`.
+/// Stopping for conflicts is a conflict, not a failure.
 pub fn pull(root: &Path) -> Result<(), GitError> {
-    run(remote_command(root).arg("pull"), &[0]).map(drop)
+    super::branches::stopping_on_conflict(root, remote_command(root).arg("pull"))
 }
 
 /// Pushes the current branch to its upstream.
 pub fn push(root: &Path) -> Result<(), GitError> {
-    run(remote_command(root).arg("push"), &[0]).map(drop)
+    run(remote_command(root).arg("push"), &[0])
+        .map(drop)
+        .map_err(GitError::pushing)
 }
 
 /// Pushes `branch`, which has no upstream yet, to `remote` and makes the
@@ -219,6 +229,7 @@ pub fn publish(root: &Path, remote: &str, branch: &str) -> Result<(), GitError> 
         &[0],
     )
     .map(drop)
+    .map_err(GitError::pushing)
 }
 
 /// Updates remote-tracking branches without touching the working tree.
@@ -451,8 +462,13 @@ mod tests {
         stage_all(path).expect("stage");
 
         let error = commit(path, "blocked", CommitOptions::default()).unwrap_err();
-        assert!(error.to_string().contains("hook says no"), "{error}");
-        assert!(!error.needs_authentication());
+        match error {
+            GitError::CommandFailed { stderr, code, .. } => {
+                assert!(stderr.contains("hook says no"), "{stderr}");
+                assert_eq!(code, None);
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
     }
 
     #[test]
@@ -462,8 +478,11 @@ mod tests {
         write(path, "a.txt", "a\n");
         commit_all(path);
 
-        let error = commit(path, "empty", CommitOptions::default()).unwrap_err();
-        assert!(error.to_string().contains("nothing"), "{error}");
+        // Git says so on stdout, which the error keeps beside stderr.
+        match commit(path, "empty", CommitOptions::default()).unwrap_err() {
+            GitError::CommandFailed { stdout, .. } => assert!(stdout.contains("nothing"), "{stdout}"),
+            other => panic!("unexpected error: {other:?}"),
+        }
 
         // 「创建空提交」.
         let options = CommitOptions {
@@ -580,11 +599,43 @@ mod tests {
     }
 
     #[test]
-    fn credential_prompts_are_recognized() {
-        let error = GitError::CommandFailed {
-            command: "git push".into(),
-            stderr: "fatal: could not read Username for 'https://example.com': terminal prompts disabled".into(),
-        };
-        assert!(error.needs_authentication());
+    fn a_push_the_remote_rejects_is_classified() {
+        let repository = new_repository();
+        let path = repository.path();
+        write(path, "a.txt", "a\n");
+        commit_all(path);
+        let remote = add_remote(path);
+        let other = clone_of(remote.path());
+        write(other.path(), "b.txt", "b\n");
+        commit_all(other.path());
+        git(other.path(), &["push", "--quiet"]);
+
+        write(path, "c.txt", "c\n");
+        commit_all(path);
+        let error = push(path).unwrap_err();
+        assert_eq!(error.code(), Some(FailureCode::PushRejected), "{error:?}");
+        let error = publish(path, "origin", "main").unwrap_err();
+        assert_eq!(error.code(), Some(FailureCode::PushRejected), "{error:?}");
+        // Deleting a remote branch is a push too, but never classified so.
+        let error = crate::git::delete_remote_branch(path, "origin", "missing").unwrap_err();
+        assert_eq!(error.code(), None, "{error:?}");
+    }
+
+    #[test]
+    fn a_pull_that_stops_for_conflicts_is_a_conflict() {
+        let repository = new_repository();
+        let path = repository.path();
+        git(path, &["config", "pull.rebase", "false"]);
+        write(path, "a.txt", "a\n");
+        commit_all(path);
+        let remote = add_remote(path);
+        let other = clone_of(remote.path());
+        write(other.path(), "a.txt", "theirs\n");
+        commit_all(other.path());
+        git(other.path(), &["push", "--quiet"]);
+
+        write(path, "a.txt", "ours\n");
+        commit_all(path);
+        assert!(matches!(pull(path), Err(GitError::Conflict)));
     }
 }

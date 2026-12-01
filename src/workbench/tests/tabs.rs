@@ -8,10 +8,10 @@ use super::*;
 use crate::workbench::editor::UNSUPPORTED_FILE;
 
 impl Harness {
-    fn open_tab(&self, key: TabKey, preview: bool, cx: &mut TestAppContext) {
+    pub(super) fn open_tab(&self, key: TabKey, open_as: OpenAs, cx: &mut TestAppContext) {
         let view = self.view.clone();
         self.update(cx, |window, cx| {
-            view.update(cx, |view, cx| view.open_tab(key, preview, window, cx))
+            view.update(cx, |view, cx| view.open_tab(key, open_as, window, cx))
         });
         cx.run_until_parked();
     }
@@ -60,6 +60,8 @@ impl Harness {
 async fn a_click_previews_and_a_double_click_keeps(cx: &mut TestAppContext) {
     let repository = repository_with_changes(&["a.txt", "b.txt", "c.txt"]);
     let harness = open_window(Some(repository.path().to_path_buf()), cx);
+    // `file-editor`「预览被替换」「双击标签固定」, `worktree-diff`「连续单击替换预览」.
+    harness.enable_previews(cx);
     harness
         .wait_for(&[(Changes, "a.txt"), (Changes, "b.txt"), (Changes, "c.txt")], cx)
         .await;
@@ -166,17 +168,19 @@ async fn the_diff_tab_opens_its_file_from_the_tab_bar(cx: &mut TestAppContext) {
 async fn editing_a_preview_keeps_it(cx: &mut TestAppContext) {
     let repository = repository_with_changes(&["a.txt", "b.txt"]);
     let harness = open_window(Some(repository.path().to_path_buf()), cx);
+    // `file-editor`「编辑后固定」.
+    harness.enable_previews(cx);
     harness.wait_for(&[(Changes, "a.txt"), (Changes, "b.txt")], cx).await;
     harness.click(file_row_id(Changes, "a.txt"), cx);
     let close = diff_tab(Changes, "a.txt");
     harness.close_button(&close, cx);
 
-    harness.open_tab(harness.file_tab("a.txt"), true, cx);
+    harness.open_tab(harness.file_tab("a.txt"), OpenAs::Peek, cx);
     assert!(harness.is_preview(&harness.file_tab("a.txt"), cx));
     harness.type_in_file("a.txt", "x", cx);
     assert!(!harness.is_preview(&harness.file_tab("a.txt"), cx));
 
-    harness.open_tab(harness.file_tab("b.txt"), true, cx);
+    harness.open_tab(harness.file_tab("b.txt"), OpenAs::Peek, cx);
     assert_eq!(harness.tabs(cx), [harness.file_tab("a.txt"), harness.file_tab("b.txt")]);
     harness.update(cx, |window, cx| {
         window.render_frame(cx);
@@ -193,7 +197,7 @@ async fn closing_returns_to_the_most_recently_used_tab(cx: &mut TestAppContext) 
         .wait_for(&[(Changes, "a.txt"), (Changes, "b.txt"), (Changes, "c.txt")], cx)
         .await;
     for name in ["a.txt", "b.txt", "c.txt"] {
-        harness.open_tab(harness.file_tab(name), false, cx);
+        harness.open_tab(harness.file_tab(name), OpenAs::Open, cx);
     }
     harness.click(tab_id(&harness.file_tab("a.txt")), cx);
     assert_eq!(harness.active_tab(cx), Some(harness.file_tab("a.txt")));
@@ -211,8 +215,8 @@ async fn files_of_the_same_name_show_their_folders(cx: &mut TestAppContext) {
     commit_all(path);
     let harness = open_window(Some(path.to_path_buf()), cx);
     cx.run_until_parked();
-    harness.open_tab(harness.file_tab("src/mod.rs"), false, cx);
-    harness.open_tab(harness.file_tab("src/git/mod.rs"), false, cx);
+    harness.open_tab(harness.file_tab("src/mod.rs"), OpenAs::Open, cx);
+    harness.open_tab(harness.file_tab("src/git/mod.rs"), OpenAs::Open, cx);
 
     for (key, folder) in [("src/mod.rs", "src"), ("src/git/mod.rs", "src/git")] {
         let id = format!("{}-folder", tab_id(&harness.file_tab(key)));
@@ -229,7 +233,7 @@ async fn a_binary_file_shows_why_it_is_not_shown(cx: &mut TestAppContext) {
     let harness = open_window(Some(path.to_path_buf()), cx);
     cx.run_until_parked();
 
-    harness.open_tab(harness.file_tab("data.bin"), true, cx);
+    harness.open_tab(harness.file_tab("data.bin"), OpenAs::Peek, cx);
     assert_eq!(harness.label("file-message", cx).as_deref(), Some(UNSUPPORTED_FILE));
 }
 
@@ -241,7 +245,7 @@ async fn staging_keeps_every_tab(cx: &mut TestAppContext) {
     let harness = open_window(Some(repository.path().to_path_buf()), cx);
     harness.wait_for(&[(Changes, "a.txt"), (Changes, "c.txt")], cx).await;
     harness.double_click(file_row_id(Changes, "a.txt"), cx);
-    harness.open_tab(harness.file_tab("c.txt"), false, cx);
+    harness.open_tab(harness.file_tab("c.txt"), OpenAs::Open, cx);
     harness.click(tab_id(&diff_tab(Changes, "a.txt")), cx);
 
     harness.click_row_action(file_row_id(Changes, "a.txt"), "stage-changes-a.txt", cx);
@@ -287,7 +291,7 @@ async fn the_status_bar_shows_the_cursor_of_a_file_tab(cx: &mut TestAppContext) 
     let harness = open_window(Some(repository.path().to_path_buf()), cx);
     harness.wait_for(&[(Changes, "a.txt")], cx).await;
     harness.click(file_row_id(Changes, "a.txt"), cx);
-    harness.open_tab(harness.file_tab("a.txt"), false, cx);
+    harness.open_tab(harness.file_tab("a.txt"), OpenAs::Open, cx);
 
     let editor = harness.file_editor("a.txt", cx);
     harness.update(cx, |window, cx| {
@@ -311,7 +315,7 @@ async fn cmd_s_saves_and_cmd_w_closes(cx: &mut TestAppContext) {
     let harness = open_window(Some(repository.path().to_path_buf()), cx);
     harness.wait_for(&[(Changes, "a.txt")], cx).await;
     harness.click(file_row_id(Changes, "a.txt"), cx);
-    harness.open_tab(harness.file_tab("a.txt"), false, cx);
+    harness.open_tab(harness.file_tab("a.txt"), OpenAs::Open, cx);
     harness.type_in_file("a.txt", "x", cx);
 
     harness.press("cmd-s", cx);
@@ -336,7 +340,7 @@ async fn a_conflicting_save_offers_to_overwrite(cx: &mut TestAppContext) {
     let repository = repository_with_changes(&["a.txt"]);
     let harness = open_window(Some(repository.path().to_path_buf()), cx);
     harness.wait_for(&[(Changes, "a.txt")], cx).await;
-    harness.open_tab(harness.file_tab("a.txt"), false, cx);
+    harness.open_tab(harness.file_tab("a.txt"), OpenAs::Open, cx);
     harness.type_in_file("a.txt", "x", cx);
     write(repository.path(), "a.txt", "theirs, longer\n");
 
@@ -361,7 +365,7 @@ async fn a_failed_save_is_reported(cx: &mut TestAppContext) {
     let repository = repository_with_changes(&["a.txt"]);
     let harness = open_window(Some(repository.path().to_path_buf()), cx);
     harness.wait_for(&[(Changes, "a.txt")], cx).await;
-    harness.open_tab(harness.file_tab("a.txt"), false, cx);
+    harness.open_tab(harness.file_tab("a.txt"), OpenAs::Open, cx);
     let file = repository.path().join("a.txt");
     fs::set_permissions(&file, fs::Permissions::from_mode(0o444)).unwrap();
     harness.type_in_file("a.txt", "x", cx);

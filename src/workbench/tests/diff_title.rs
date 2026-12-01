@@ -36,7 +36,7 @@ impl Harness {
     }
 
     fn open_diff_menu(&self, cx: &mut TestAppContext) {
-        self.click("diff-more", cx);
+        self.click("editor-more", cx);
         cx.executor().advance_clock(Duration::from_secs(1));
         self.update(cx, |window, cx| window.render_frame(cx));
     }
@@ -66,7 +66,7 @@ async fn the_title_bar_has_vs_code_s_buttons_in_order(cx: &mut TestAppContext) {
         "next-change",
         "toggle-whitespace",
         "toggle-unchanged-regions",
-        "diff-more",
+        "editor-more",
     ];
     let lefts: Vec<Pixels> = harness.update(cx, |window, cx| {
         window.render_frame(cx);

@@ -5,7 +5,7 @@ use std::{cell::RefCell, fs, os::unix::fs::PermissionsExt as _, rc::Rc};
 use gpui_kit::component::input::{Editor, EditorState, RopeExt as _};
 
 use super::*;
-use crate::workbench::file_buffer::{FileBuffer, SaveError};
+use crate::workbench::file_buffer::{FileBuffer, SaveError, SaveOptions};
 
 /// A window that shows one buffer's editor, so typing and undo go through
 /// the real key bindings.
@@ -117,9 +117,13 @@ impl Opened {
     }
 
     fn save(&self, overwrite: bool, cx: &mut TestAppContext) -> Result<(), SaveError> {
+        self.save_with(SaveOptions { overwrite, ..SaveOptions::default() }, cx)
+    }
+
+    fn save_with(&self, options: SaveOptions, cx: &mut TestAppContext) -> Result<(), SaveError> {
         let task = self
             .buffer
-            .update(cx, |buffer, cx| buffer.save(overwrite, cx));
+            .update(cx, |buffer, cx| buffer.save(options, cx));
         cx.run_until_parked();
         cx.foreground_executor()
             .block_test(task)
@@ -233,9 +237,41 @@ fn saving_a_read_only_file_fails(cx: &mut TestAppContext) {
     opened.type_text("x", cx);
 
     let saved = opened.save(false, cx);
-    assert!(matches!(saved, Err(SaveError::Io(_))), "{saved:?}");
+    assert_eq!(saved, Err(SaveError::WriteLocked { unlocked: false }));
     assert!(opened.dirty(cx));
     assert_eq!(fs::read(&path).unwrap(), b"a\n");
+}
+
+#[gpui_kit::test]
+fn unlocking_makes_a_read_only_file_writable(cx: &mut TestAppContext) {
+    let opened = open(&[("a.txt", b"a\n")], "a.txt", cx);
+    let path = opened.root.path().join("a.txt");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).unwrap();
+    opened.type_text("x", cx);
+    let unlock = SaveOptions { unlock: true, ..SaveOptions::default() };
+    opened.save_with(unlock, cx).expect("unlocked");
+    assert_eq!(fs::read(&path).unwrap(), b"xa\n");
+    assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o644);
+}
+
+/// Files the system keeps from the user: a read-only one that cannot be
+/// made writable, and one whose owner is someone else. Only checked as a
+/// user, never as root, who could write them.
+#[gpui_kit::test]
+fn the_system_s_files_refuse_unlocking_and_writing(cx: &mut TestAppContext) {
+    // SAFETY: `geteuid` reads the process's user id and cannot fail.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let locked = open(&[], "/System/Library/CoreServices/SystemVersion.plist", cx);
+    locked.type_text("x", cx);
+    assert_eq!(locked.save(false, cx), Err(SaveError::WriteLocked { unlocked: false }));
+    let unlock = SaveOptions { unlock: true, ..SaveOptions::default() };
+    assert_eq!(locked.save_with(unlock, cx), Err(SaveError::WriteLocked { unlocked: true }));
+
+    let hosts = open(&[], "/etc/hosts", cx);
+    hosts.type_text("x", cx);
+    assert_eq!(hosts.save(false, cx), Err(SaveError::PermissionDenied));
 }
 
 #[gpui_kit::test]

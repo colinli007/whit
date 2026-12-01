@@ -23,6 +23,7 @@ cargo run --release -- <仓库路径>          # 不带路径启动显示欢迎�
 cargo test                                  # git 读写单测 + 无头界面测试（gpui 测试平台，不弹窗口）
 cargo test --lib workbench::tests::tabs     # 只跑某一组界面测试；单个测试再加 ::<测试名>
 cargo test --features visual-tests --test visual   # 屏幕外截图测试，截图写到 target/visual-shots/
+cargo test --features visual-tests --test native_shell   # 真实 NSApplication：读回菜单栏、Dock 菜单，按 Dock 的方式调 delegate
 cargo clippy -- -D warnings                 # 每组任务的检查点之一
 python3 scripts/file_icons.py               # VS Code 或 vscode-icons 升级后重新生成 assets/file-icons/
 python3 scripts/vscode_strings.py           # 核对界面文字与 VS Code 中文版逐字相同（首次运行下载语言包到 target/）

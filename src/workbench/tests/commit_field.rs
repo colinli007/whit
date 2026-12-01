@@ -35,7 +35,7 @@ async fn up_and_down_go_through_the_committed_messages(cx: &mut TestAppContext) 
     harness.press("cmd-enter", cx);
     harness.wait_until_idle(cx).await;
     git(path, &["add", "b.txt"]);
-    harness.press("cmd-r", cx);
+    harness.refresh(cx);
     harness.wait_for(&[(Staged, "b.txt")], cx).await;
     harness.type_message("fix: b", cx);
     harness.press("cmd-enter", cx);
@@ -95,7 +95,7 @@ async fn pushing_without_an_upstream_asks_to_publish(cx: &mut TestAppContext) {
 
     // Not asked again.
     git(path, &["checkout", "--quiet", "-b", "second"]);
-    harness.press("cmd-r", cx);
+    harness.refresh(cx);
     harness.wait_until_idle(cx).await;
     harness.dispatch(crate::Push, cx);
     cx.run_until_parked();

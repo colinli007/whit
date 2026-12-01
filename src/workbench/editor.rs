@@ -6,25 +6,27 @@ use gpui_kit::component::{
     diff::{Diff, DiffHunkSeparator},
     h_flex,
     input::{Editor, EditorState},
-    menu::{DropdownMenu as _, PopupMenu},
+    menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu},
     v_flex,
 };
 use serde_json::Value;
 use gpui_kit::{TestSupportExt as _, prelude::FluentBuilder as _, *};
 
 use super::{
-    CommitView, LoadState, Repository, Workbench, git_blame, paths_of,
-    editor_group::{Rev, TabKey, display_path, home_dir},
+    CommitView, LoadState, Repository, Workbench, git_blame, paths_of, save_conflict, tab_actions,
+    tab_menu::tab_menu,
+    editor_group::{OutputTab, Rev, TabKey, display_path, home_dir},
     file_buffer::{Content, FileBuffer, Reopen},
     image_preview::render_preview,
     scm_panel::{TITLE_ACTION_SIZE, icon_button},
 };
 use crate::{
-    GoToNextChange, GoToPreviousChange, StageDiffFile, ToggleInlineView,
+    CloseAllTabsInGroup, CloseSavedTabs, ConfigureEditors, GoToNextChange, GoToPreviousChange,
+    ShowOpenTabs, StageDiffFile, ToggleInlineView, TogglePreviewEditors,
     ToggleUseInlineViewWhenSpaceIsLimited, UnstageDiffFile,
     codicons::Codicon,
     file_icons,
-    git::{ChangeGroup, StatusLetter},
+    git::{ChangeGroup, ChangedFile, StatusLetter},
     settings::SettingsStore,
     theme::{self, colors},
 };
@@ -33,9 +35,56 @@ use crate::{
 pub(super) const UNSUPPORTED_FILE: &str =
     "此文件是二进制文件或使用了不受支持的文本编码，所以无法在文本编辑器中显示。";
 
-/// What a tab shows of itself.
-struct TabLabel {
+/// Where a dragged tab goes: beside the tab at `index`, on `side`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct DropTarget {
+    index: usize,
+    right: bool,
+}
+
+/// A tab being dragged, and what its drag image shows.
+#[derive(Clone)]
+pub(super) struct DraggedTab {
+    key: TabKey,
     title: SharedString,
+    icon: TabIcon,
+}
+
+#[derive(Clone)]
+enum TabIcon {
+    Codicon(Codicon),
+    File(SharedString),
+}
+
+impl TabIcon {
+    fn render(&self) -> AnyElement {
+        match self {
+            TabIcon::Codicon(codicon) => Icon::new(*codicon).size(px(16.)).into_any_element(),
+            TabIcon::File(path) => img(path.clone()).size(px(16.)).flex_none().into_any_element(),
+        }
+    }
+}
+
+impl Render for DraggedTab {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        h_flex()
+            .h(px(35.))
+            .pl(px(10.))
+            .pr(px(10.))
+            .gap(px(6.))
+            .bg(theme.tab_active)
+            .text_color(theme.tab_active_foreground)
+            .text_size(px(13.))
+            .opacity(0.8)
+            .child(self.icon.render())
+            .child(self.title.clone())
+    }
+}
+
+/// What a tab shows of itself.
+pub(super) struct TabLabel {
+    pub(super) title: SharedString,
     /// The folder, for telling apart open files of the same name.
     folder: Option<SharedString>,
     /// A diff's status letter.
@@ -52,9 +101,8 @@ impl Workbench {
     pub(super) fn render_editor(&self, cx: &mut Context<Self>) -> AnyElement {
         let repository = self.repository.as_ref();
         let active = self.editors.group.active().cloned();
-        if repository.is_none() && active.is_none() {
-            return self.render_welcome(cx).into_any_element();
-        }
+        let welcome = (repository.is_none() && active.is_none())
+            .then(|| self.render_welcome(cx).into_any_element());
         let (danger, muted, background) = {
             let theme = cx.theme();
             (theme.danger, theme.muted_foreground, theme.background)
@@ -69,7 +117,17 @@ impl Workbench {
         };
         let message = repository.and_then(|repository| {
             match (&repository.load_state, &active) {
-                (_, Some(TabKey::File(_) | TabKey::Revision { .. } | TabKey::Settings)) => None,
+                (
+                    _,
+                    Some(
+                        TabKey::File(_)
+                        | TabKey::Revision { .. }
+                        | TabKey::Compare { .. }
+                        | TabKey::Settings
+                        | TabKey::SaveConflict(_)
+                        | TabKey::Output(_),
+                    ),
+                ) => None,
                 (_, Some(TabKey::Commit { .. })) => commit_error.map(|error| (error, danger)),
                 (LoadState::Failed(message), _) => Some((message.clone(), danger)),
                 (LoadState::Loading, _) if repository.snapshot.is_none() => {
@@ -82,12 +140,17 @@ impl Workbench {
                 _ => None,
             }
         });
-        let file = match self.editors.active_revision() {
-            Some(view) => {
+        let output = match &active {
+            Some(TabKey::Output(output)) => self.editors.outputs.get(output),
+            _ => None,
+        };
+        let file = match (self.editors.active_revision(), output) {
+            (Some(view), _) => {
                 let view = view.read(cx);
                 Some(render_content(view.content(), view.editor(), true, cx))
             }
-            None => self.editors.active_buffer().map(|buffer| {
+            (None, Some(view)) => Some(render_text(view.read(cx).editor(), true)),
+            (None, None) => self.editors.active_buffer().map(|buffer| {
                 let buffer = buffer.read(cx);
                 render_content(buffer.content(), buffer.editor(), false, cx)
             }),
@@ -105,9 +168,14 @@ impl Workbench {
             .size_full()
             .bg(background)
             .when_some(active, |this, active| {
-                let path = self.tab_path(&active);
+                // A comparison's path is its right side's, as a diff's.
+                let path = match &active {
+                    TabKey::Compare { right, .. } => right.clone(),
+                    _ => self.tab_path(&active),
+                };
                 // The settings page and a commit have no path to show.
-                let breadcrumbs = !matches!(active, TabKey::Settings | TabKey::Commit { .. });
+                let breadcrumbs =
+                    !matches!(active, TabKey::Settings | TabKey::Commit { .. } | TabKey::Output(_));
                 this.child(self.render_tab_bar(&active, cx))
                     .when(breadcrumbs, |this| this.child(render_breadcrumbs(&path, cx)))
             })
@@ -116,25 +184,23 @@ impl Workbench {
                     .relative()
                     .flex_1()
                     .min_h_0()
-                    // The diff stays mounted even while a file tab or nothing
-                    // is shown: it measures its viewport while painting and
-                    // asks for a relayout from there, which GPUI drops
-                    // mid-draw. Mounting it only once a diff tab is active can
-                    // leave it blank until some unrelated event redraws.
-                    .when_some(repository, |this, repository| {
-                        this.child(
-                            Diff::new(&repository.diff)
-                                .size_full()
-                                .header_visible(headers)
-                                .hunk_separator(DiffHunkSeparator::LineInfo)
-                                .change_colors(theme::colors::diff())
-                                // VS Code's macOS line height: the font size times 1.5.
-                                .line_height_ratio(1.5)
-                                .guides(theme::colors::guides())
-                                .overview_ruler(true)
-                                .border_0(),
-                        )
-                    })
+                    // The diff stays mounted whatever shows, the welcome page
+                    // too: it measures its viewport while painting and asks
+                    // for a relayout from there, which GPUI drops mid-draw.
+                    // Mounting it only once a diff tab is active can leave it
+                    // blank until some unrelated event redraws.
+                    .child(
+                        Diff::new(&self.editors.diff)
+                            .size_full()
+                            .header_visible(headers)
+                            .hunk_separator(DiffHunkSeparator::LineInfo)
+                            .change_colors(theme::colors::diff())
+                            // VS Code's macOS line height: the font size times 1.5.
+                            .line_height_ratio(1.5)
+                            .guides(theme::colors::guides())
+                            .overview_ruler(true)
+                            .border_0(),
+                    )
                     .when_some(file, |this, file| {
                         this.child(div().absolute().inset_0().bg(background).child(file))
                     })
@@ -146,6 +212,9 @@ impl Workbench {
                     })
                     .when_some(message, |this, (message, color)| {
                         this.child(centered_message("diff-message", message, color, background))
+                    })
+                    .when_some(welcome, |this, welcome| {
+                        this.child(div().absolute().inset_0().bg(background).child(welcome))
                     }),
             )
             .into_any_element()
@@ -153,12 +222,14 @@ impl Workbench {
 
     /// How a tab's path shows: a diff's as git names it, a file's relative
     /// to the repository or from `~` outside it.
-    fn tab_path(&self, key: &TabKey) -> SharedString {
+    pub(super) fn tab_path(&self, key: &TabKey) -> SharedString {
         match key {
             TabKey::Diff { path, .. } | TabKey::Revision { path, .. } => path.clone(),
             TabKey::Commit { hash } => self.commit_title(hash),
+            TabKey::Compare { left, right } => format!("{left} ↔ {right}").into(),
             TabKey::Settings => "设置".into(),
-            TabKey::File(path) => {
+            TabKey::Output(output) => output.title().into(),
+            TabKey::File(path) | TabKey::SaveConflict(path) => {
                 let root = self.repository.as_ref().map(|repository| repository.root.as_path());
                 display_path(path, root, home_dir().as_deref()).into()
             }
@@ -168,25 +239,52 @@ impl Workbench {
     fn render_tab_bar(&self, active: &TabKey, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
         let tab_bar = theme.tab_bar;
-        let tabs: Vec<AnyElement> = self
-            .editors
-            .group
+        let group = &self.editors.group;
+        // VS Code sets the sticky tabs off with `tab.lastPinnedBorder` when
+        // ordinary tabs follow them.
+        let last_sticky = (group.sticky_count() < group.tabs().len())
+            .then(|| group.sticky_count().checked_sub(1))
+            .flatten();
+        let tabs: Vec<AnyElement> = group
             .tabs()
             .iter()
-            .map(|key| {
+            .enumerate()
+            .map(|(ix, key)| {
                 let label = self.tab_label(key, cx);
-                self.render_tab(key, key == active, label, cx)
+                self.render_tab(ix, key, key == active, Some(ix) == last_sticky, label, cx)
             })
             .collect();
+        // Past the last tab, a drop moves the tab to the end.
+        let last = self.editors.group.tabs().len().saturating_sub(1);
+        let tail = div()
+            .id("editor-tabs-tail")
+            .test_support()
+            .flex_1()
+            .min_w(px(20.))
+            .h_full()
+            .on_drag_move(cx.listener(move |this, event: &DragMoveEvent<DraggedTab>, _, cx| {
+                if event.bounds.contains(&event.event.position) {
+                    this.set_drop_target(Some(DropTarget { index: last, right: true }), cx);
+                }
+            }))
+            .on_drop(cx.listener(|this, dragged: &DraggedTab, window, cx| {
+                this.drop_tab(&dragged.key, window, cx)
+            }));
         let tools = match active {
-            TabKey::Diff { .. } | TabKey::Commit { .. } => self
+            TabKey::Diff { .. } | TabKey::Commit { .. } | TabKey::Compare { .. } => self
                 .repository
                 .as_ref()
                 .map(|repository| self.render_diff_tools(repository, cx)),
             TabKey::Settings => Some(render_settings_tools(cx)),
             TabKey::File(_) => self.render_file_tools(cx),
             TabKey::Revision { path, .. } => Some(self.render_revision_tools(path, cx)),
+            TabKey::Output(_) => None,
+            TabKey::SaveConflict(path) => Some(self.render_save_conflict_tools(path, cx)),
         };
+        // Every tab's bar ends with 「更多操作...」.
+        let tools = tools
+            .unwrap_or_else(editor_actions)
+            .child(self.render_more_actions(active, cx));
 
         h_flex()
             .h(px(35.))
@@ -200,16 +298,19 @@ impl Workbench {
                     .min_w_0()
                     .overflow_x_scroll()
                     .track_scroll(&self.editors.tab_scroll)
-                    .children(tabs),
+                    .children(tabs)
+                    .child(tail),
             )
-            .children(tools)
+            .child(tools)
             .into_any_element()
     }
 
     fn render_tab(
         &self,
+        index: usize,
         key: &TabKey,
         is_active: bool,
+        last_sticky: bool,
         label: TabLabel,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -225,21 +326,61 @@ impl Workbench {
         let id = id.as_ref();
         let path = self.tab_path(key);
         let icon = match key {
-            TabKey::Settings => Icon::new(Codicon::Settings).size(px(16.)).into_any_element(),
-            TabKey::Commit { .. } => Icon::new(Codicon::DiffMultiple).size(px(16.)).into_any_element(),
-            _ => img(file_icons::icon_for(&path))
-                .size(px(16.))
-                .flex_none()
-                .into_any_element(),
+            TabKey::Settings => TabIcon::Codicon(Codicon::Settings),
+            TabKey::Commit { .. } => TabIcon::Codicon(Codicon::DiffMultiple),
+            TabKey::Compare { right, .. } => TabIcon::File(file_icons::icon_for(right)),
+            _ => TabIcon::File(file_icons::icon_for(&path)),
         };
+        let dragged = DraggedTab {
+            key: key.clone(),
+            title: label.title.clone(),
+            icon: icon.clone(),
+        };
+        let icon = icon.render();
+        // VS Code's 1px line beside the tab a drag would drop at
+        // (`tab.dragAndDropBorder`), on the half the pointer is over.
+        let drop_line = self
+            .editors
+            .drop_target
+            .filter(|target| target.index == index && cx.has_active_drag())
+            .map(|target| {
+                div()
+                    .id(SharedString::from(format!("{id}-drop-{}", if target.right { "right" } else { "left" })))
+                    .test_support()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .w(px(1.))
+                    .map(|this| if target.right { this.right_0() } else { this.left_0() })
+                    .bg(colors::tab_drag_and_drop_border())
+            });
         let tooltip: SharedString = if label.deleted {
             format!("{path} (已删除)").into()
         } else {
             path
         };
+        let sticky = self.editors.group.is_sticky(key);
         // VS Code's dirty dot takes the close button's place until the
-        // pointer is over the tab.
-        let slot = if label.dirty && !hovered {
+        // pointer is over the tab. A sticky tab has its pin there instead,
+        // always shown, dirty while the file has unsaved edits.
+        let slot = if sticky {
+            let unstick = key.clone();
+            let icon = if label.dirty && !hovered {
+                Codicon::PinnedDirty
+            } else {
+                Codicon::Pinned
+            };
+            Button::new(SharedString::from(format!("{id}-unpin")))
+                .ghost()
+                .xsmall()
+                .icon(Icon::new(icon))
+                .tooltip("取消固定编辑器")
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.unstick_tab(&unstick, cx)
+                }))
+                .into_any_element()
+        } else if label.dirty && !hovered {
             div()
                 .id(SharedString::from(format!("{id}-dirty")))
                 .test_support()
@@ -265,11 +406,16 @@ impl Workbench {
         let hover_key = key.clone();
         let click_key = key.clone();
         let middle_key = key.clone();
+        let enable_preview = SettingsStore::global(cx).values().enable_preview;
+        let menu_sections = tab_menu(key, &self.editors.group, enable_preview);
+        let (menu_target, menu_this, menu_focus) =
+            (key.clone(), cx.entity().downgrade(), self.focus_handle.clone());
 
         h_flex()
             .id(SharedString::from(id.to_owned()))
             .test_support()
             .aria_label(label.title.clone())
+            .relative()
             .h_full()
             .flex_none()
             .pl(px(10.))
@@ -278,7 +424,11 @@ impl Workbench {
             .bg(background)
             .text_color(foreground)
             .border_r_1()
-            .border_color(theme::colors::tab_border())
+            .border_color(if last_sticky {
+                theme::colors::tab_last_pinned_border()
+            } else {
+                theme::colors::tab_border()
+            })
             .cursor_pointer()
             .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                 let editors = &mut this.editors;
@@ -293,18 +443,44 @@ impl Workbench {
             // A double click keeps a preview tab, as in VS Code.
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                 if event.click_count() >= 2 {
-                    this.pin_tab(&click_key, cx);
+                    this.keep_tab(&click_key, cx);
                 }
                 this.activate_tab(&click_key, window, cx);
             }))
+            // Not a sticky tab, VS Code's `preventPinnedEditorClose`.
             .on_mouse_down(
                 MouseButton::Middle,
                 cx.listener(move |this, _, window, cx| {
-                    this.request_close_tab(middle_key.clone(), window, cx)
+                    if !this.editors.group.is_sticky(&middle_key) {
+                        this.request_close_tab(middle_key.clone(), window, cx)
+                    }
                 }),
             )
             .tooltip(move |window, cx| {
                 gpui_kit::component::tooltip::Tooltip::new(tooltip.clone()).build(window, cx)
+            })
+            .on_drag(dragged, |dragged, _, _, cx| cx.new(|_| dragged.clone()))
+            .on_drag_move(cx.listener(move |this, event: &DragMoveEvent<DraggedTab>, _, cx| {
+                let bounds = event.bounds;
+                let pointer = event.event.position;
+                if bounds.contains(&pointer) {
+                    // VS Code's `getTabDragOverLocation`: the left half or the right.
+                    let right = pointer.x - bounds.left() > bounds.size.width / 2.;
+                    this.set_drop_target(Some(DropTarget { index, right }), cx);
+                }
+            }))
+            .on_drop(cx.listener(|this, dragged: &DraggedTab, window, cx| {
+                this.drop_tab(&dragged.key, window, cx)
+            }))
+            .children(drop_line)
+            // The menu acts on this tab; the active one stays.
+            .context_menu(move |menu, _, _| {
+                tab_actions::tab_context_menu(
+                    menu.action_context(menu_focus.clone()),
+                    &menu_this,
+                    &menu_target,
+                    &menu_sections,
+                )
             })
             .child(icon)
             .child(
@@ -338,7 +514,7 @@ impl Workbench {
             .into_any_element()
     }
 
-    fn tab_label(&self, key: &TabKey, cx: &App) -> TabLabel {
+    pub(super) fn tab_label(&self, key: &TabKey, cx: &App) -> TabLabel {
         let title = |key: &TabKey| -> SharedString {
             let path = self.tab_path(key);
             let name = path.rsplit('/').next().unwrap_or_default().to_owned();
@@ -348,8 +524,14 @@ impl Workbench {
                     Some(suffix) => format!("{name} ({suffix})").into(),
                     None => name.into(),
                 },
-                TabKey::Settings => name.into(),
+                TabKey::Settings | TabKey::Output(_) => name.into(),
                 TabKey::Commit { .. } => path,
+                // VS Code's `sideBySideLabels`, 「{0} ↔ {1}」.
+                TabKey::Compare { left, right } => {
+                    let name = |path: &str| path.rsplit('/').next().unwrap_or_default().to_owned();
+                    format!("{} ↔ {}", name(left), name(right)).into()
+                }
+                TabKey::SaveConflict(path) => save_conflict::title(path).into(),
                 TabKey::Diff { group, .. } => {
                     let side = match group {
                         ChangeGroup::Staged => "索引",
@@ -382,7 +564,12 @@ impl Workbench {
                 false,
                 false,
             ),
-            TabKey::Revision { .. } | TabKey::Settings | TabKey::Commit { .. } => (None, false, false),
+            TabKey::Revision { .. }
+            | TabKey::Settings
+            | TabKey::Commit { .. }
+            | TabKey::Compare { .. }
+            | TabKey::SaveConflict(_)
+            | TabKey::Output(_) => (None, false, false),
             TabKey::File(path) => {
                 let buffer = self.editors.buffers.get(path).map(|open| open.buffer.read(cx));
                 (
@@ -401,6 +588,31 @@ impl Workbench {
         }
     }
 
+    fn set_drop_target(&mut self, target: Option<DropTarget>, cx: &mut Context<Self>) {
+        // A drag moves every frame: only a change redraws.
+        if self.editors.drop_target != target {
+            self.editors.drop_target = target;
+            cx.notify();
+        }
+    }
+
+    /// A tab dropped where the line is: moved there, as VS Code's `onDrop`
+    /// takes one place off when the tab came from the left, and active.
+    fn drop_tab(&mut self, key: &TabKey, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(target) = self.editors.drop_target.take() else {
+            return;
+        };
+        let Some(from) = self.editors.group.tabs().iter().position(|tab| tab == key) else {
+            return;
+        };
+        let mut to = target.index + usize::from(target.right);
+        if from < to {
+            to -= 1;
+        }
+        self.editors.group.move_to(key, to);
+        self.activate_tab(key, window, cx);
+    }
+
     /// A commit tab's title, VS Code's `<short hash> - <subject>`; the hash
     /// alone until the commit is read.
     pub(super) fn commit_title(&self, hash: &SharedString) -> SharedString {
@@ -416,33 +628,16 @@ impl Workbench {
     /// first), the previous and next change (10, 11), the whitespace and
     /// unchanged-region toggles (20, 22) and 「更多操作...」. A commit tab, a
     /// multi-diff editor, has the change buttons and the inline toggle.
-    fn render_diff_tools(&self, repository: &Repository, cx: &mut Context<Self>) -> AnyElement {
+    fn render_diff_tools(&self, repository: &Repository, cx: &mut Context<Self>) -> Div {
         let active = self.editors.group.active();
         let commit = matches!(active, Some(TabKey::Commit { .. }));
-        let diff = repository.diff.read(cx);
-        let (has_changes, narrow) = (diff.has_changes(), diff.breakpoint_reached());
+        let has_changes = self.editors.diff.read(cx).has_changes();
         let values = SettingsStore::global(cx).values().clone();
         // As on the change's row, a deleted file has nothing to open.
         let open_path = repository
             .diff_of(active)
             .filter(|changed| changed.letter != StatusLetter::Deleted)
             .map(|changed| changed.file.path().clone());
-        // VS Code's `git.stage` and `git.unstage` in the menu's `2_git`: the
-        // first on a diff whose right side is the working file, the second
-        // on one whose right side is the index.
-        let git_item = match active {
-            Some(TabKey::Diff {
-                group: ChangeGroup::Changes,
-                ..
-            }) => Some(("暂存更改", Box::new(StageDiffFile) as Box<dyn Action>)),
-            Some(TabKey::Diff {
-                group: ChangeGroup::Staged,
-                ..
-            }) => Some(("取消暂存更改", Box::new(UnstageDiffFile) as Box<dyn Action>)),
-            _ => None,
-        };
-        let busy = repository.is_busy();
-        let focus = self.focus_handle.clone();
         // An image has no changes to step through or lay out inline.
         let text = !self.is_image_diff();
         let change_button = |id: &'static str, icon, label: &str, key: &str| {
@@ -516,36 +711,103 @@ impl Workbench {
                         this.write_setting(id, Value::Bool(!hide), window, cx);
                     })),
                 )
-                .child(
-                    title_action("diff-more", Codicon::Ellipsis, "更多操作...").dropdown_menu(
-                        move |menu: PopupMenu, _, _| {
-                            menu.action_context(focus.clone())
-                                .menu_with_check(
-                                    "内联视图",
-                                    !values.diff_render_side_by_side,
-                                    Box::new(ToggleInlineView),
-                                )
-                                .when(narrow, |menu| {
-                                    menu.menu_with_check(
-                                        "空间受限时使用内联视图",
-                                        values.diff_use_inline_view_when_space_is_limited,
-                                        Box::new(ToggleUseInlineViewWhenSpaceIsLimited),
-                                    )
-                                })
-                                .when_some(git_item.as_ref(), |menu, (label, action)| {
-                                    menu.separator()
-                                        .menu_with_disabled(*label, action.boxed_clone(), busy)
-                                })
-                        },
-                    ),
-                )
             })
-            .into_any_element()
+    }
+
+    /// 「更多操作...」, the end of every tab's bar: VS Code's `EditorTitle`
+    /// menu, its groups in order. A text diff has its own two first
+    /// (`1_diff`); git's stage items follow (`2_git`); then the editor
+    /// area's (`3_open`, `5_close`, `7_settings`, `9_configure`).
+    fn render_more_actions(&self, active: &TabKey, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let values = SettingsStore::global(cx).values().clone();
+        let diff = matches!(active, TabKey::Diff { .. } | TabKey::Compare { .. }) && !self.is_image_diff();
+        let narrow = self.editors.diff.read(cx).breakpoint_reached();
+        let git_items = self.git_items(active);
+        let busy = self.repository.as_ref().is_some_and(Repository::is_busy);
+        let focus = self.focus_handle.clone();
+        title_action("editor-more", Codicon::Ellipsis, "更多操作...").dropdown_menu(
+            move |menu: PopupMenu, _, _| {
+                menu.action_context(focus.clone())
+                    .when(diff, |menu| {
+                        menu.menu_with_check(
+                            "内联视图",
+                            !values.diff_render_side_by_side,
+                            Box::new(ToggleInlineView),
+                        )
+                        .when(narrow, |menu| {
+                            menu.menu_with_check(
+                                "空间受限时使用内联视图",
+                                values.diff_use_inline_view_when_space_is_limited,
+                                Box::new(ToggleUseInlineViewWhenSpaceIsLimited),
+                            )
+                        })
+                        .separator()
+                    })
+                    .when(!git_items.is_empty(), |mut menu| {
+                        for (label, action) in &git_items {
+                            menu = menu.menu_with_disabled(*label, action.boxed_clone(), busy);
+                        }
+                        menu.separator()
+                    })
+                    .menu("显示打开的编辑器", Box::new(ShowOpenTabs))
+                    .separator()
+                    .menu("全部关闭", Box::new(CloseAllTabsInGroup))
+                    .menu("关闭已保存", Box::new(CloseSavedTabs))
+                    .separator()
+                    .menu_with_check(
+                        "启用预览编辑器",
+                        values.enable_preview,
+                        Box::new(TogglePreviewEditors),
+                    )
+                    .separator()
+                    .menu("配置编辑器", Box::new(ConfigureEditors))
+            },
+        )
+    }
+
+    /// git's `git.stage` and `git.unstage` in 「更多操作...」 (`2_git`): on a
+    /// diff, by the side the right one is, the working file or the index;
+    /// on a file's tab, by the groups the file is in (`file-editor`「文件标签
+    /// 的暂存操作」).
+    fn git_items(&self, active: &TabKey) -> Vec<(&'static str, Box<dyn Action>)> {
+        let stage = || ("暂存更改", Box::new(StageDiffFile) as Box<dyn Action>);
+        let unstage = || ("取消暂存更改", Box::new(UnstageDiffFile) as Box<dyn Action>);
+        match active {
+            TabKey::Diff { group: ChangeGroup::Changes, .. } => vec![stage()],
+            TabKey::Diff { group: ChangeGroup::Staged, .. } => vec![unstage()],
+            TabKey::File(_) => [
+                self.active_change(ChangeGroup::Changes).map(|_| stage()),
+                self.active_change(ChangeGroup::Staged).map(|_| unstage()),
+            ]
+            .into_iter()
+            .flatten()
+            .collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// A 「解决保存冲突」 tab's buttons, VS Code's `acceptLocalChanges` and
+    /// `revertLocalChanges`.
+    fn render_save_conflict_tools(&self, path: &std::sync::Arc<std::path::Path>, cx: &mut Context<Self>) -> Div {
+        let (accept, revert) = (path.clone(), path.clone());
+        editor_actions()
+            .child(
+                title_action("accept-local-changes", Codicon::Check, "使用所做的更改并覆盖文件内容")
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.accept_local_changes(accept.clone(), window, cx)
+                    })),
+            )
+            .child(
+                title_action("revert-local-changes", Codicon::Discard, "放弃所做的更改并恢复到文件内容")
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.revert_local_changes(revert.clone(), window, cx)
+                    })),
+            )
     }
 
     /// A revision tab's 「打开文件」, as on a diff tab: the file as it is on
     /// disk, unless the change deleted it.
-    fn render_revision_tools(&self, path: &SharedString, cx: &mut Context<Self>) -> AnyElement {
+    fn render_revision_tools(&self, path: &SharedString, cx: &mut Context<Self>) -> Div {
         let deleted = self.repository.as_ref().is_none_or(|repository| {
             repository.files().iter().any(|changed| {
                 changed.file.path() == path && changed.letter == StatusLetter::Deleted
@@ -562,33 +824,28 @@ impl Workbench {
                     ),
                 )
             })
-            .into_any_element()
     }
 
     /// An SVG tab's switch between the image preview and its source text,
     /// VS Code's `imagePreview.reopenAsText` and `reopenAsPreview`.
-    fn render_file_tools(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn render_file_tools(&self, cx: &mut Context<Self>) -> Option<Div> {
         let buffer = self.editors.active_buffer()?.clone();
         let (icon, tooltip) = match buffer.read(cx).can_reopen(cx)? {
             Reopen::AsText => (Codicon::GoToFile, "以源文本形式重新打开"),
             Reopen::AsPreview => (Codicon::Preview, "以图像预览形式重新打开"),
         };
         Some(
-            editor_actions()
-                .child(title_action("reopen-file", icon, tooltip).on_click(cx.listener(
-                    move |this, _, window, cx| {
-                        buffer.update(cx, |buffer, cx| buffer.reopen(window, cx));
-                        this.focus_active_tab(window, cx);
-                    },
-                )))
-                .into_any_element(),
+            editor_actions().child(title_action("reopen-file", icon, tooltip).on_click(cx.listener(
+                move |this, _, window, cx| {
+                    buffer.update(cx, |buffer, cx| buffer.reopen(window, cx));
+                    this.focus_active_tab(window, cx);
+                },
+            ))),
         )
     }
 
     fn move_to_change(&mut self, next: bool, cx: &mut Context<Self>) {
-        if let Some(repository) = self.repository.as_ref() {
-            repository.diff.update(cx, |diff, cx| diff.go_to_change(next, cx));
-        }
+        self.editors.diff.update(cx, |diff, cx| diff.go_to_change(next, cx));
     }
 
     /// ⌥F5 and ⇧⌥F5: on whatever has the keyboard, while a diff shows.
@@ -614,7 +871,7 @@ impl Workbench {
     fn shows_diff(&self) -> bool {
         matches!(
             self.editors.group.active(),
-            Some(TabKey::Diff { .. } | TabKey::Commit { .. })
+            Some(TabKey::Diff { .. } | TabKey::Commit { .. } | TabKey::Compare { .. })
         ) && !self.is_image_diff()
     }
 
@@ -636,16 +893,27 @@ impl Workbench {
         self.write_setting(id, Value::Bool(!inline), window, cx);
     }
 
-    /// The diff menu's 「暂存更改」, the row button's: the whole file.
+    /// The change in `group` the active tab shows: a diff's of that group,
+    /// or a file tab's file there.
+    fn active_change(&self, group: ChangeGroup) -> Option<&ChangedFile> {
+        let repository = self.repository.as_ref()?;
+        match self.editors.group.active()? {
+            TabKey::Diff { group: shown, .. } if *shown == group => self.active_diff(),
+            TabKey::File(path) => repository.file(group, &repository.relative(path)?),
+            _ => None,
+        }
+    }
+
+    /// 「暂存更改」 of 「更多操作...」, the row button's: the whole file.
     pub(super) fn stage_diff_file(&mut self, _: &StageDiffFile, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(changed) = self.active_diff().cloned() {
+        if let Some(changed) = self.active_change(ChangeGroup::Changes).cloned() {
             self.stage_changes(vec![changed], window, cx);
         }
     }
 
-    /// The diff menu's 「取消暂存更改」.
+    /// 「取消暂存更改」 of 「更多操作...」.
     pub(super) fn unstage_diff_file(&mut self, _: &UnstageDiffFile, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(changed) = self.active_diff() {
+        if let Some(changed) = self.active_change(ChangeGroup::Staged) {
             let paths = vec![paths_of(changed)];
             self.unstage(paths, window, cx);
         }
@@ -673,22 +941,24 @@ pub(super) fn tab_id(key: &TabKey) -> SharedString {
             format!("tab-{rev}-{path}").into()
         }
         TabKey::Commit { hash } => format!("tab-commit-{hash}").into(),
+        TabKey::Compare { left, right } => format!("tab-compare-{left}-{right}").into(),
         TabKey::Settings => "tab-settings".into(),
+        TabKey::Output(OutputTab::GitLog) => "tab-git-log".into(),
+        TabKey::Output(OutputTab::CommandOutput(millis)) => format!("tab-git-error-{millis}").into(),
+        TabKey::SaveConflict(path) => format!("tab-conflict-{}", path.display()).into(),
     }
 }
 
 /// The settings tab's button: VS Code's 「打开设置 (json)」, its
 /// `preferences-open-settings` icon being `go-to-file`.
-fn render_settings_tools(cx: &mut Context<Workbench>) -> AnyElement {
-    editor_actions()
-        .child(
-            title_action("settings-open-json", Codicon::GoToFile, "打开设置 (json)").on_click(
-                cx.listener(|this, _, window, cx| {
-                    this.open_user_settings_json(&crate::OpenUserSettingsJson, window, cx)
-                }),
-            ),
-        )
-        .into_any_element()
+fn render_settings_tools(cx: &mut Context<Workbench>) -> Div {
+    editor_actions().child(
+        title_action("settings-open-json", Codicon::GoToFile, "打开设置 (json)").on_click(
+            cx.listener(|this, _, window, cx| {
+                this.open_user_settings_json(&crate::OpenUserSettingsJson, window, cx)
+            }),
+        ),
+    )
 }
 
 /// The tab bar's actions as VS Code lays out `.editor-actions`: `padding: 0
@@ -703,6 +973,16 @@ fn title_action(id: &'static str, icon: impl Into<Icon>, tooltip: &'static str) 
     icon_button(id, icon, TITLE_ACTION_SIZE, false).tooltip(tooltip)
 }
 
+/// Text in the code editor, as a file, a revision and git's output show.
+fn render_text(editor: &Entity<EditorState>, readonly: bool) -> AnyElement {
+    Editor::new(editor)
+        .size_full()
+        .bordered(false)
+        .appearance(false)
+        .readonly(readonly)
+        .into_any_element()
+}
+
 /// A file or revision tab's content: its editor, or why there is none.
 fn render_content(
     content: &Content,
@@ -714,12 +994,7 @@ fn render_content(
     let (muted, danger, background) = (theme.muted_foreground, theme.danger, theme.background);
     match content {
         Content::Loading => div().into_any_element(),
-        Content::Text(_) => Editor::new(editor.expect("text has an editor"))
-            .size_full()
-            .bordered(false)
-            .appearance(false)
-            .readonly(readonly)
-            .into_any_element(),
+        Content::Text(_) => render_text(editor.expect("text has an editor"), readonly),
         Content::Image(image) => render_preview("image-preview", Some(image), cx),
         Content::Unsupported => {
             centered_message("file-message", UNSUPPORTED_FILE.into(), muted, background)

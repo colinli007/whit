@@ -161,7 +161,7 @@ async fn a_staged_line_says_so(cx: &mut TestAppContext) {
     let path = repository.path();
     write(path, "a.txt", "one\nTWO\nstaged\nFOUR\nfive\n");
     git(path, &["add", "a.txt"]);
-    harness.press("cmd-r", cx);
+    harness.refresh(cx);
     harness.wait_for(&[(Staged, "a.txt")], cx).await;
     harness.open_file("a.txt", cx);
     harness.move_to(2, cx);
@@ -174,14 +174,14 @@ async fn committing_the_line_updates_it(cx: &mut TestAppContext) {
     let Blamed { repository, harness, .. } = blamed(cx).await;
     let path = repository.path();
     write(path, "a.txt", "one\nTWO\nthree\nFOUR\nnew five\n");
-    harness.press("cmd-r", cx);
+    harness.refresh(cx);
     harness.wait_for(&[(Changes, "a.txt")], cx).await;
     harness.open_file("a.txt", cx);
     harness.move_to(4, cx);
     assert_eq!(harness.primary(cx), Some(LineBlame::Uncommitted));
 
     let third = commit(path, "third");
-    harness.press("cmd-r", cx);
+    harness.refresh(cx);
     harness.wait_for(&[], cx).await;
     cx.run_until_parked();
     assert_eq!(hash(harness.primary(cx)), Some(third));
@@ -242,7 +242,7 @@ async fn only_files_git_tracks_take_blame(cx: &mut TestAppContext) {
     let path = repository.path();
     write(path, "new.txt", "new\n");
     write(path, "b.txt", "b\n");
-    harness.press("cmd-r", cx);
+    harness.refresh(cx);
     harness.wait_for(&[(Changes, "b.txt"), (Changes, "new.txt")], cx).await;
 
     harness.open_file("new.txt", cx);
@@ -253,7 +253,7 @@ async fn only_files_git_tracks_take_blame(cx: &mut TestAppContext) {
     let view = harness.view.clone();
     let key = TabKey::File(outside.path().join("out.txt").into());
     harness.update(cx, |window, cx| {
-        view.update(cx, |view, cx| view.open_tab(key, false, window, cx))
+        view.update(cx, |view, cx| view.open_tab(key, OpenAs::Open, window, cx))
     });
     cx.run_until_parked();
     assert!(harness.blame(cx).is_none(), "outside the repository");
@@ -262,7 +262,7 @@ async fn only_files_git_tracks_take_blame(cx: &mut TestAppContext) {
     assert!(harness.blame(cx).is_some());
     let view = harness.view.clone();
     harness.update(cx, |window, cx| {
-        view.update(cx, |view, cx| view.open_tab(diff_tab(Changes, "b.txt"), false, window, cx))
+        view.update(cx, |view, cx| view.open_tab(diff_tab(Changes, "b.txt"), OpenAs::Open, window, cx))
     });
     cx.run_until_parked();
     assert!(harness.blame(cx).is_none(), "a diff tab");
@@ -285,7 +285,7 @@ async fn moving_the_cursor_reads_no_blame(cx: &mut TestAppContext) {
     // Another tab and back: the blame read before serves again.
     write(repository.path(), "b.txt", "b\n");
     commit(repository.path(), "b");
-    harness.press("cmd-r", cx);
+    harness.refresh(cx);
     harness.wait_for(&[], cx).await;
     // HEAD moved: every blame goes, and the file is read once more.
     harness.move_to(1, cx);

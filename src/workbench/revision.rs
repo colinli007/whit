@@ -16,10 +16,11 @@ use super::{
     file_buffer::{Content, Decoded, decode},
     image_preview::{PreviewImage, image_format},
 };
-use crate::git;
+use crate::git::{self, log::GitLog};
 
 pub(crate) struct RevisionView {
     root: PathBuf,
+    log: GitLog,
     path: SharedString,
     rev: Rev,
     editor: Entity<EditorState>,
@@ -34,6 +35,7 @@ pub(crate) struct RevisionView {
 impl RevisionView {
     pub(crate) fn open(
         root: PathBuf,
+        log: GitLog,
         path: SharedString,
         rev: Rev,
         window: &mut Window,
@@ -50,6 +52,7 @@ impl RevisionView {
             cx.on_release(|this, cx| this.release_image(cx)).detach();
             let mut view = Self {
                 root,
+                log,
                 path,
                 rev,
                 editor,
@@ -105,7 +108,7 @@ impl RevisionView {
     pub(crate) fn load(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let root = self.root.clone();
         let object = self.rev.object(&self.path);
-        let read = cx.background_spawn(async move {
+        let read = super::spawn_git(cx.background_executor(), &self.log, move || {
             // A version that is not there reads as empty, as VS Code's git
             // file system answers for an object it cannot find.
             git::objects(&root, &[object])

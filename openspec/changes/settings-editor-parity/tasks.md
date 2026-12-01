@@ -54,4 +54,4 @@
 ## Workflow follow-up
 
 - proposal「已定的取舍」四项都已定，实施时照规格。
-- 实施完成后执行 `/opsx:archive settings-editor-parity`，把增量规格合并进 `openspec/specs/`。和 `diff-editor-parity`、`editor-tabs-parity` 同时修改「设置项的显示」，归档时按本提案的场景、它们的表格行合并。
+- 实施完成后执行 `/openspec-archive-change settings-editor-parity`，把增量规格合并进 `openspec/specs/`。和 `diff-editor-parity`、`editor-tabs-parity` 同时修改「设置项的显示」，归档时按本提案的场景、它们的表格行合并。

@@ -50,14 +50,16 @@ impl Harness {
         cx.run_until_parked();
     }
 
-    async fn wait_for_branch(&self, label: &str, cx: &mut TestAppContext) {
-        let label = label.to_owned();
-        cx.wait_for(self.handle, TIMEOUT, move |window, _| {
-            window
-                .try_find("status-branch")
-                .is_some_and(|branch| branch.label() == Some(label.as_str()))
+    /// The commit field's placeholder, which names HEAD.
+    fn commit_placeholder(&self, cx: &mut TestAppContext) -> String {
+        self.view.read_with(cx, |view, cx| {
+            let repository = view.repository.as_ref().expect("a repository");
+            repository.message.read(cx).presentation().placeholder().to_string()
         })
-        .await;
+    }
+
+    async fn wait_for_branch(&self, label: &str, cx: &mut TestAppContext) {
+        self.wait_for_status("status-branch", label, cx).await;
     }
 }
 
@@ -103,11 +105,11 @@ async fn a_remote_branch_is_tracked_or_its_local_branch_checked_out(cx: &mut Tes
     harness.choose("origin/dev", cx).await;
     harness.wait_until_idle(cx).await;
     harness.wait_for_branch("dev", cx).await;
-    assert_eq!(harness.label("status-sync", cx).as_deref(), Some("0↓ 0↑"));
+    assert_eq!(harness.status_text("status-sync", cx).as_deref(), Some(""));
 
     // Now one does: choosing origin/dev from main checks it out again.
     git(path, &["checkout", "--quiet", "main"]);
-    harness.press("cmd-r", cx);
+    harness.refresh(cx);
     harness.wait_for_branch("main", cx).await;
     harness.click("status-branch", cx);
     harness.choose("origin/dev", cx).await;
@@ -202,7 +204,7 @@ impl Harness {
         self.key("enter", cx);
     }
 
-    fn has_element(&self, id: &'static str, cx: &mut TestAppContext) -> bool {
+    pub(super) fn has_element(&self, id: &'static str, cx: &mut TestAppContext) -> bool {
         self.update(cx, |window, cx| {
             window.render_frame(cx);
             window.try_find(id).is_some()
@@ -221,6 +223,7 @@ impl Harness {
 async fn a_name_typed_in_the_checkout_picker_creates_the_branch(cx: &mut TestAppContext) {
     let repository = branch_repository();
     let path = repository.path();
+    let _remote = add_remote(path);
     let harness = open_window(Some(path.to_path_buf()), cx);
     harness.wait_for(&[], cx).await;
 
@@ -230,11 +233,14 @@ async fn a_name_typed_in_the_checkout_picker_creates_the_branch(cx: &mut TestApp
     harness.choose("创建新分支...", cx).await;
     harness.wait_until_idle(cx).await;
     harness.wait_for_branch("feature/login", cx).await;
-    // A new branch has no upstream: the button offers to publish it.
+    // A new branch has no upstream: the button offers to publish it, and
+    // the status bar the cloud alone, saying so in its tooltip.
     harness.wait_for_element("publish-branch", cx).await;
-    assert_eq!(
-        harness.label("status-sync", cx).as_deref(),
-        Some("发布分支")
+    assert_eq!(harness.status_text("status-sync", cx).as_deref(), Some(""));
+    assert!(
+        harness
+            .label("status-sync", cx)
+            .is_some_and(|tooltip| tooltip.ends_with(" (Git) - 发布分支"))
     );
 }
 
@@ -251,12 +257,38 @@ async fn creating_a_branch_asks_for_its_name(cx: &mut TestAppContext) {
     harness.wait_until_idle(cx).await;
     harness.wait_for_branch("fix-login", cx).await;
 
-    // An existing name is refused: Enter leaves the box open.
+    // An existing name: Enter takes it and git refuses, as in VS Code.
     harness.dispatch(CreateBranch, cx);
     harness.answer_input("dev", cx).await;
-    assert!(harness.has_quick_input(cx));
-    harness.key("escape", cx);
+    assert!(!harness.has_quick_input(cx));
+    harness.wait_until_idle(cx).await;
+    assert_eq!(
+        cx.pending_prompt().map(|prompt| prompt.0).as_deref(),
+        Some("Git: fatal: a branch named 'dev' already exists")
+    );
+    cx.simulate_prompt_answer("取消");
     assert_eq!(head(path), "fix-login");
+}
+
+#[gpui_kit::test]
+async fn renaming_to_a_taken_name(cx: &mut TestAppContext) {
+    let repository = branch_repository();
+    let path = repository.path();
+    git(path, &["checkout", "--quiet", "-b", "feat"]);
+    let harness = open_window(Some(path.to_path_buf()), cx);
+    harness.wait_for(&[], cx).await;
+
+    // Git 2.50 says `a branch named`, which VS Code's case-sensitive match
+    // misses: the error box, as there.
+    harness.dispatch(RenameBranch, cx);
+    harness.answer_input("dev", cx).await;
+    harness.wait_until_idle(cx).await;
+    assert_eq!(
+        cx.pending_prompt().map(|prompt| prompt.0).as_deref(),
+        Some("Git: fatal: a branch named 'dev' already exists")
+    );
+    cx.simulate_prompt_answer("取消");
+    assert_eq!(head(path), "feat");
 }
 
 #[gpui_kit::test]
@@ -310,9 +342,13 @@ async fn checking_out_detached_shows_the_commit(cx: &mut TestAppContext) {
     let dev = git_output(path, &["rev-parse", "dev"]);
     harness.wait_for_branch(&dev[..8], cx).await;
     assert_eq!(head(path), "HEAD");
+    assert_eq!(
+        harness.commit_placeholder(cx),
+        format!("消息(⌘Enter 在“{}”提交)", &dev[..8])
+    );
 
-    // Detached, there is no branch to sync or publish.
-    assert!(!harness.has_element("status-sync", cx));
+    // Without a remote there is no sync item, detached or not.
+    assert_eq!(harness.status_text("status-sync", cx), None);
     harness.click("scm-more", cx);
     harness.update(cx, |window, cx| {
         window.render_frame(cx);
@@ -320,6 +356,22 @@ async fn checking_out_detached_shows_the_commit(cx: &mut TestAppContext) {
         assert!(menu.try_find_by_label("推送").is_some());
         assert!(menu.try_find_by_label("发布分支").is_none());
     });
+}
+
+#[gpui_kit::test]
+async fn checking_out_a_tag_names_it(cx: &mut TestAppContext) {
+    let repository = branch_repository();
+    let path = repository.path();
+    git(path, &["tag", "v1.0", "dev"]);
+    let harness = open_window(Some(path.to_path_buf()), cx);
+    harness.wait_for(&[], cx).await;
+
+    harness.click("status-branch", cx);
+    harness.choose("v1.0", cx).await;
+    harness.wait_until_idle(cx).await;
+    harness.wait_for_branch("v1.0", cx).await;
+    assert_eq!(head(path), "HEAD");
+    assert_eq!(harness.commit_placeholder(cx), "消息(⌘Enter 在“v1.0”提交)");
 }
 
 #[gpui_kit::test]
@@ -336,7 +388,7 @@ async fn renaming_the_current_branch(cx: &mut TestAppContext) {
 
     // Detached, there is no branch to rename.
     git(path, &["checkout", "--quiet", "--detach"]);
-    harness.press("cmd-r", cx);
+    harness.refresh(cx);
     harness.wait_until_idle(cx).await;
     let commit = git_output(path, &["rev-parse", "HEAD"]);
     harness.wait_for_branch(&commit[..8], cx).await;
@@ -424,15 +476,68 @@ async fn merging_without_and_with_conflicts(cx: &mut TestAppContext) {
     // Now `dev` conflicts with `main`.
     write(path, "a.txt", "uno\n2\n3\n");
     commit_all(path);
-    harness.press("cmd-r", cx);
+    harness.refresh(cx);
     harness.wait_until_idle(cx).await;
+    // From the explorer, 「显示更改」 brings the changes back.
+    harness.dispatch(crate::ShowExplorer, cx);
+    cx.run_until_parked();
+    assert!(!harness.has_element("scm-more", cx));
     let notifications = harness.notification_count(cx);
     harness.dispatch(MergeBranch, cx);
     harness.choose("dev", cx).await;
     harness.wait_until_idle(cx).await;
     harness.wait_for(&[(Merge, "a.txt")], cx).await;
     assert_eq!(harness.notification_count(cx), notifications + 1);
+    harness.notices_shown(cx);
+    harness.click("failure-show-changes", cx);
+    cx.run_until_parked();
     harness.wait_for_element("continue", cx).await;
+    assert_eq!(harness.status_text("status-branch", cx).as_deref(), Some("main!"));
+}
+
+#[gpui_kit::test]
+async fn a_pull_that_conflicts_warns(cx: &mut TestAppContext) {
+    let repository = branch_repository();
+    let path = repository.path();
+    git(path, &["config", "pull.rebase", "false"]);
+    let remote = add_remote(path);
+    let other = crate::git::fixtures::clone_of(remote.path());
+    write(other.path(), "a.txt", "theirs\n2\n3\n");
+    commit_all(other.path());
+    git(other.path(), &["push", "--quiet"]);
+    write(path, "a.txt", "ours\n2\n3\n");
+    commit_all(path);
+    let harness = open_window(Some(path.to_path_buf()), cx);
+    harness.wait_for(&[], cx).await;
+
+    harness.dispatch(crate::Pull, cx);
+    harness.wait_until_idle(cx).await;
+    harness.wait_for(&[(Merge, "a.txt")], cx).await;
+    assert!(!cx.has_pending_prompt(), "no error box");
+    harness.notices_shown(cx);
+    assert!(harness.has_element("failure-show-changes", cx));
+}
+
+#[gpui_kit::test]
+async fn migrating_into_a_conflict_warns(cx: &mut TestAppContext) {
+    // `dev` changed the first line of `a.txt`; the local edit does too.
+    let repository = branch_repository();
+    let path = repository.path();
+    write(path, "a.txt", "mine\n2\n3\n");
+    let harness = open_window(Some(path.to_path_buf()), cx);
+    harness.wait_for(&[(Changes, "a.txt")], cx).await;
+    harness.click("status-branch", cx);
+    harness.choose("dev", cx).await;
+    harness.wait_until_idle(cx).await;
+    cx.simulate_prompt_answer("迁移更改");
+    cx.run_until_parked();
+    harness.wait_until_idle(cx).await;
+
+    harness.wait_for_branch("dev", cx).await;
+    harness.wait_for(&[(Merge, "a.txt")], cx).await;
+    assert!(!cx.has_pending_prompt(), "no error box");
+    harness.notices_shown(cx);
+    assert!(harness.has_element("failure-show-changes", cx));
 }
 
 #[gpui_kit::test]
@@ -481,7 +586,7 @@ async fn rebasing_lists_the_upstream_first_and_continues_or_aborts(cx: &mut Test
 
     // On `main`, whose upstream is origin/main, the upstream comes first.
     git(path, &["checkout", "--quiet", "main"]);
-    harness.press("cmd-r", cx);
+    harness.refresh(cx);
     harness.wait_for_branch("main", cx).await;
     harness.dispatch(RebaseBranch, cx);
     harness.wait_for_pick(cx).await;
@@ -490,7 +595,7 @@ async fn rebasing_lists_the_upstream_first_and_continues_or_aborts(cx: &mut Test
 
     // Rebasing `dev` onto `main` stops; aborting returns to where it was.
     git(path, &["checkout", "--quiet", "dev"]);
-    harness.press("cmd-r", cx);
+    harness.refresh(cx);
     harness.wait_for_branch("dev", cx).await;
     harness.dispatch(RebaseBranch, cx);
     harness.choose("main", cx).await;
@@ -508,7 +613,7 @@ async fn rebasing_lists_the_upstream_first_and_continues_or_aborts(cx: &mut Test
     harness.wait_for(&[(Merge, "a.txt")], cx).await;
     write(path, "a.txt", "resolved\n2\n3\n");
     git(path, &["add", "a.txt"]);
-    harness.press("cmd-r", cx);
+    harness.refresh(cx);
     harness.wait_for(&[(Staged, "a.txt")], cx).await;
     harness.click("continue", cx);
     harness.wait_until_idle(cx).await;
@@ -556,16 +661,13 @@ async fn publishing_to_the_only_remote_or_a_chosen_one(cx: &mut TestAppContext) 
     // One remote: pushed there.
     let _origin = add_remote(path);
     git(path, &["checkout", "--quiet", "-b", "feature"]);
-    harness.press("cmd-r", cx);
+    harness.refresh(cx);
     harness.wait_for_branch("feature", cx).await;
     harness.click("publish-branch", cx);
     harness.wait_until_idle(cx).await;
-    cx.wait_for(harness.handle, TIMEOUT, |window, _| {
-        window
-            .try_find("status-sync")
-            .is_some_and(|sync| sync.label() == Some("0↓ 0↑"))
-    })
-    .await;
+    harness
+        .wait_for_status("status-sync", "", cx)
+        .await;
 
     // Two remotes: the user picks one.
     let other = tempfile::tempdir().expect("temporary directory");
@@ -575,7 +677,7 @@ async fn publishing_to_the_only_remote_or_a_chosen_one(cx: &mut TestAppContext) 
         &["remote", "add", "upstream", other.path().to_str().unwrap()],
     );
     git(path, &["checkout", "--quiet", "-b", "second"]);
-    harness.press("cmd-r", cx);
+    harness.refresh(cx);
     harness.wait_for_branch("second", cx).await;
     harness.click("publish-branch", cx);
     let pick = harness.wait_for_pick(cx).await;
@@ -675,46 +777,130 @@ async fn the_more_menu_follows_vs_code(cx: &mut TestAppContext) {
 async fn branch_actions_wait_while_a_change_runs(cx: &mut TestAppContext) {
     let repository = branch_repository();
     let path = repository.path();
-    let _remote = add_remote(path);
-    // Every fetch from this remote takes two seconds.
-    git(
-        path,
-        &[
-            "config",
-            "remote.origin.uploadpack",
-            "sleep 2; git-upload-pack",
-        ],
-    );
+    let harness = open_window(Some(path.to_path_buf()), cx);
+    harness.wait_for(&[], cx).await;
+    let waiting = |harness: &Harness, cx: &mut TestAppContext| {
+        harness.view.read_with(cx, |view, _| {
+            view.repository.as_ref().unwrap().idle_waiters.len()
+        })
+    };
+
+    // Fetching leaves the branch clickable: the picker opens, and the
+    // checkout chosen there waits for the fetch to end.
+    let fetch = harness.hold_operation(Operation::Fetch, cx);
+    harness.click("status-branch", cx);
+    harness.choose("dev", cx).await;
+    assert_eq!(waiting(&harness, cx), 1);
+    assert_eq!(head(path), "main");
+    fetch.send(()).unwrap();
+    harness.wait_until_idle(cx).await;
+    harness.wait_for_branch("dev", cx).await;
+    assert_eq!(head(path), "dev");
+
+    // Pushing, the branch cannot be clicked.
+    let push = harness.hold_operation(Operation::Push, cx);
+    harness.click("status-branch", cx);
+    cx.run_until_parked();
+    assert!(!harness.has_quick_input(cx), "nothing opens while pushing");
+    drop(push);
+    harness.wait_until_idle(cx).await;
+}
+
+#[gpui_kit::test]
+async fn queued_changes_run_one_after_the_other(cx: &mut TestAppContext) {
+    let repository = branch_repository();
+    let path = repository.path();
+    git(path, &["branch", "other"]);
     let harness = open_window(Some(path.to_path_buf()), cx);
     harness.wait_for(&[], cx).await;
 
-    // Parking would wait for the fetch itself, so nothing here parks until
-    // the checks are done.
-    // An action is dispatched when the update ends, so the fetch is under
-    // way before the next one clicks.
-    harness.update(cx, |window, cx| {
-        window.dispatch_action(Box::new(crate::Fetch), cx)
+    let fetch = harness.hold_operation(Operation::Fetch, cx);
+    harness.click("status-branch", cx);
+    harness.choose("dev", cx).await;
+    harness.dispatch(DeleteBranch, cx);
+    harness.choose("other", cx).await;
+    harness.view.read_with(cx, |view, _| {
+        let repository = view.repository.as_ref().unwrap();
+        assert_eq!(repository.idle_waiters.len(), 2);
+        assert_eq!(repository.operation.as_ref().unwrap().operation, Operation::Fetch);
     });
-    harness.update(cx, |window, cx| {
-        window.render_frame(cx);
-        window.click("status-branch", cx);
-        window.dispatch_action(Box::new(crate::Checkout), cx);
-    });
-    assert!(harness.view.read_with(cx, |view, _| {
-        view.repository
-            .as_ref()
-            .is_some_and(|repository| repository.is_busy())
-    }));
 
-    // Once the fetch is done and every queued task has run, still no picker:
-    // the click and the action were refused, not merely delayed.
+    fetch.send(()).unwrap();
     harness.wait_until_idle(cx).await;
-    cx.run_until_parked();
-    assert!(
-        !harness.has_quick_input(cx),
-        "nothing opened while fetching"
-    );
+    harness.wait_for_branch("dev", cx).await;
+    let branches = git_output(path, &["branch", "--format=%(refname:short)"]);
+    assert_eq!(branches.lines().collect::<Vec<_>>(), ["dev", "main"]);
+}
 
-    harness.dispatch(crate::Checkout, cx);
+#[gpui_kit::test]
+async fn fetching_spins_nothing(cx: &mut TestAppContext) {
+    let repository = branch_repository();
+    let path = repository.path();
+    let _remote = add_remote(path);
+    git(path, &["checkout", "--quiet", "-b", "feature"]);
+    let harness = open_window(Some(path.to_path_buf()), cx);
+    harness.wait_for_element("publish-branch", cx).await;
+    let idle = harness.label("status-sync", cx);
+    let syncing = |harness: &Harness, cx: &mut TestAppContext| {
+        harness.view.read_with(cx, |view, _| view.repository.as_ref().unwrap().is_syncing())
+    };
+
+    // Fetching: neither the publish button nor the status bar spins, and
+    // the status bar can still be clicked.
+    let fetch = harness.hold_operation(Operation::Fetch, cx);
+    assert!(!syncing(&harness, cx));
+    assert_eq!(harness.label("status-sync", cx), idle);
+    drop(fetch);
+    harness.wait_until_idle(cx).await;
+
+    // Publishing spins both.
+    let publish = harness.hold_operation(Operation::Publish, cx);
+    assert!(syncing(&harness, cx));
+    assert!(
+        harness
+            .label("status-sync", cx)
+            .is_some_and(|tooltip| tooltip.ends_with(" (Git) - 正在同步更改..."))
+    );
+    drop(publish);
+    harness.wait_until_idle(cx).await;
+}
+
+#[gpui_kit::test]
+async fn the_start_point_list_sorts_by_match_with_head_last(cx: &mut TestAppContext) {
+    let repository = branch_repository();
+    let path = repository.path();
+    let _remote = add_remote(path);
+    git(path, &["branch", "main-next"]);
+    git(path, &["branch", "domain"]);
+    let harness = open_window(Some(path.to_path_buf()), cx);
+    harness.wait_for(&[], cx).await;
+
+    harness.dispatch(crate::CreateBranchFrom, cx);
     harness.wait_for_pick(cx).await;
+    assert_eq!(harness.shown(cx)[0], "HEAD");
+    harness.type_text("main", cx);
+    // `HEAD` always shows, after the matches, as VS Code's (`alwaysShow`).
+    assert_eq!(harness.shown(cx), ["main", "main-next", "domain", "origin/main", "HEAD"]);
+    harness.key("cmd-a", cx);
+    harness.type_text("dev", cx);
+    assert_eq!(harness.shown(cx), ["dev", "HEAD"]);
+    harness.key("cmd-a", cx);
+    harness.key("backspace", cx);
+    assert_eq!(harness.shown(cx)[0], "HEAD");
+}
+
+#[gpui_kit::test]
+async fn the_checkout_list_keeps_its_groups(cx: &mut TestAppContext) {
+    let repository = branch_repository();
+    let path = repository.path();
+    let _remote = add_remote(path);
+    let harness = open_window(Some(path.to_path_buf()), cx);
+    harness.wait_for(&[], cx).await;
+
+    harness.click("status-branch", cx);
+    harness.wait_for_pick(cx).await;
+    harness.type_text("main", cx);
+    let shown = harness.shown(cx);
+    assert_eq!(&shown[..3], ["main [分支]", "—", "origin/main [远程分支]"]);
+    assert_eq!(shown[3], "—");
 }

@@ -5,7 +5,7 @@
 git 改动查看与提交工具，布局和交互参照 VS Code 的源代码管理面板（VS Code 1.117）。界面和代码配色是 VS Code 的 Monokai Dimmed，代码字体 Fira Code 14px（带连字；本机没装时退回系统等宽字体），文件图标是 vscode-icons（见下面「文件图标」）：
 
 - **欢迎页**：未打开文件夹时显示，「最近」列出最近打开的仓库（最多保存 50 个，默认显示 10 个）。
-- **多窗口**：⌘⇧N 或「文件 → 新建窗口」新开一个窗口，每个窗口各自打开一个仓库，共用「最近」列表；⌘Q 退出前逐个询问有未保存修改的窗口。
+- **多窗口**：⌘⇧N 或「文件 → 新建窗口」新开一个窗口，每个窗口各自打开一个仓库，共用「最近」列表；打开别的窗口已在显示的仓库时切到那个窗口。关闭最后一个窗口不退出（点 Dock 图标再开一个）；⌘Q 退出前逐个询问有未保存修改的窗口，下次启动恢复上次的窗口及其标签和侧栏。
 - **源代码管理侧栏**：提交信息（⌘Enter 提交）；输入框下方的操作按钮和 VS Code 一样随仓库状态变化：有改动时是带下拉菜单的「提交」（提交 / 提交(修改) / 提交并推送 / 提交并同步），没有改动时是「同步更改 N↓ M↑」或「发布分支」，合并或变基停在冲突上时是「继续」；「合并更改」「暂存的更改」「更改」三组文件，文件行悬停时可打开、暂存、取消暂存、放弃更改。
 - **编辑区**：点击文件显示这个文件完整的左右对照 diff（不折叠未改动的行）；长行在每栏内裁切、两栏同步横向滚动；可切换并排 / 内联，跳到上一处 / 下一处更改。和 VS Code 一样画缩进参考线和括号配对参考线（在代码里点一下，当前缩进块和当前括号对会高亮），最右侧是改动标记条（左道删除、右道新增，灰色滑块是当前可见范围，可点击、拖动、滚动）。
 - **状态栏**：分支名（有改动时带 `*`），点击打开「签出到」；`↓ ↑` 待拉取 / 待推送提交数，点击同步；分支没有上游时显示「发布分支」；分离头指针时不显示同步入口。右侧是光标所在行的 blame 和行列号。
@@ -13,10 +13,10 @@ git 改动查看与提交工具，布局和交互参照 VS Code 的源代码管�
 - **提交标签**：一个提交相对第一个父提交的全部改动，每个文件一节、带节头（同 VS Code `git.viewCommit` 的多文件 diff 编辑器），打开时滚动到发起时所在的文件。
 - **「…」菜单**（VS Code 的结构）：拉取、推送、签出到...、抓取，以及「提交」「更改」「拉取，推送」「分支」四个子菜单。
 - **分支**：VS Code 式的快速选择框（窗口顶部居中，可输入过滤）。签出分支 / 远程分支 / 标记（远程分支自动建立本地跟踪分支），签出被本地改动挡住时可「储藏并签出 / 迁移更改 / 强制签出」；创建分支、从指定起点创建、签出已分离；重命名、删除本地 / 远程分支；合并、变基，冲突解决并暂存后点「继续」，也可中止合并 / 变基；发布分支（多个远程时选择推到哪个）。
-- **⌘J 在终端中打开**：用 Ghostty 新开一个窗口或标签，工作目录是当前仓库根目录（也在「文件」菜单里）；需要本机装有 Ghostty。
+- **⇧⌘C 打开新的外部终端**：用 Ghostty 新开一个窗口或标签，工作目录是当前仓库根目录，没有仓库时是当前文件所在的文件夹；需要本机装有 Ghostty。
 - **设置**（⌘, 或「Whit → 首选项 → 设置」，没打开文件夹时也能用）：VS Code 的设置编辑器，以标签打开，可搜索（含 `@modified`），只有「用户」页签，`{}` 按钮打开 `settings.json`。只列出 Whit 真正生效的设置：`workbench.activityBar.location`（`default`、`top`、`bottom`、`hidden`；没有活动栏时用 ⇧⌘E、⌃⇧G 切换视图）、`git.confirmSync`、`git.enableSmartCommit`、`git.suggestSmartCommit`，以及 6 个 `git.blame.*` 设置（`git.blame.editorDecoration.enabled` 默认为 `true`，VS Code 默认为 `false`）。
 
-窗口重新获得焦点、按 cmd-R、以及每次写操作之后都会自动刷新。
+磁盘上的文件变化、每次写操作之后都会自动刷新，也可以点源代码管理标题栏的刷新按钮（和 VS Code 一样没有快捷键）。
 
 ## 写操作的注意事项
 
@@ -69,6 +69,7 @@ cargo run --release -- <仓库路径>
 
 - `cargo test`：git 读写的单元测试，以及用 gpui 测试平台驱动整个窗口的无头界面测试（点击、按键、确认框都是模拟的，不显示窗口）。
 - `cargo test --features visual-tests --test visual`：截图测试。用真实的 macOS 平台和 Metal 渲染，窗口开在屏幕外（-10000, -10000）、不获取焦点，事件直接注入应用，截图从渲染结果读出，存到 `target/visual-shots/`。不会移动鼠标、不抢焦点，锁屏时也能跑。原生确认框在这里换成窗口内绘制的版本（按钮 id 为 `prompt-<文字>`），以便截图和点击。AppKit 必须在主线程上运行，所以这个测试目标自带 `main`（`harness = false`），场景在 `tests/visual.rs` 的 `main` 里登记。
+- `cargo test --features visual-tests --test native_shell`：核对交给 AppKit 的东西，这些另外两种测试平台都不保留。它运行真实的 `NSApplication`，读回菜单栏（标题、快捷键、由 AppKit 自己发送的 selector）和 Dock 菜单，按 Dock 点击的方式调用 application delegate，并检查关闭最后一个窗口时写下的窗口状态。唯一的窗口完全透明、不接收鼠标，不点击也不输入。
 
 ## 文件图标
 
@@ -78,7 +79,7 @@ cargo run --release -- <仓库路径>
 
 ## 内置的 gpui-component 补丁
 
-`vendor/gpui-component` 是 gpui-component 0.9.1 的副本，通过 `Cargo.toml` 的 `[patch.crates-io]` 替换上游版本，许可证是 Apache 2.0（`vendor/gpui-component/LICENSE-APACHE`）。改动有十处：
+`vendor/gpui-component` 是 gpui-component 0.9.1 的副本，通过 `Cargo.toml` 的 `[patch.crates-io]` 替换上游版本，许可证是 Apache 2.0（`vendor/gpui-component/LICENSE-APACHE`）。改动有十二处：
 
 - diff 组件不换行时，左右两栏各占一半宽度、在栏内裁切代码，所有行和两栏共用一个横向偏移同步滚动（和 VS Code 的并排 diff 一样）；上游是让每栏宽度等于最长一行，长行会把右栏挤出窗口。
 - 新增 `Diff::change_colors`，可以直接指定增删行和增删词的底色（用来对齐 VS Code 的 `diffEditor.*` 颜色）；上游只能用主题色乘固定透明度。
@@ -101,8 +102,10 @@ cargo run --release -- <仓库路径>
   - `effective_mode` 是实际显示的方式：`set_inline_breakpoint` 和 `set_inline_when_narrow` 让并排的 diff 在宽度（含改动标记条）不超过断点时改为内联（VS Code 的 `renderSideBySideInlineBreakpoint` 和 `useInlineViewWhenSpaceIsLimited`），`breakpoint_reached` 表示是否到了断点。测量的那次绘制会再请求一帧，因为绘制阶段的 notify 会被丢掉。
   - `DiffFile::parse_with_sources(patch, original, modified)`：hunk 结构和行的配对取自对改写过的副本做的 patch，每行文字从原文取，用于去掉首尾空白比较、两侧仍各自显示原文；`DiffFile::source` 改为公开，用来生成这些副本。
   - `DiffState::reveal_position`：右侧选中的文字、选中的行或光标，以及右侧第一可见行（折叠时取与选区相交的那段），和 VS Code 的 `git.openFile` 读取 diff 一样，用于在同一位置打开文件。
+- `Kbd` 显示和弦的每一段按键，段与段之间用空格隔开，和 VS Code 的快捷键标签一样（`⌘K W`），菜单里也是；上游只显示第一段。
+- 命令面板里鼠标只给所在行画主题的 `list.hover` 背景（`CommandState::hovered_index`），不再移动高亮：回车确认键盘选中的行，单击确认被点的行，和 VS Code 的快速选择框一样。上游会高亮鼠标所在的行。
 
-前两处存成 `patches/gpui-component-split-scroll.patch`，第三处存成 `patches/gpui-component-highlight-locals.patch`，第四处存成 `patches/gpui-component-command-search-icon.patch`，第五处存成 `patches/gpui-component-jsx-highlights.patch`，第六处存成 `patches/gpui-component-vscode-editor.patch`（要在第五处之后打），第七处存成 `patches/gpui-component-vscode-popups.patch`。最后再打 `patches/gpui-component-modification-notices.patch`：按 Apache 2.0 的要求，在每个改过的文件开头注明已修改。第八处 `patches/gpui-component-language-for-path.patch`、第九处 `patches/gpui-component-unfold-icon.patch` 和第十处 `patches/gpui-component-diff-view-state.patch` 最后依次打。升级 gpui-kit 时：把新版 gpui-component 复制到 `vendor/gpui-component`，在该目录依次执行 `patch -p1 < ../../patches/<补丁文件>`，冲突时手动合并，然后跑 `cargo test` 和组件自己的 diff 测试（`cargo test --lib diff::`；组件的单测引用了上游仓库里的图标和主题文件，单独跑时需要按上游仓库的目录结构摆放）。
+前两处存成 `patches/gpui-component-split-scroll.patch`，第三处存成 `patches/gpui-component-highlight-locals.patch`，第四处存成 `patches/gpui-component-command-search-icon.patch`，第五处存成 `patches/gpui-component-jsx-highlights.patch`，第六处存成 `patches/gpui-component-vscode-editor.patch`（要在第五处之后打），第七处存成 `patches/gpui-component-vscode-popups.patch`。最后再打 `patches/gpui-component-modification-notices.patch`：按 Apache 2.0 的要求，在每个改过的文件开头注明已修改。第八处 `patches/gpui-component-language-for-path.patch`、第九处 `patches/gpui-component-unfold-icon.patch` 、第十处 `patches/gpui-component-diff-view-state.patch` 、第十一处 `patches/gpui-component-kbd-chords.patch` 和第十二处 `patches/gpui-component-command-hover.patch` 最后依次打。升级 gpui-kit 时：把新版 gpui-component 复制到 `vendor/gpui-component`，在该目录依次执行 `patch -p1 < ../../patches/<补丁文件>`，冲突时手动合并，然后跑 `cargo test` 和组件自己的 diff 测试（`cargo test --lib diff::`；组件的单测引用了上游仓库里的图标和主题文件，单独跑时需要按上游仓库的目录结构摆放）。
 
 `vendor/gpui-base` 是 gpui-base 0.9.1 的副本（同为 Apache 2.0，见 `vendor/gpui-base/LICENSE-APACHE`），用同样的方式替换上游，有三处修改。第一处 `patches/gpui-base-undo-version.patch` 照 VS Code 的 `alternativeVersionId` 给编辑器的撤销栈编版本号：每次编辑产生新版本，撤销 / 重做回到那一步的版本，当前版本等于上次保存时的版本就没有未保存修改，编辑后又撤销回去也一样。它新增了 `InputBaseState::version`、`break_undo_coalescing`（保存时调用，之后的输入能撤销回保存时的版本）和 `apply_edits`（重新加载磁盘上被改动的文件时作为一步撤销，并让光标留在原来的文字上；组件自带的批量编辑会在每处编辑放一个光标）。第二处 `patches/gpui-base-line-end-renderer.patch`（在第一处之后打）给 git blame 用：`set_line_end_renderer` 在每个可见、未折叠的行的文字之后画调用方返回的元素（排版方式同折叠占位符，不占文字的位置，点击会落到文字上），`cursor_offsets` 返回每个选区的光标位置。第三处 `patches/gpui-base-diff-editor.patch`（最后打）给 diff 用：`TextSelectionHandle::remap_content_keys` 改写某个参与者独占的选区的键，让 diff 里选中的文字在文件变化后跟着文字移动；`InputBaseState::set_first_visible_line` 在下次排版时把某一行滚到顶部，不移动光标、不抢焦点，用于在 diff 显示的位置打开文件。升级时把新版 gpui-base 复制到 `vendor/gpui-base`，在该目录用 `patch -p1` 依次打这三个补丁。它的测试需要上游的目录结构：复制到 `<目录>/crates/base`，新建空的 `<目录>/README.md`，在其中运行 `cargo test --features test-support --lib -- input::`。
 

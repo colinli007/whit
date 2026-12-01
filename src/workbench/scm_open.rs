@@ -8,6 +8,14 @@ use gpui_kit::SharedString;
 use super::editor_group::{Rev, TabKey};
 use crate::git::{ChangeGroup, ChangedFile, StatusLetter};
 
+/// The words a tab of one side of a change has after its name.
+const SUFFIXES: [&str; 4] = ["工作树", "已删除", "未跟踪", "索引"];
+
+/// The suffix `text` names, for a tab restored from the session.
+pub(super) fn known_suffix(text: &str) -> Option<&'static str> {
+    SUFFIXES.into_iter().find(|suffix| *suffix == text)
+}
+
 /// The tab a change opens in, with the words after its name.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct OpenTarget {
@@ -38,15 +46,16 @@ pub(super) fn open_target(changed: &ChangedFile, root: &Path) -> OpenTarget {
 
 /// The change row `key` reveals, as VS Code's `scm.autoReveal` finds the
 /// active editor's file among the resources, the last group first. Only a
-/// tab on the file itself has one: a file tab, or a diff of 更改 whose right
-/// side is the file; a staged diff or a stored version shows a `git:` URI.
+/// tab on the file itself has one: a file tab, a diff of 更改 whose right
+/// side is the file, or a comparison of a save conflict; a staged diff or a
+/// stored version shows a `git:` URI.
 pub(super) fn row_of(
     key: &TabKey,
     files: &[ChangedFile],
     root: &Path,
 ) -> Option<(ChangeGroup, SharedString)> {
     let path: SharedString = match key {
-        TabKey::File(abs_path) => {
+        TabKey::File(abs_path) | TabKey::SaveConflict(abs_path) => {
             let relative = abs_path.strip_prefix(root).ok()?;
             relative
                 .components()
@@ -58,8 +67,13 @@ pub(super) fn row_of(
         TabKey::Diff {
             group: ChangeGroup::Changes,
             path,
-        } => path.clone(),
-        TabKey::Diff { .. } | TabKey::Revision { .. } | TabKey::Commit { .. } | TabKey::Settings => {
+        }
+        | TabKey::Compare { right: path, .. } => path.clone(),
+        TabKey::Diff { .. }
+        | TabKey::Revision { .. }
+        | TabKey::Commit { .. }
+        | TabKey::Settings
+        | TabKey::Output(_) => {
             return None;
         }
     };

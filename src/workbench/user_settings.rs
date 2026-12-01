@@ -13,6 +13,8 @@ use gpui_kit::*;
 use serde_json::Value;
 
 use super::{
+    file_buffer::SaveOptions,
+    OpenAs,
     OpenSettingsEditor, Workbench,
     editor_group::TabKey,
     settings_editor::{SettingsEditor, SettingsEditorEvent},
@@ -110,7 +112,7 @@ impl Workbench {
                                 return;
                             };
                             let saved = workbench.update(cx, |workbench, cx| {
-                                workbench.save_file(key.clone(), false, window, cx)
+                                workbench.save_file(key.clone(), SaveOptions::default(), window, cx)
                             });
                             let value = value.clone();
                             let workbench = workbench.downgrade();
@@ -188,7 +190,7 @@ impl Workbench {
         });
     }
 
-    fn show_settings_editor(
+    pub(super) fn show_settings_editor(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -213,7 +215,7 @@ impl Workbench {
                 editor
             }
         };
-        self.open_tab(TabKey::Settings, false, window, cx);
+        self.open_tab(TabKey::Settings, OpenAs::Open, window, cx);
         editor
     }
 
@@ -236,7 +238,7 @@ impl Workbench {
             window.push_notification(notice, cx);
             return;
         }
-        self.open_tab(TabKey::File(key), false, window, cx);
+        self.open_tab(TabKey::File(key), OpenAs::Open, window, cx);
     }
 
     /// Follows the store's error: a file that stopped parsing brings up the

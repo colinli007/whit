@@ -41,7 +41,10 @@ const WITHOUT_UNMERGED: &str = "--diff-filter=u";
 const COMBINED_DIFF: &str = "diff --cc ";
 
 /// The groups of the Source Control view, in display order.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "lowercase")]
 pub enum ChangeGroup {
     /// Unmerged paths: the working file, conflict markers included, against HEAD.
     Merge,
@@ -90,8 +93,22 @@ pub struct ChangedFile {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Head {
     Branch(String),
-    /// A detached HEAD, shown by its abbreviated commit.
-    Detached(String),
+    /// A detached HEAD: its commit abbreviated to 8 characters, and the tag
+    /// pointing at it, if any. HEAD on a tag behaves as detached in every
+    /// way but its name and icon.
+    Detached { commit: String, tag: Option<String> },
+}
+
+impl Head {
+    /// What the status bar and the commit field call HEAD, VS Code's
+    /// `headShortName`: the branch, the tag, or the abbreviated commit.
+    pub fn name(&self) -> &str {
+        match self {
+            Head::Branch(name) => name,
+            Head::Detached { tag: Some(tag), .. } => tag,
+            Head::Detached { commit, .. } => commit,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -109,8 +126,10 @@ pub struct BranchStatus {
     /// The commit HEAD points at; `None` before the first commit. A new value
     /// means HEAD moved (commit, checkout, pull, rebase…).
     pub head_oid: Option<String>,
-    /// Whether the index or the working tree differ from HEAD.
-    pub dirty: bool,
+    /// Whether the repository has any remote. Only asked when there is no
+    /// upstream, the one case that needs the answer: an upstream is always a
+    /// remote's branch.
+    pub has_remotes: bool,
 }
 
 impl BranchStatus {
@@ -124,6 +143,10 @@ pub struct Snapshot {
     pub branch: BranchStatus,
     /// Merge changes, then staged changes, then changes; git's order within each.
     pub files: Vec<ChangedFile>,
+    /// Whether the 「更改」 and 「暂存的更改」 groups have files, which the
+    /// status bar's `*` and `+` follow, as VS Code's `headLabel` does.
+    pub has_changes: bool,
+    pub has_staged: bool,
     pub in_progress: Option<InProgress>,
     /// The message to commit the stopped operation with, as VS Code fills
     /// the commit field: git's merge message, or the message of the commit
@@ -166,7 +189,19 @@ pub fn load_snapshot(root: &Path, shown: Option<&str>) -> Result<Option<Snapshot
         ]),
         &[0],
     )?;
-    let status = parse_status(&String::from_utf8_lossy(&status_output));
+    let mut status = parse_status(&String::from_utf8_lossy(&status_output));
+    // Neither a new tag nor a new remote changes `git status`; their own
+    // output joins the key.
+    let tag = match &mut status.branch.head {
+        Head::Detached { tag, .. } => {
+            *tag = head_tag(root)?;
+            tag.clone()
+        }
+        Head::Branch(_) => None,
+    };
+    if status.branch.upstream.is_none() {
+        status.branch.has_remotes = has_remotes(root)?;
+    }
     let base = if status.branch.has_commits() {
         "HEAD"
     } else {
@@ -183,6 +218,7 @@ pub fn load_snapshot(root: &Path, shown: Option<&str>) -> Result<Option<Snapshot
         &changes,
         &merge,
         &format!("{in_progress:?}"),
+        &format!("{tag:?} {}", status.branch.has_remotes),
     ]
     .join("\0")
     .into();
@@ -204,9 +240,13 @@ pub fn load_snapshot(root: &Path, shown: Option<&str>) -> Result<Option<Snapshot
         Some(InProgress::Rebase) => rebase_message(root)?,
         None => None,
     };
+    let has = |group| files.iter().any(|file: &ChangedFile| file.group == group);
+    let (has_changes, has_staged) = (has(ChangeGroup::Changes), has(ChangeGroup::Staged));
     Ok(Some(Snapshot {
         branch: status.branch,
         files,
+        has_changes,
+        has_staged,
         in_progress,
         in_progress_message,
         ignored: status.ignored,
@@ -292,6 +332,28 @@ pub fn trimmed(root: &Path, file: &DiffFile) -> Result<Option<(String, DiffFile)
     Ok(Some((patch, trimmed)))
 }
 
+/// 「与已选项目进行比较」: `left` against `right`, both relative to `root`,
+/// as a patch with the same arguments as every other diff, so the viewer
+/// reads it alike (whole files, `a/` `b/` headers, binary files noticed).
+/// git exits with 1 when they differ and prints nothing when they do not;
+/// then every line of `right` is unchanged.
+pub fn compare(root: &Path, left: &str, right: &str) -> Result<String, GitError> {
+    let output = run(
+        git_command(root)
+            .args(["diff", "--no-index"])
+            .args(DIFF_ARGS)
+            .arg("--")
+            .arg(left)
+            .arg(right),
+        &[0, 1],
+    )?;
+    if !output.is_empty() {
+        return Ok(String::from_utf8_lossy(&output).into_owned());
+    }
+    let bytes = fs::read(root.join(right)).map_err(GitError::Io)?;
+    Ok(unchanged_patch(right, &bytes))
+}
+
 /// `text` with each line's leading and trailing whitespace gone, its line
 /// endings kept.
 fn trim_lines(text: &str) -> String {
@@ -305,7 +367,7 @@ fn trim_lines(text: &str) -> String {
 
 /// `bytes` of `path` as a patch with no changes: every line a context line
 /// of one hunk, or git's binary notice for what is not text.
-fn unchanged_patch(path: &str, bytes: &[u8]) -> String {
+pub fn unchanged_patch(path: &str, bytes: &[u8]) -> String {
     let header = format!("diff --git a/{path} b/{path}\n");
     let text = std::str::from_utf8(bytes)
         .ok()
@@ -538,6 +600,31 @@ fn parse_remotes(output: &str) -> Vec<Remote> {
         .collect()
 }
 
+/// The tag a detached HEAD is on, as VS Code's `getHEADRef` names it: the
+/// first in name order whose commit is HEAD's, annotated tags peeled
+/// (`--points-at` peels them). `lstrip=2` rather than `:short`, which says
+/// `tags/v1` when a branch `v1` exists too.
+fn head_tag(root: &Path) -> Result<Option<String>, GitError> {
+    let output = run(
+        git_command(root).args([
+            "for-each-ref",
+            "--points-at",
+            "HEAD",
+            "--count=1",
+            "--format=%(refname:lstrip=2)",
+            "refs/tags",
+        ]),
+        &[0],
+    )?;
+    let tag = String::from_utf8_lossy(&output).trim_end().to_owned();
+    Ok((!tag.is_empty()).then_some(tag))
+}
+
+fn has_remotes(root: &Path) -> Result<bool, GitError> {
+    let output = run(git_command(root).arg("remote"), &[0])?;
+    Ok(!output.trim_ascii().is_empty())
+}
+
 struct Status {
     branch: BranchStatus,
     untracked: Vec<String>,
@@ -554,7 +641,6 @@ fn parse_status(output: &str) -> Status {
     let mut untracked = Vec::new();
     let mut unmerged = Vec::new();
     let mut ignored = Vec::new();
-    let mut dirty = false;
     let mut entries = output.split('\0').filter(|entry| !entry.is_empty());
     while let Some(entry) = entries.next() {
         if let Some(header) = entry.strip_prefix("# ") {
@@ -570,33 +656,29 @@ fn parse_status(output: &str) -> Status {
         }
         // Fields are space-separated up to the path, which may hold spaces.
         match entry.as_bytes().first() {
-            Some(b'1') => dirty = true,
             Some(b'2') => {
-                dirty = true;
                 // A rename's original path follows as its own entry.
                 entries.next();
             }
             Some(b'u') => {
-                dirty = true;
                 if let Some(path) = entry.splitn(11, ' ').nth(10) {
                     unmerged.push(path.to_owned());
                 }
             }
-            Some(b'?') => {
-                dirty = true;
-                untracked.push(entry[2..].to_owned());
-            }
+            Some(b'?') => untracked.push(entry[2..].to_owned()),
             Some(b'!') => ignored.push(entry[2..].to_owned()),
             _ => {}
         }
     }
     let head_oid = oid.clone().filter(|oid| oid != "(initial)");
     let head = match head.as_deref() {
-        Some("(detached)") | None => Head::Detached(
-            oid.as_deref()
+        Some("(detached)") | None => Head::Detached {
+            commit: oid
+                .as_deref()
                 .map(|oid| oid.chars().take(8).collect())
                 .unwrap_or_default(),
-        ),
+            tag: None,
+        },
         Some(name) => Head::Branch(name.to_owned()),
     };
     // A gone upstream reports its name without counts; it cannot be synced.
@@ -610,9 +692,10 @@ fn parse_status(output: &str) -> Status {
     Status {
         branch: BranchStatus {
             head,
+            // An upstream is a remote's branch.
+            has_remotes: upstream.is_some(),
             upstream,
             head_oid,
-            dirty,
         },
         untracked,
         unmerged,
@@ -652,6 +735,33 @@ mod tests {
     use super::*;
     use std::process::Command;
     use tempfile::TempDir;
+
+
+    /// `git::compare`: differing, the same, and binary files all come back
+    /// as patches the viewer reads.
+    #[test]
+    fn comparing_two_files_gives_a_patch() {
+        let root = tempfile::tempdir().expect("temporary directory");
+        let path = root.path();
+        write(path, "a.rs", "one\ntwo\n");
+        write(path, "b.rs", "one\nthree\n");
+        write(path, "c.rs", "one\ntwo\n");
+        write(path, "x.bin", [0u8, 1, 2]);
+        write(path, "y.bin", [0u8, 1, 3]);
+
+        let differ = compare(path, "a.rs", "b.rs").unwrap();
+        let file = DiffFile::parse(&differ).unwrap().pop().unwrap();
+        assert_eq!(file.source(DiffSide::Original), "one\ntwo\n");
+        assert_eq!(file.source(DiffSide::Modified), "one\nthree\n");
+
+        let same = compare(path, "a.rs", "c.rs").unwrap();
+        let file = DiffFile::parse(&same).unwrap().pop().unwrap();
+        assert_eq!(file.source(DiffSide::Original), file.source(DiffSide::Modified));
+        assert_eq!(file.source(DiffSide::Modified), "one\ntwo\n");
+
+        let binary = compare(path, "x.bin", "y.bin").unwrap();
+        assert!(DiffFile::parse(&binary).unwrap().pop().unwrap().is_binary());
+    }
 
     fn snapshot(root: &Path) -> Snapshot {
         load_snapshot(root, None)
@@ -812,7 +922,6 @@ mod tests {
         assert!(!snapshot.branch.has_commits());
         assert_eq!(snapshot.branch.head_oid, None);
         assert_eq!(snapshot.branch.head, Head::Branch("main".into()));
-        assert!(snapshot.branch.dirty);
     }
 
     #[test]
@@ -824,7 +933,7 @@ mod tests {
 
         let clean = snapshot(path);
         assert!(clean.files.is_empty());
-        assert!(!clean.branch.dirty);
+        assert!(!clean.has_changes && !clean.has_staged);
         assert!(
             load_snapshot(path, Some(&clean.key))
                 .expect("reload")
@@ -931,7 +1040,7 @@ mod tests {
                 behind: 2,
             })
         );
-        assert!(!branch.dirty);
+        assert!(branch.has_remotes);
     }
 
     #[test]
@@ -943,10 +1052,87 @@ mod tests {
         let commit = git_output(path, &["rev-parse", "HEAD"]);
         git(path, &["checkout", "--quiet", "--detach"]);
 
+        let untagged = snapshot(path);
         assert_eq!(
-            snapshot(path).branch.head,
-            Head::Detached(commit[..8].to_string())
+            untagged.branch.head,
+            Head::Detached { commit: commit[..8].to_string(), tag: None }
         );
+        // A new tag changes nothing `git status` says, but the key changes.
+        git(path, &["tag", "v2"]);
+        assert!(load_snapshot(path, Some(&untagged.key)).unwrap().is_some());
+        let tag = |path| match snapshot(path).branch.head {
+            Head::Detached { tag, .. } => tag,
+            head => panic!("not detached: {head:?}"),
+        };
+        assert_eq!(tag(path).as_deref(), Some("v2"));
+        // The first in name order, an annotated tag peeled to its commit.
+        git(path, &["tag", "--annotate", "--message", "m", "v1"]);
+        assert_eq!(tag(path).as_deref(), Some("v1"));
+        // A branch of the same name does not make it `tags/v1`.
+        git(path, &["branch", "v1"]);
+        assert_eq!(tag(path).as_deref(), Some("v1"));
+    }
+
+    #[test]
+    fn whether_there_are_remotes() {
+        let repository = new_repository();
+        let path = repository.path();
+        write(path, "file.txt", "one\n");
+        commit_all(path);
+        let none = snapshot(path);
+        assert!(!none.branch.has_remotes);
+
+        // A remote without an upstream, which changes the key.
+        git(path, &["remote", "add", "origin", "https://example.invalid/a.git"]);
+        assert!(load_snapshot(path, Some(&none.key)).unwrap().is_some());
+        assert!(snapshot(path).branch.has_remotes);
+        assert_eq!(snapshot(path).branch.upstream, None);
+    }
+
+    #[test]
+    fn changes_and_staged_follow_the_groups() {
+        let repository = new_repository();
+        let path = repository.path();
+        write(path, "a.txt", "a\n");
+        write(path, "b.txt", "b\n");
+        commit_all(path);
+        let groups = |path| {
+            let snapshot = snapshot(path);
+            (snapshot.has_changes, snapshot.has_staged)
+        };
+
+        write(path, "untracked.txt", "u\n");
+        assert_eq!(groups(path), (true, false));
+        fs::remove_file(path.join("untracked.txt")).unwrap();
+        write(path, "a.txt", "staged\n");
+        git(path, &["add", "a.txt"]);
+        assert_eq!(groups(path), (false, true));
+        write(path, "untracked.txt", "u\n");
+        assert_eq!(groups(path), (true, true));
+    }
+
+    #[test]
+    fn only_conflicts_are_neither_changes_nor_staged() {
+        let repository = new_repository();
+        let path = repository.path();
+        write(path, "a.txt", "base\n");
+        commit_all(path);
+        git(path, &["checkout", "--quiet", "-b", "theirs"]);
+        write(path, "a.txt", "theirs\n");
+        commit_all(path);
+        git(path, &["checkout", "--quiet", "main"]);
+        write(path, "a.txt", "ours\n");
+        commit_all(path);
+        let merged = std::process::Command::new("git")
+            .current_dir(path)
+            .args(["merge", "theirs"])
+            .output()
+            .expect("git should run");
+        assert!(!merged.status.success());
+
+        let snapshot = snapshot(path);
+        assert!(snapshot.files.iter().all(|file| file.group == ChangeGroup::Merge));
+        assert!(!snapshot.has_changes && !snapshot.has_staged);
     }
 
     #[test]
@@ -1079,7 +1265,7 @@ mod tests {
                 behind: 0
             })
         );
-        assert!(status.branch.has_commits() && status.branch.dirty);
+        assert!(status.branch.has_commits() && status.branch.has_remotes);
         assert_eq!(status.branch.head_oid.as_deref(), Some("0123456789abcdef"));
         // The rename's original path is not mistaken for another entry.
         assert_eq!(status.untracked, ["dir/untracked file.txt"]);

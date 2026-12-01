@@ -18,11 +18,12 @@ use gpui_kit::{TestSupportExt as _, prelude::FluentBuilder as _, *};
 
 use super::{
     Workbench,
+    spawn_git,
     blame_hover::{BlameHoverSource, HOVER_DELAY},
     relative_time,
 };
 use crate::{
-    git::{self, Blame, BlameCommit, CommitDetails},
+    git::{self, Blame, BlameCommit, CommitDetails, log::GitLog},
     settings::SettingsStore,
     theme::colors,
 };
@@ -48,6 +49,8 @@ enum Loading<T> {
 /// version, so they all go when HEAD moves.
 pub(crate) struct BlameStore {
     root: Arc<Path>,
+    /// The window's git log, shared with each file's blame.
+    log: GitLog,
     head: Option<String>,
     ignore_whitespace: bool,
     /// Most recently used first.
@@ -59,9 +62,10 @@ pub(crate) struct BlameStore {
 }
 
 impl BlameStore {
-    pub(crate) fn new(root: Arc<Path>, cx: &App) -> Self {
+    pub(crate) fn new(root: Arc<Path>, log: GitLog, cx: &App) -> Self {
         Self {
             root,
+            log,
             head: None,
             ignore_whitespace: SettingsStore::global(cx).values().blame_ignore_whitespace,
             blames: Vec::new(),
@@ -102,7 +106,9 @@ impl BlameStore {
             self.blame_reads += 1;
         }
         let (root, file, ignore) = (self.root.clone(), path.clone(), self.ignore_whitespace);
-        let read = cx.background_spawn(async move { git::blame(&root, &head, &file, ignore) });
+        let read = spawn_git(cx.background_executor(), &self.log, move || {
+            git::blame(&root, &head, &file, ignore)
+        });
         let key = path.clone();
         let task = cx.spawn(async move |this, cx| {
             let blame = read.await;
@@ -135,7 +141,9 @@ impl BlameStore {
             return details;
         }
         let (root, commit) = (self.root.clone(), hash.clone());
-        let read = cx.background_spawn(async move { git::commit_details(&root, &commit) });
+        let read = spawn_git(cx.background_executor(), &self.log, move || {
+            git::commit_details(&root, &commit)
+        });
         let key = hash.clone();
         let task = cx.spawn(async move |this, cx| {
             let details = read.await;
@@ -284,7 +292,8 @@ impl GitBlame {
 
     fn read_versions(&mut self, cx: &mut Context<Self>) {
         let (root, head, path) = (self.root.clone(), self.head.clone(), self.path.clone());
-        let read = cx.background_spawn(async move {
+        let log = self.store.read(cx).log.clone();
+        let read = spawn_git(cx.background_executor(), &log, move || {
             let revisions = git::revisions(&root, &head, &path)?;
             Ok::<_, git::GitError>(Versions {
                 head: revisions.head.and_then(editor_text),

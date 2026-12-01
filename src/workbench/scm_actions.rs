@@ -12,6 +12,7 @@ use gpui_kit::component::{
 use gpui_kit::{prelude::FluentBuilder as _, *};
 
 use super::{
+    OpenAs,
     Operation, SideView, Workbench,
     confirm::ask,
     editor_group::{Rev, TabKey},
@@ -109,7 +110,7 @@ impl Workbench {
     /// 「打开更改」: as opening the row for good.
     fn open_changes_of(&mut self, row: &Row, window: &mut Window, cx: &mut Context<Self>) {
         for changed in self.menu_targets(row) {
-            self.open_change(&changed, false, window, cx);
+            self.open_change(&changed, OpenAs::Open, window, cx);
         }
     }
 
@@ -147,7 +148,7 @@ impl Workbench {
             ChangeGroup::Staged | ChangeGroup::Merge => Rev::Head,
         };
         let path = changed.file.original_path().unwrap_or(path).clone();
-        self.open_tab_with_suffix(TabKey::Revision { path, rev }, false, Some("HEAD"), window, cx);
+        self.open_tab_with_suffix(TabKey::Revision { path, rev }, OpenAs::Open, Some("HEAD"), window, cx);
     }
 
     fn stage_targets(&mut self, row: &Row, window: &mut Window, cx: &mut Context<Self>) {
@@ -180,7 +181,7 @@ impl Workbench {
             move |root| git::ignore(root, &paths),
             |this, window, cx| {
                 if let Some(key) = this.file_key(".gitignore") {
-                    this.open_tab(key, false, window, cx);
+                    this.open_tab(key, OpenAs::Open, window, cx);
                 }
             },
             window,
@@ -193,7 +194,7 @@ impl Workbench {
             return;
         };
         for changed in self.menu_targets(row) {
-            cx.reveal_path(&root.join(changed.file.path().as_ref()));
+            super::tab_actions::show_in_finder(&root.join(changed.file.path().as_ref()), cx);
         }
     }
 

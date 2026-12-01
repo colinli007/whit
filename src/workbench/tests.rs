@@ -10,20 +10,33 @@ mod context_menu;
 mod diff_view;
 mod diff_title;
 mod discard;
+mod dragging;
 mod editor_area;
 mod explorer;
+mod explorer_menu;
 mod file_buffer;
+mod git_log;
 mod images;
+mod menus;
 mod opening;
 mod open_file;
 mod outside_files;
+mod preview;
+mod save_conflict;
+mod save_failure;
 mod quick_input;
 mod selection;
 mod settings;
+mod session;
 mod settings_editor;
+mod side_bar;
+mod sticky;
+mod switching;
+mod tab_menu;
 mod tabs;
 mod unsaved;
 mod watching;
+mod window_title;
 mod windows;
 
 // `super::*` carries GPUI's `test` macro in through the `gpui_kit::*` glob;
@@ -63,21 +76,24 @@ fn open_window(folder: Option<PathBuf>, cx: &mut TestAppContext) -> Harness {
     open_window_with_recent(folder, recent, cx)
 }
 
+/// The app as `main` sets it up, its files in `directory`: the recent
+/// folders, settings and session of a test are not the user's.
+fn set_up_app(directory: &Path, cx: &mut App) {
+    crate::init(cx);
+    cx.set_global(SettingsStore::load_from(Some(directory.join("settings.json"))));
+    cx.set_global(RecentFolders::load_from(Some(directory.join("recent.json"))));
+    cx.set_global(crate::ScmState::load_from(Some(directory.join("scm.json"))));
+    cx.set_global(crate::SessionStore::load_from(Some(directory.to_path_buf())));
+}
+
 fn open_window_with_recent(
     folder: Option<PathBuf>,
     recent: TempDir,
     cx: &mut TestAppContext,
 ) -> Harness {
-    let recent_file = recent.path().join("recent.json");
-    // The settings of a test are not the user's either.
-    let settings_file = recent.path().join("settings.json");
-    let scm_file = recent.path().join("scm.json");
     let opened = folder.as_deref().map(canonical);
     let (handle, view) = cx.update(|cx| {
-        crate::init(cx);
-        cx.set_global(SettingsStore::load_from(Some(settings_file)));
-        cx.set_global(RecentFolders::load_from(Some(recent_file)));
-        cx.set_global(crate::ScmState::load_from(Some(scm_file)));
+        set_up_app(recent.path(), cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds {
                 origin: Point::default(),
@@ -96,6 +112,17 @@ fn open_window_with_recent(
         folder: opened,
         _recent: Some(recent),
     }
+}
+
+/// See [`Harness::status_text`].
+fn status_text(window: &Window, id: &str) -> Option<String> {
+    window.try_find(SharedString::from(id.to_owned()))?;
+    Some(
+        window
+            .try_find(SharedString::from(format!("{id}-label")))
+            .and_then(|label| label.label().map(str::to_owned))
+            .unwrap_or_default(),
+    )
 }
 
 impl Harness {
@@ -142,6 +169,12 @@ impl Harness {
         self.update(cx, |window, cx| window.press(key, cx));
     }
 
+    /// Reads the changes again, as the source control title bar's button
+    /// does; VS Code has no key for it.
+    fn refresh(&self, cx: &mut TestAppContext) {
+        self.update(cx, |window, cx| window.dispatch_action(Box::new(Refresh), cx));
+    }
+
     /// Presses ⌘⇧N here and takes hold of the window it opens.
     fn open_new_window(&self, cx: &mut TestAppContext) -> Harness {
         let before = cx.update(|cx| cx.windows());
@@ -152,12 +185,17 @@ impl Harness {
             .into_iter()
             .find(|handle| !before.contains(handle))
             .expect("a new window");
+        Harness::of(handle, cx)
+    }
+
+    /// A window the app opened by itself.
+    fn of(handle: AnyWindowHandle, cx: &mut TestAppContext) -> Harness {
         let view = cx
             .update(|cx| {
                 let root = handle.downcast::<gpui_kit::base::Root>()?;
                 root.read(cx).ok()?.view().clone().downcast().ok()
             })
-            .expect("the new window shows a workbench");
+            .expect("the window shows a workbench");
         Harness {
             handle,
             view,
@@ -207,11 +245,11 @@ impl Harness {
     /// Group and path of the active diff tab, and what the diff holds.
     fn open(&self, cx: &mut TestAppContext) -> (Option<(ChangeGroup, String)>, Vec<String>) {
         self.view.read_with(cx, |view, cx| {
-            let repository = view.repository.as_ref().expect("repository");
             let open = view
                 .active_diff()
                 .map(|changed| (changed.group, changed.file.path().to_string()));
-            let diff = repository
+            let diff = view
+                .editors
                 .diff
                 .read(cx)
                 .files()
@@ -239,6 +277,57 @@ impl Harness {
             window.render_frame(cx);
             window.find(id).label().map(str::to_owned)
         })
+    }
+
+    /// Starts `operation` as the change in progress, running until the
+    /// returned sender is used or dropped: a change that stays in progress
+    /// for as long as a test needs, where parking would finish a real one.
+    fn hold_operation(
+        &self,
+        operation: Operation,
+        cx: &mut TestAppContext,
+    ) -> futures_channel::oneshot::Sender<()> {
+        let (release, held) = futures_channel::oneshot::channel::<()>();
+        let view = self.view.clone();
+        self.update(cx, move |window, cx| {
+            view.update(cx, |view, cx| {
+                let work = move |_| async move {
+                    let _ = held.await;
+                    Ok(())
+                };
+                // Nothing awaits its result.
+                drop(
+                    view.start_awaited_operation(operation, work, window, cx)
+                        .expect("no other change in progress"),
+                );
+            })
+        });
+        release
+    }
+
+    /// The commands in the window's git log, oldest first.
+    fn logged(&self, cx: &mut TestAppContext) -> Vec<String> {
+        self.view.read_with(cx, |view, _| {
+            view.git_log.since(0).entries.into_iter().map(|entry| entry.command).collect()
+        })
+    }
+
+    /// The text a status bar item shows beside its icon: empty for the icon
+    /// alone, `None` when the item is not there.
+    fn status_text(&self, id: &str, cx: &mut TestAppContext) -> Option<String> {
+        let id = id.to_owned();
+        self.update(cx, |window, cx| {
+            window.render_frame(cx);
+            status_text(window, &id)
+        })
+    }
+
+    async fn wait_for_status(&self, id: &str, text: &str, cx: &mut TestAppContext) {
+        let (id, text) = (id.to_owned(), text.to_owned());
+        cx.wait_for(self.handle, TIMEOUT, move |window, _| {
+            status_text(window, &id).as_deref() == Some(text.as_str())
+        })
+        .await;
     }
 
     fn is_disabled(&self, id: impl Into<ElementId>, cx: &mut TestAppContext) -> bool {
@@ -337,7 +426,7 @@ async fn opening_a_subfolder_through_the_dialog_shows_the_whole_repository(
     assert!(cx.did_prompt_for_paths());
     let subfolder = repository.path().join("src");
     cx.simulate_path_prompt_response(move |options| {
-        assert!(options.directories && !options.files && !options.multiple);
+        assert!(options.directories && options.files && options.multiple);
         Some(vec![subfolder])
     });
 
@@ -495,28 +584,32 @@ async fn toggling_inline_keeps_the_file(cx: &mut TestAppContext) {
 
     // 「内联视图」 is in the 「更多操作...」 menu and writes the setting
     // (worktree-diff「内联视图」).
-    harness.click("diff-more", cx);
+    harness.click("editor-more", cx);
     harness.click_menu_item("内联视图", cx);
     assert_eq!(
         harness.settings_text(),
         "{\n    \"diffEditor.renderSideBySide\": false\n}\n"
     );
     let mode = harness.view.read_with(cx, |view, cx| {
-        view.repository.as_ref().unwrap().diff.read(cx).effective_mode()
+        view.editors.diff.read(cx).effective_mode()
     });
     assert_eq!(mode, DiffMode::Unified);
     assert_eq!(harness.open(cx).1, ["a.txt"]);
 }
 
 #[gpui_kit::test]
-async fn refresh_shortcut_reloads_the_changes(cx: &mut TestAppContext) {
+async fn the_refresh_button_reloads_and_cmd_r_does_nothing(cx: &mut TestAppContext) {
+    // `workbench-layout`「没有刷新快捷键」.
     let repository = repository_with_changes(&["a.txt"]);
     let harness = open_window(Some(repository.path().to_path_buf()), cx);
     harness.wait_for(&[(Changes, "a.txt")], cx).await;
 
     write(repository.path(), "b.txt", "new\n");
     harness.press("cmd-r", cx);
+    cx.run_until_parked();
+    harness.wait_for(&[(Changes, "a.txt")], cx).await;
 
+    harness.click("scm-refresh", cx);
     harness
         .wait_for(&[(Changes, "a.txt"), (Changes, "b.txt")], cx)
         .await;
@@ -532,13 +625,13 @@ async fn changes_to_other_files_leave_the_shown_diff_alone(cx: &mut TestAppConte
     let range = DiffLineRange::new("a.txt", DiffSide::Modified, 1, 1);
     let diff = harness
         .view
-        .read_with(cx, |view, _| view.repository.as_ref().unwrap().diff.clone());
+        .read_with(cx, |view, _| view.editors.diff.clone());
     diff.update(cx, |diff, cx| {
         diff.set_selected_lines(Some(range.clone()), cx)
     });
 
     write(repository.path(), "b.txt", "new\n");
-    harness.press("cmd-r", cx);
+    harness.refresh(cx);
     harness
         .wait_for(&[(Changes, "a.txt"), (Changes, "b.txt")], cx)
         .await;
@@ -549,7 +642,7 @@ async fn changes_to_other_files_leave_the_shown_diff_alone(cx: &mut TestAppConte
     // Its own content changed: the selected line moves with its code
     // (worktree-diff「内容变化时原地更新」).
     write(repository.path(), "a.txt", "new 1\nnew 2\nafter\n");
-    harness.press("cmd-r", cx);
+    harness.refresh(cx);
     cx.wait_for(harness.handle, TIMEOUT, |_, cx| {
         diff.read(cx).files().first().is_some_and(|file| file.additions() == 3)
     })
@@ -697,7 +790,7 @@ async fn a_rejected_commit_keeps_the_message(cx: &mut TestAppContext) {
     write(
         path,
         ".git/hooks/pre-commit",
-        "#!/bin/sh\necho no >&2\nexit 1\n",
+        "#!/bin/sh\necho 'lint failed' >&2\necho details >&2\nexit 1\n",
     );
     std::process::Command::new("chmod")
         .args(["+x", ".git/hooks/pre-commit"])
@@ -712,12 +805,28 @@ async fn a_rejected_commit_keeps_the_message(cx: &mut TestAppContext) {
     harness.press("cmd-enter", cx);
     harness.wait_until_idle(cx).await;
 
-    assert_eq!(harness.notification_count(cx), 1, "the failure is reported");
+    // VS Code's modal error box, its message one line of git's output.
+    assert_eq!(
+        cx.pending_prompt().map(|prompt| prompt.0).as_deref(),
+        Some("Git: lint failed")
+    );
+    assert_eq!(confirm::last_level(), Some(PromptLevel::Critical));
     assert_eq!(harness.message(cx), "blocked");
     assert_eq!(
         git_output(path, &["rev-list", "--count", "HEAD"]).trim(),
         "1"
     );
+
+    // 「显示命令输出」: the command and all it said.
+    cx.simulate_prompt_answer("显示命令输出");
+    cx.run_until_parked();
+    let Some(TabKey::Output(tab @ editor_group::OutputTab::CommandOutput(_))) = harness.active_tab(cx) else {
+        panic!("a command output tab");
+    };
+    let output = harness.view.read_with(cx, |view, cx| view.editors.outputs[&tab].read(cx).value(cx));
+    let (command, said) = output.split_once('\n').expect("two parts");
+    assert!(command.starts_with("> git ") && command.contains(" commit"), "{output}");
+    assert_eq!(said, "lint failed\ndetails\n");
 }
 
 #[gpui_kit::test]
@@ -742,7 +851,7 @@ async fn always_commits_everything_from_then_on(cx: &mut TestAppContext) {
 
     // Nothing staged again: committed without asking.
     write(path, "b.txt", "b\n");
-    harness.press("cmd-r", cx);
+    harness.refresh(cx);
     harness.wait_for(&[(Changes, "b.txt")], cx).await;
     harness.type_message("second", cx);
     harness.click("commit", cx);
@@ -780,7 +889,7 @@ async fn never_commits_only_what_is_staged(cx: &mut TestAppContext) {
     assert!(!cx.has_pending_prompt());
 
     git(path, &["add", "a.txt"]);
-    harness.press("cmd-r", cx);
+    harness.refresh(cx);
     harness.wait_for(&[(Staged, "a.txt")], cx).await;
     assert!(!harness.is_disabled("commit", cx));
 }
@@ -793,12 +902,7 @@ async fn dont_show_again_syncs_without_asking_from_then_on(cx: &mut TestAppConte
     commit_all(path);
     let harness = open_window(Some(path.to_path_buf()), cx);
     let sync_shows = async |label: &str, harness: &Harness, cx: &mut TestAppContext| {
-        cx.wait_for(harness.handle, TIMEOUT, |window, _| {
-            window
-                .try_find("status-sync")
-                .is_some_and(|sync| sync.label() == Some(label))
-        })
-        .await;
+        harness.wait_for_status("status-sync", label, cx).await
     };
     sync_shows("0↓ 1↑", &harness, cx).await;
 
@@ -806,17 +910,17 @@ async fn dont_show_again_syncs_without_asking_from_then_on(cx: &mut TestAppConte
     cx.simulate_prompt_answer("确定，且不再显示");
     cx.run_until_parked();
     harness.wait_until_idle(cx).await;
-    sync_shows("0↓ 0↑", &harness, cx).await;
+    sync_shows("", &harness, cx).await;
     cx.read(|cx| assert!(!SettingsStore::global(cx).values().confirm_sync));
 
     write(path, "b.txt", "b\n");
     commit_all(path);
-    harness.press("cmd-r", cx);
+    harness.refresh(cx);
     sync_shows("0↓ 1↑", &harness, cx).await;
     harness.click("status-sync", cx);
     assert!(!cx.has_pending_prompt());
     harness.wait_until_idle(cx).await;
-    sync_shows("0↓ 0↑", &harness, cx).await;
+    sync_shows("", &harness, cx).await;
 }
 
 #[gpui_kit::test]
@@ -825,38 +929,98 @@ async fn the_status_bar_shows_the_branch_and_sync_state(cx: &mut TestAppContext)
     let path = repository.path();
     let harness = open_window(Some(path.to_path_buf()), cx);
     harness.wait_for(&[(Changes, "a.txt")], cx).await;
-    assert_eq!(harness.label("status-branch", cx).as_deref(), Some("main*"));
+    assert_eq!(harness.status_text("status-branch", cx).as_deref(), Some("main*"));
+    let folder = path.file_name().unwrap().to_string_lossy().into_owned();
     assert_eq!(
-        harness.label("status-sync", cx).as_deref(),
-        Some("发布分支")
+        harness.label("status-branch", cx),
+        Some(format!("{folder} (Git) - main*, 签出分支/标记..."))
     );
+    // No remote, no sync item.
+    assert_eq!(harness.status_text("status-sync", cx), None);
 
     let _remote = add_remote(path);
     write(path, "a.txt", "before\n");
     write(path, "c.txt", "c\n");
     commit_all(path);
-    harness.press("cmd-r", cx);
+    harness.refresh(cx);
     harness.wait_for(&[], cx).await;
-    assert_eq!(harness.label("status-branch", cx).as_deref(), Some("main"));
-    assert_eq!(harness.label("status-sync", cx).as_deref(), Some("0↓ 1↑"));
+    assert_eq!(harness.status_text("status-branch", cx).as_deref(), Some("main"));
+    assert_eq!(harness.status_text("status-sync", cx).as_deref(), Some("0↓ 1↑"));
+    assert_eq!(
+        harness.label("status-sync", cx),
+        Some(format!("{folder} (Git) - 将 1 个提交推送到 origin/main"))
+    );
 
-    // Syncing asks first; declining leaves the branch ahead.
+    // Syncing asks first, a warning in git's words; declining leaves the
+    // branch ahead.
     harness.click("status-sync", cx);
-    assert!(cx.has_pending_prompt());
+    assert_eq!(
+        cx.pending_prompt().map(|prompt| prompt.0).as_deref(),
+        Some("此操作将从“origin/main”中拉取并向其推送提交。")
+    );
+    assert_eq!(confirm::last_level(), Some(PromptLevel::Warning));
     cx.simulate_prompt_answer("取消");
     cx.run_until_parked();
-    assert_eq!(harness.label("status-sync", cx).as_deref(), Some("0↓ 1↑"));
+    assert_eq!(harness.status_text("status-sync", cx).as_deref(), Some("0↓ 1↑"));
 
     harness.click("status-sync", cx);
     cx.simulate_prompt_answer("确定");
     cx.run_until_parked();
     harness.wait_until_idle(cx).await;
-    cx.wait_for(harness.handle, TIMEOUT, |window, _| {
-        window
-            .try_find("status-sync")
-            .is_some_and(|sync| sync.label() == Some("0↓ 0↑"))
-    })
-    .await;
+    harness
+        .wait_for_status("status-sync", "", cx)
+        .await;
+}
+
+#[gpui_kit::test]
+async fn before_the_first_commit_the_sync_item_does_nothing(cx: &mut TestAppContext) {
+    let repository = new_repository();
+    let path = repository.path();
+    git(path, &["remote", "add", "origin", "https://example.invalid/a.git"]);
+    write(path, "a.txt", "a\n");
+    let harness = open_window(Some(path.to_path_buf()), cx);
+    harness.wait_for(&[(Changes, "a.txt")], cx).await;
+    let folder = path.file_name().unwrap().to_string_lossy().into_owned();
+
+    assert_eq!(harness.status_text("status-sync", cx).as_deref(), Some(""));
+    assert_eq!(harness.label("status-sync", cx), Some(format!("{folder} (Git)")));
+    harness.click("status-sync", cx);
+    cx.run_until_parked();
+    assert!(!cx.has_pending_prompt());
+    assert!(harness.view.read_with(cx, |view, _| !view.repository.as_ref().unwrap().is_busy()));
+}
+
+#[gpui_kit::test]
+async fn while_checking_out_the_status_bar_names_the_target(cx: &mut TestAppContext) {
+    let repository = repository_with_changes(&["a.txt"]);
+    let path = repository.path();
+    let _remote = add_remote(path);
+    let harness = open_window(Some(path.to_path_buf()), cx);
+    harness.wait_for(&[(Changes, "a.txt")], cx).await;
+    let folder = path.file_name().unwrap().to_string_lossy().into_owned();
+
+    let checkout = harness.hold_operation(Operation::Checkout, cx);
+    harness.view.update(cx, |view, _| {
+        let running = view.repository.as_mut().unwrap().operation.as_mut().unwrap();
+        running.target = Some("dev".into());
+    });
+    assert_eq!(harness.status_text("status-branch", cx).as_deref(), Some("dev"));
+    assert_eq!(
+        harness.label("status-branch", cx),
+        Some(format!("{folder} (Git) - dev, 正在签出分支/标记..."))
+    );
+    assert_eq!(
+        harness.label("status-sync", cx),
+        Some(format!("{folder} (Git) - 正在签出更改..."))
+    );
+    harness.click("status-branch", cx);
+    harness.click("status-sync", cx);
+    assert!(!harness.has_quick_input(cx));
+    assert!(!cx.has_pending_prompt());
+
+    drop(checkout);
+    harness.wait_until_idle(cx).await;
+    harness.wait_for_status("status-branch", "main*", cx).await;
 }
 
 #[gpui_kit::test]
@@ -876,7 +1040,7 @@ async fn a_clean_branch_off_its_upstream_offers_to_sync_changes(cx: &mut TestApp
     write(path, "b.txt", "b\n");
     commit_all(path);
     write(path, "a.txt", "again\n");
-    harness.press("cmd-r", cx);
+    harness.refresh(cx);
     harness.wait_for(&[(Changes, "a.txt")], cx).await;
     assert!(has(&harness, "commit", cx));
     assert!(!has(&harness, "sync-changes", cx));
@@ -889,7 +1053,7 @@ async fn a_clean_branch_off_its_upstream_offers_to_sync_changes(cx: &mut TestApp
     git(other.path(), &["push", "--quiet"]);
     git(path, &["checkout", "--", "a.txt"]);
     git(path, &["fetch", "--quiet"]);
-    harness.press("cmd-r", cx);
+    harness.refresh(cx);
     harness.wait_for(&[], cx).await;
     assert!(!has(&harness, "commit", cx));
     assert_eq!(
@@ -940,17 +1104,25 @@ async fn the_welcome_page_lists_recent_folders(cx: &mut TestAppContext) {
         assert!(window.try_find(("recent-folder", 9usize)).is_some());
         assert!(window.try_find(("recent-folder", 10usize)).is_none());
     });
+    // `open-repository`「展开更多」: the page keeps ten, the picker lists all.
     harness.click("recent-more", cx);
+    cx.run_until_parked();
+    assert_eq!(harness.shown(cx).len(), 12);
     harness.update(cx, |window, cx| {
         window.render_frame(cx);
-        assert!(window.try_find(("recent-folder", 11usize)).is_some());
+        assert!(window.try_find(("recent-folder", 10usize)).is_none());
     });
+    harness.key("escape", cx);
 
-    // A folder that is gone can be forgotten.
+    // `open-repository`「路径已不存在」: a folder that is gone leaves the list,
+    // with VS Code's notice.
     harness.click(("recent-folder", 1usize), cx);
     cx.run_until_parked();
-    assert!(cx.has_pending_prompt());
-    cx.simulate_prompt_answer("移除");
+    assert_eq!(
+        cx.pending_prompt(),
+        Some(("路径不存在".to_owned(), "此计算机上不存在路径“/missing/folder10”。".to_owned()))
+    );
+    cx.simulate_prompt_answer("确定");
     cx.run_until_parked();
     assert_eq!(harness.recent(cx).len(), 11);
     assert!(
@@ -1022,7 +1194,7 @@ async fn amending_is_unavailable_before_the_first_commit(cx: &mut TestAppContext
     commit_all(path);
     write(path, "b.txt", "b\n");
     git(path, &["add", "b.txt"]);
-    harness.press("cmd-r", cx);
+    harness.refresh(cx);
     harness.wait_for(&[(Staged, "b.txt")], cx).await;
     choose_commit_menu_item(&harness, "提交(修改)", cx);
     harness.wait_until_idle(cx).await;
@@ -1056,17 +1228,14 @@ async fn stage_commit_push_and_sync_back_end_to_end(cx: &mut TestAppContext) {
     harness.press("cmd-enter", cx);
     harness.wait_until_idle(cx).await;
     harness.wait_for(&[(Changes, "b.txt")], cx).await;
-    assert_eq!(harness.label("status-sync", cx).as_deref(), Some("0↓ 1↑"));
+    assert_eq!(harness.status_text("status-sync", cx).as_deref(), Some("0↓ 1↑"));
 
     // Push it.
     harness.update(cx, |window, cx| window.dispatch_action(Box::new(Push), cx));
     harness.wait_until_idle(cx).await;
-    cx.wait_for(harness.handle, TIMEOUT, |window, _| {
-        window
-            .try_find("status-sync")
-            .is_some_and(|sync| sync.label() == Some("0↓ 0↑"))
-    })
-    .await;
+    harness
+        .wait_for_status("status-sync", "", cx)
+        .await;
     let other = crate::git::fixtures::clone_of(remote.path());
     assert_eq!(
         git_output(other.path(), &["log", "-1", "--format=%s"]).trim(),
@@ -1079,23 +1248,17 @@ async fn stage_commit_push_and_sync_back_end_to_end(cx: &mut TestAppContext) {
     git(other.path(), &["push", "--quiet"]);
     harness.update(cx, |window, cx| window.dispatch_action(Box::new(Fetch), cx));
     harness.wait_until_idle(cx).await;
-    cx.wait_for(harness.handle, TIMEOUT, |window, _| {
-        window
-            .try_find("status-sync")
-            .is_some_and(|sync| sync.label() == Some("1↓ 0↑"))
-    })
-    .await;
+    harness
+        .wait_for_status("status-sync", "1↓ 0↑", cx)
+        .await;
 
     harness.click("status-sync", cx);
     cx.simulate_prompt_answer("确定");
     cx.run_until_parked();
     harness.wait_until_idle(cx).await;
-    cx.wait_for(harness.handle, TIMEOUT, |window, _| {
-        window
-            .try_find("status-sync")
-            .is_some_and(|sync| sync.label() == Some("0↓ 0↑"))
-    })
-    .await;
+    harness
+        .wait_for_status("status-sync", "", cx)
+        .await;
     assert!(path.join("c.txt").exists());
     harness.wait_for(&[(Changes, "b.txt")], cx).await;
 }

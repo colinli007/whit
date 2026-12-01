@@ -43,7 +43,7 @@ enum Orientation {
 }
 
 impl Workbench {
-    fn activity_bar_location(cx: &App) -> ActivityBarLocation {
+    pub(super) fn activity_bar_location(cx: &App) -> ActivityBarLocation {
         SettingsStore::global(cx).values().activity_bar_location
     }
 
@@ -161,7 +161,9 @@ impl Workbench {
         orientation: Orientation,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let active = repository.side_view == view;
+        // With the side bar hidden, the upright bar marks no view.
+        let active = repository.side_view == view
+            && (repository.side_bar_visible || orientation == Orientation::Across);
         let (id, icon, label, shortcut) = match view {
             SideView::Explorer => ("activity-explorer", Codicon::Files, "资源管理器", "⇧⌘E"),
             SideView::SourceControl => ("activity-scm", Codicon::SourceControl, "源代码管理", "⌃⇧G"),
@@ -245,7 +247,7 @@ impl Workbench {
             .tooltip(move |window, cx| {
                 gpui_kit::component::tooltip::Tooltip::new(tooltip.clone()).build(window, cx)
             })
-            .on_click(cx.listener(move |this, _, _, cx| this.show_side_view(view, cx)))
+            .on_click(cx.listener(move |this, _, window, cx| this.activity_clicked(view, window, cx)))
             .into_any_element()
     }
 
@@ -259,7 +261,7 @@ impl Workbench {
         if self.repository.is_none() {
             return;
         }
-        self.show_side_view(SideView::Explorer, cx);
+        self.reveal_side_view(SideView::Explorer, window, cx);
         window.focus(&self.explorer_focus, cx);
     }
 
@@ -277,7 +279,7 @@ impl Workbench {
         else {
             return;
         };
-        self.show_side_view(SideView::SourceControl, cx);
+        self.reveal_side_view(SideView::SourceControl, window, cx);
         message.update(cx, |message, cx| message.focus(window, cx));
     }
 }

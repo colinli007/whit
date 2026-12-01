@@ -18,7 +18,7 @@ use gpui_kit::{SharedString, assets::IconNamed};
 pub(crate) struct CodiconAssets;
 
 /// A codicon, named as VS Code names it.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Codicon {
     /// Who wrote a commit, in the blame hover.
     Account,
@@ -44,13 +44,25 @@ pub(crate) enum Codicon {
     FolderOpened,
     Gear,
     GitBranch,
+    /// The status bar's branch while the 「更改」 group has files.
+    GitBranchChanges,
+    /// … while a merge or rebase is in progress.
+    GitBranchConflicts,
+    /// … while the 「暂存的更改」 group has files.
+    GitBranchStagedChanges,
     /// Blame's commit, in the status bar and the hover.
     GitCommit,
     GoToFile,
     /// When a commit was made, in the blame hover.
     History,
+    /// The status bar's branch while a checkout runs, spinning.
+    Loading,
     /// A diff's「切换折叠未更改的区域」.
     Map,
+    /// A sticky tab's 「取消固定」.
+    Pinned,
+    /// A sticky tab's 「取消固定」 while its file has unsaved edits.
+    PinnedDirty,
     /// An SVG's「以图像预览形式重新打开」.
     Preview,
     Refresh,
@@ -68,6 +80,10 @@ pub(crate) enum Codicon {
     Tag,
     /// A diff's「显示前导/尾随空格差异」.
     Whitespace,
+    /// 「打开最近的文件」: a folder open in another window.
+    Window,
+    /// … and in this one.
+    WindowActive,
 }
 
 impl Codicon {
@@ -94,10 +110,16 @@ impl Codicon {
             Self::FolderOpened => "folder-opened",
             Self::Gear => "gear",
             Self::GitBranch => "git-branch",
+            Self::GitBranchChanges => "git-branch-changes",
+            Self::GitBranchConflicts => "git-branch-conflicts",
+            Self::GitBranchStagedChanges => "git-branch-staged-changes",
             Self::GitCommit => "git-commit",
             Self::GoToFile => "go-to-file",
             Self::History => "history",
+            Self::Loading => "loading",
             Self::Map => "map",
+            Self::Pinned => "pinned",
+            Self::PinnedDirty => "pinned-dirty",
             Self::Preview => "preview",
             Self::Refresh => "refresh",
             Self::Remove => "remove",
@@ -109,6 +131,8 @@ impl Codicon {
             Self::Sync => "sync",
             Self::Tag => "tag",
             Self::Whitespace => "whitespace",
+            Self::Window => "window",
+            Self::WindowActive => "window-active",
         }
     }
 }
@@ -192,10 +216,16 @@ mod tests {
             FolderOpened,
             Gear,
             GitBranch,
+            GitBranchChanges,
+            GitBranchConflicts,
+            GitBranchStagedChanges,
             GitCommit,
             GoToFile,
             History,
+            Loading,
             Map,
+            Pinned,
+            PinnedDirty,
             Preview,
             Refresh,
             Remove,
@@ -207,6 +237,8 @@ mod tests {
             Sync,
             Tag,
             Whitespace,
+            Window,
+            WindowActive,
         ];
         let paths = named.into_iter().map(|icon| icon.path().to_string()).chain(
             COMPONENT_ICONS

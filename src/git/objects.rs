@@ -1,6 +1,6 @@
 //! Reading stored file versions by name, such as `HEAD:a.png` or `:a.png`
 //! (the index), as VS Code's git extension reads them for its `git:` URIs.
-use std::{io::Write, path::Path, process::Stdio};
+use std::{io::Write, path::Path, process::Stdio, time::Instant};
 
 use super::{GitError, finish, git_command, spawn_failed};
 
@@ -13,6 +13,7 @@ pub fn objects(root: &Path, names: &[String]) -> Result<Vec<Option<Vec<u8>>>, Gi
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    let started = Instant::now();
     let mut child = command.spawn().map_err(spawn_failed)?;
     let request: String = names.iter().map(|name| format!("{name}\n")).collect();
     child
@@ -22,7 +23,7 @@ pub fn objects(root: &Path, names: &[String]) -> Result<Vec<Option<Vec<u8>>>, Gi
         .write_all(request.as_bytes())
         .map_err(GitError::Io)?;
     let output = child.wait_with_output().map_err(GitError::Io)?;
-    let output = finish(&command, output, &[0])?;
+    let output = finish(&command, output, &[0], started)?;
     let mut objects = parse_batch(&output);
     objects.resize(names.len(), None);
     Ok(objects)

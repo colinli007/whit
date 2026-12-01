@@ -61,6 +61,12 @@ impl RecentFolders {
         self.save();
     }
 
+    /// Empties the list, VS Code's 「清除最近打开的…」.
+    pub fn clear(&mut self) {
+        self.folders.clear();
+        self.save();
+    }
+
     fn save(&self) {
         if let Some(file) = &self.file {
             let stored = Stored {
@@ -69,6 +75,16 @@ impl RecentFolders {
             };
             json_file::write(file, &stored);
         }
+    }
+}
+
+/// A folder's whole path with the home directory shortened to `~`, as VS Code
+/// shows a recent folder in its menu and in tooltips.
+pub fn display_path(folder: &Path, home: Option<&Path>) -> String {
+    match home.and_then(|home| folder.strip_prefix(home).ok()) {
+        Some(relative) if relative.as_os_str().is_empty() => "~".to_owned(),
+        Some(relative) => format!("~/{}", relative.display()),
+        None => folder.display().to_string(),
     }
 }
 
@@ -157,5 +173,14 @@ mod tests {
             display_parts(Path::new("/opt/code/app"), Some(home)),
             ("app".into(), "/opt/code".into())
         );
+    }
+
+    #[test]
+    fn clearing_empties_the_file() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let mut recent = list(directory.path());
+        recent.record(Path::new("/a"));
+        recent.clear();
+        assert!(list(directory.path()).folders().is_empty());
     }
 }

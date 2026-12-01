@@ -24,6 +24,10 @@ jsonc-parser = { version = "0.34.0", features = ["cst", "serde"] }
 libc = "0.2.191"
 # The explorer's VS Code order: case-insensitive, numbers compared by value.
 natord = "1.0.9"
+# The quick pick's filter: VS Code turns the typed text into a
+# case-insensitive regular expression with `*` as a wildcard. Already in the
+# tree.
+regex = "1.13.1"
 # Watches the repository (FSEvents on macOS) so edits made elsewhere show up.
 notify = "8.2.2"
 # Moves discarded untracked files to the Trash, as VS Code does, with
@@ -36,6 +40,9 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = [
     "NSString",
     "NSURL",
 ] }
+# Tells AppKit which menu is the windows menu (`app_menus`), and reads the menus
+# back in `tests/native_shell.rs`; the version gpui's macOS platform uses.
+objc2 = "0.6.5"
 # Line diff for reloading a file changed on disk without moving the cursor.
 similar = "3.2.1"
 # The vscode-icons file icons, embedded in the binary.
@@ -60,6 +67,11 @@ name = "visual"
 harness = false
 required-features = ["visual-tests"]
 
+[[test]]
+name = "native_shell"
+harness = false
+required-features = ["visual-tests"]
+
 
 [package.metadata.packager]
 product-name = "Whit"
@@ -73,6 +85,8 @@ icons = ["assets/whit.icns"]
 
 [package.metadata.packager.macos]
 minimum-system-version = "12.0"
+# The languages AppKit draws its own menu items and panels in.
+info-plist-path = "assets/Info.plist"
 # Ad-hoc signature: enough for this machine; distribution needs a real identity.
 signing-identity = "-"
 

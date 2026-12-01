@@ -10,7 +10,7 @@ impl Harness {
         let view = self.view.clone();
         let key = self.file_tab(path);
         self.update(cx, |window, cx| {
-            view.update(cx, |view, cx| view.open_tab(key, false, window, cx))
+            view.update(cx, |view, cx| view.open_tab(key, OpenAs::Open, window, cx))
         });
         cx.run_until_parked();
         let editor = self.view.read_with(cx, |view, cx| {
@@ -29,7 +29,7 @@ impl Harness {
         cx.run_until_parked();
     }
 
-    fn is_dirty(&self, path: &str, cx: &mut TestAppContext) -> bool {
+    pub(super) fn is_dirty(&self, path: &str, cx: &mut TestAppContext) -> bool {
         let path = self.file_path(path);
         self.view.read_with(cx, |view, cx| {
             view.editors.buffers[&path].buffer.read(cx).is_dirty(cx)
@@ -162,6 +162,8 @@ async fn an_editor_left_empty_cancels_the_commit(cx: &mut TestAppContext) {
     assert_eq!(harness.notification_count(cx), 1);
     assert_eq!(git_output(path, &["rev-list", "--count", "HEAD"]).trim(), "1");
     harness.wait_for(&[(Staged, "a.txt")], cx).await;
+    // The commit awaited git across polls, and is in the log all the same.
+    assert!(harness.logged(cx).iter().any(|command| command.ends_with(" commit")));
 }
 
 #[gpui_kit::test]
@@ -282,7 +284,7 @@ async fn a_stopped_rebase_goes_on_from_the_commit_field(cx: &mut TestAppContext)
 
     write(path, "a.txt", "both\n");
     git(path, &["add", "a.txt"]);
-    harness.press("cmd-r", cx);
+    harness.refresh(cx);
     harness.wait_for(&[(Staged, "a.txt")], cx).await;
     // ⌘Enter in the commit field, which keeps the prefilled message.
     harness.type_message("", cx);

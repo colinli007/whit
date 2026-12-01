@@ -55,6 +55,9 @@ impl ActivityBarLocation {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Values {
     pub activity_bar_location: ActivityBarLocation,
+    /// Opening to have a look gives a preview tab, which the next such open
+    /// replaces.
+    pub enable_preview: bool,
     /// With nothing staged, commit every change without asking.
     pub enable_smart_commit: bool,
     /// With nothing staged, ask whether to commit every change.
@@ -80,13 +83,16 @@ pub struct Values {
     pub diff_use_inline_view_when_space_is_limited: bool,
 }
 
-/// VS Code 1.117's defaults, except two that are the user's own VS Code's:
-/// the line-end blame is on, where VS Code needs it turned on, and a diff
-/// shows whitespace changes, where VS Code ignores leading and trailing ones.
+/// VS Code 1.117's defaults, except three that are the user's own VS Code's:
+/// the line-end blame is on, where VS Code needs it turned on, a diff shows
+/// whitespace changes, where VS Code ignores leading and trailing ones, and
+/// files open in tabs that stay, where VS Code opens preview tabs.
 impl Default for Values {
     fn default() -> Self {
         Self {
             activity_bar_location: ActivityBarLocation::Default,
+            // VS Code's is `true`; the user's VS Code sets it to `false`.
+            enable_preview: false,
             enable_smart_commit: false,
             suggest_smart_commit: true,
             confirm_sync: true,
@@ -112,19 +118,26 @@ pub enum Category {
     DiffEditor,
     /// 工作台 > 外观
     Appearance,
+    /// 工作台 > 编辑管理
+    EditorManagement,
     /// 扩展 > Git
     Git,
 }
 
 impl Category {
     /// In the order of VS Code's `settingsLayout`.
-    pub const ALL: [Self; 3] = [Self::DiffEditor, Self::Appearance, Self::Git];
+    pub const ALL: [Self; 4] = [
+        Self::DiffEditor,
+        Self::Appearance,
+        Self::EditorManagement,
+        Self::Git,
+    ];
 
     /// The table of contents' entry above this one.
     pub fn parent(self) -> &'static str {
         match self {
             Self::DiffEditor => "文本编辑器",
-            Self::Appearance => "工作台",
+            Self::Appearance | Self::EditorManagement => "工作台",
             Self::Git => "扩展",
         }
     }
@@ -133,6 +146,7 @@ impl Category {
         match self {
             Self::DiffEditor => "差异编辑器",
             Self::Appearance => "外观",
+            Self::EditorManagement => "编辑管理",
             Self::Git => "Git",
         }
     }
@@ -271,6 +285,15 @@ pub static SETTINGS: &[SettingItem] = &[
                 .map(|location| values.activity_bar_location = location)
                 .is_some()
         },
+    },
+    SettingItem {
+        id: "workbench.editor.enablePreview",
+        category: Category::EditorManagement,
+        title: ("", "Enable Preview"),
+        description: "控制在编辑器打开时是否使用预览模式。每个编辑器组最多只能有一个预览模式编辑器。此编辑器在其选项卡或标题标签和“打开编辑器”视图中以斜体显示其文件名。其内容将替换为在预览模式下打开的下一个编辑器。在预览模式编辑器中进行更改将保留它，就像双击其标签或其标签上下文菜单中的“保持打开”选项一样。通过双击从资源管理器打开文件会立即保留其编辑器。",
+        kind: Kind::Bool,
+        get: |values| values.enable_preview.into(),
+        set: |values, value| bool_value(value, &mut values.enable_preview),
     },
     SettingItem {
         id: "git.blame.editorDecoration.disableHover",
@@ -635,7 +658,7 @@ mod tests {
     }
 
     #[test]
-    fn defaults_are_vs_code_s() {
+    fn defaults_match_vs_code_except_the_user_s_own() {
         let defaults: Vec<(&str, Value)> = SETTINGS
             .iter()
             .map(|item| (item.id, item.default_value()))
@@ -649,6 +672,8 @@ mod tests {
                 ("diffEditor.renderSideBySide", Value::from(true)),
                 ("diffEditor.useInlineViewWhenSpaceIsLimited", Value::from(true)),
                 ("workbench.activityBar.location", Value::from("default")),
+                // Differs from VS Code's `true`.
+                ("workbench.editor.enablePreview", Value::from(false)),
                 ("git.blame.editorDecoration.disableHover", Value::from(false)),
                 // Differs from VS Code's `false`.
                 ("git.blame.editorDecoration.enabled", Value::from(true)),
@@ -771,6 +796,25 @@ mod tests {
             "the default removes the key"
         );
         assert!(!store.is_configured("git.confirmSync"));
+    }
+
+    #[test]
+    fn enable_preview_is_kept_only_when_on() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let mut store = store(directory.path());
+        store.update("workbench.editor.enablePreview", true.into()).unwrap();
+        assert_eq!(
+            written(directory.path()),
+            "{\n    \"workbench.editor.enablePreview\": true\n}\n",
+            "VS Code's default is no default here"
+        );
+        assert!(store.values().enable_preview);
+        assert!(store.is_configured("workbench.editor.enablePreview"));
+
+        store.update("workbench.editor.enablePreview", false.into()).unwrap();
+        assert_eq!(written(directory.path()), "{}\n");
+        assert!(!store.values().enable_preview);
+        assert!(!store.is_configured("workbench.editor.enablePreview"));
     }
 
     #[test]

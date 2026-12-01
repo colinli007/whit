@@ -3,7 +3,7 @@ use std::{cell::RefCell, rc::Rc};
 
 use super::*;
 use crate::workbench::quick_input::{
-    self, InputOptions, PickGroup, PickItem, PickList, QuickInput, QuickPick, Validation,
+    self, InputOptions, PickGroup, PickItem, PickList, PickSort, QuickInput, QuickPick, Validation,
 };
 use core::prelude::v1::test;
 
@@ -24,6 +24,7 @@ fn sample_list() -> PickList<&'static str> {
                 items: vec![item("origin/main")],
             },
         ],
+        ..Default::default()
     }
 }
 
@@ -108,12 +109,20 @@ impl Harness {
         cx.run_until_parked();
     }
 
+    /// Presses `key` with its modifiers held, as macOS reports them before
+    /// the key itself (a picker reads them when it confirms).
     pub(super) fn key(&self, key: &str, cx: &mut TestAppContext) {
         self.update(cx, |window, cx| {
+            let held = Keystroke::parse_with_os(key, cx.platform_info().os)
+                .map(|keystroke| keystroke.modifiers)
+                .unwrap_or_default();
             window.render_frame(cx);
+            window.set_modifiers(held);
             window.press(key, cx);
         });
         cx.run_until_parked();
+        // Let go only once what the key did has run.
+        self.update(cx, |window, _| window.set_modifiers(Modifiers::default()));
     }
 }
 
@@ -274,8 +283,6 @@ async fn the_input_box_validates_as_it_is_typed(cx: &mut TestAppContext) {
         validation(&harness, cx),
         Validation::Error("分支“dev”已存在".into())
     );
-    harness.key("enter", cx);
-    assert_eq!(*answer.borrow(), None, "an error refuses Enter");
 
     // Clicking elsewhere leaves it open.
     harness.click("scm-refresh", cx);
@@ -295,11 +302,165 @@ async fn the_input_box_validates_as_it_is_typed(cx: &mut TestAppContext) {
         validation(&harness, cx),
         Validation::Info("新分支将为“fix-login”".into())
     );
+
+    // An error only shows: Enter takes the value all the same.
+    harness.key("cmd-a", cx);
+    harness.type_text("dev", cx);
+    assert_eq!(
+        validation(&harness, cx),
+        Validation::Error("分支“dev”已存在".into())
+    );
     harness.key("enter", cx);
-    assert_eq!(*answer.borrow(), Some(Some("fix login".to_owned())));
+    assert_eq!(*answer.borrow(), Some(Some("dev".to_owned())));
     assert!(!harness.has_quick_input(cx));
 
     let answer = harness.start_input("", cx);
     harness.key("escape", cx);
     assert_eq!(*answer.borrow(), Some(None));
+}
+
+/// A row's button runs and takes the row out, the picker staying open;
+/// ⌘Enter confirms and hands back the ⌘ (VS Code's `onKeyMods`).
+#[gpui_kit::test]
+async fn a_row_button_and_cmd_enter(cx: &mut TestAppContext) {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    use gpui_kit::component::Icon;
+
+    use crate::{codicons::Codicon, workbench::quick_input::PickButton};
+
+    let harness = open_window(None, cx);
+    let pressed = Arc::new(AtomicBool::new(false));
+    let button = PickButton {
+        icon: Icon::new(Codicon::Close),
+        tooltip: "从最近打开中删除".into(),
+        always_visible: false,
+        on_click: Arc::new({
+            let pressed = pressed.clone();
+            move |_, _| {
+                pressed.store(true, Ordering::SeqCst);
+                true
+            }
+        }),
+    };
+    let list = PickList {
+        groups: vec![PickGroup {
+            label: None,
+            items: vec![(PickItem::new("a").button(button), "a"), (PickItem::new("b"), "b")],
+        }],
+        ..Default::default()
+    };
+    let answer: Answer<(&'static str, bool)> = Rc::default();
+    let view = harness.view.clone();
+    let sink = answer.clone();
+    harness.update(cx, |window, cx| {
+        view.update(cx, |_, cx| {
+            cx.spawn_in(window, async move |this, cx| {
+                let picked = quick_input::pick(&this, cx, "选择", async { Ok(list) }).await;
+                *sink.borrow_mut() = Some(picked.map(|picked| (picked.value, picked.modifiers.platform)));
+            })
+            .detach()
+        })
+    });
+    cx.run_until_parked();
+
+    harness.click("pick-button-0-0", cx);
+    assert!(pressed.load(Ordering::SeqCst));
+    assert_eq!(harness.shown(cx), ["b"]);
+    assert!(harness.has_quick_input(cx), "still open");
+
+    harness.key("cmd-enter", cx);
+    assert_eq!(*answer.borrow(), Some(Some(("b", true))));
+}
+
+/// VS Code's quick pick: the pointer shows the hover background only, Enter
+/// confirms the highlighted row, a click the row clicked.
+#[gpui_kit::test]
+async fn hovering_does_not_move_the_highlight(cx: &mut TestAppContext) {
+    use gpui_kit::component::IndexPath;
+
+    let harness = open_window(None, cx);
+    let answer = harness.start_pick(async { Ok(sample_list()) }, cx);
+    let pick = harness.quick_pick(cx).expect("a picker");
+    // `dev`, the fifth item.
+    let dev = IndexPath::new(4);
+    harness.update(cx, |window, cx| {
+        window.render_frame(cx);
+        window.hover(dev, cx);
+    });
+    cx.run_until_parked();
+    pick.read_with(cx, |pick, cx| {
+        assert_eq!(pick.hovered(cx).as_deref(), Some("dev"));
+        assert_eq!(pick.highlighted(cx).as_deref(), Some("创建新分支..."));
+    });
+
+    // The pointer still on `dev`, ↓ and Enter confirm the next row.
+    harness.key("down", cx);
+    harness.key("enter", cx);
+    assert_eq!(*answer.borrow(), Some(Some(("创建新分支依据...", String::new()))));
+
+    let answer = harness.start_pick(async { Ok(sample_list()) }, cx);
+    harness.update(cx, |window, cx| {
+        window.render_frame(cx);
+        window.click(dev, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(*answer.borrow(), Some(Some(("dev", String::new()))));
+}
+
+/// Local branches `labels`, then the remote branches `remote`.
+fn branches(labels: &[&'static str], remote: &[&'static str], sort: PickSort) -> PickList<&'static str> {
+    let items = |labels: &[&'static str]| labels.iter().map(|&label| (PickItem::new(label), label)).collect();
+    PickList {
+        actions: vec![(PickItem::new("创建新分支..."), "创建新分支...")],
+        groups: vec![
+            PickGroup { label: Some("分支".into()), items: items(labels) },
+            PickGroup { label: Some("远程分支".into()), items: items(remote) },
+        ],
+        sort,
+        ..Default::default()
+    }
+}
+
+#[gpui_kit::test]
+async fn filtering_as_vs_code_matches(cx: &mut TestAppContext) {
+    let harness = open_window(None, cx);
+    let list = || branches(&["main", "main-next", "dev"], &[], PickSort::Keep);
+    harness.start_pick(async move { Ok(list()) }, cx);
+    harness.type_text("MAIN", cx);
+    assert_eq!(harness.shown(cx), ["main [分支]", "main-next", "—", "创建新分支..."]);
+
+    let list = || branches(&["feature/login", "feature/logout", "fix/login"], &[], PickSort::Keep);
+    harness.start_pick(async move { Ok(list()) }, cx);
+    harness.type_text("f*login", cx);
+    assert_eq!(harness.shown(cx), ["feature/login [分支]", "fix/login", "—", "创建新分支..."]);
+
+    let list = || branches(&["featureLogin", "feature-login", "dev"], &[], PickSort::Keep);
+    harness.start_pick(async move { Ok(list()) }, cx);
+    harness.type_text("fl", cx);
+    assert_eq!(harness.shown(cx), ["featureLogin [分支]", "feature-login", "—", "创建新分支..."]);
+}
+
+#[gpui_kit::test]
+async fn sorting_by_label_lists_the_best_matches_first(cx: &mut TestAppContext) {
+    let harness = open_window(None, cx);
+    let list = |sort| branches(&["main", "main-next", "domain"], &["origin/main"], sort);
+    harness.start_pick(async move { Ok(list(PickSort::ByLabel)) }, cx);
+    harness.type_text("main", cx);
+    // One list, no groups, the action after the matches.
+    assert_eq!(
+        harness.shown(cx),
+        ["main", "main-next", "domain", "origin/main", "创建新分支..."]
+    );
+
+    // Kept, the groups stay.
+    harness.start_pick(async move { Ok(list(PickSort::Keep)) }, cx);
+    harness.type_text("main", cx);
+    assert_eq!(
+        harness.shown(cx),
+        ["main [分支]", "main-next", "domain", "—", "origin/main [远程分支]", "—", "创建新分支..."]
+    );
 }

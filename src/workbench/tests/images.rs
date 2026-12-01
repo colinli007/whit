@@ -90,7 +90,7 @@ async fn a_changed_image_shows_both_versions(cx: &mut TestAppContext) {
     // Staged, it is HEAD against the index; the working tree changes again.
     git(path, &["add", "a.png"]);
     write(path, "a.png", PNG_2X1);
-    harness.press("cmd-r", cx);
+    harness.refresh(cx);
     harness.wait_for(&[(Staged, "a.png"), (Changes, "a.png")], cx).await;
     harness.click(file_row_id(Staged, "a.png"), cx);
     cx.run_until_parked();

@@ -33,7 +33,7 @@ pub(super) fn repository(files: &[(&str, usize, &[usize])]) -> TempDir {
 impl Harness {
     pub(super) fn diff(&self, cx: &mut TestAppContext) -> Entity<DiffState> {
         self.view
-            .read_with(cx, |view, _| view.repository.as_ref().unwrap().diff.clone())
+            .read_with(cx, |view, _| view.editors.diff.clone())
     }
 
     /// Where the diff's right side is, after a frame has measured it.
@@ -66,7 +66,7 @@ impl Harness {
         let view = self.view.clone();
         self.update(cx, |window, cx| {
             view.update(cx, |view, cx| {
-                view.open_tab(diff_tab(Changes, path), false, window, cx)
+                view.open_tab(diff_tab(Changes, path), OpenAs::Open, window, cx)
             })
         });
         cx.run_until_parked();
@@ -77,7 +77,7 @@ impl Harness {
         // The first line is new: the patch shows it once read.
         let added = format!("+{}", content.lines().next().unwrap_or_default());
         write(root, name, content);
-        self.press("cmd-r", cx);
+        self.refresh(cx);
         let view = self.view.clone();
         let name = name.to_owned();
         cx.wait_for(self.handle, TIMEOUT, move |_, cx| {
@@ -141,6 +141,8 @@ async fn switching_tabs_brings_each_diff_back_where_it_was(cx: &mut TestAppConte
 async fn a_replaced_preview_opens_again_on_its_first_change(cx: &mut TestAppContext) {
     let repository = repository(&[("a.txt", 400, &[150]), ("b.txt", 40, &[5])]);
     let harness = open_window(Some(repository.path().to_path_buf()), cx);
+    // Only previews replace each other (`worktree-diff`「连续单击替换预览」).
+    harness.enable_previews(cx);
     harness.wait_for(&[(Changes, "a.txt"), (Changes, "b.txt")], cx).await;
     harness.click(file_row_id(Changes, "a.txt"), cx);
     harness.scroll_diff_to(300, "a.txt", cx);

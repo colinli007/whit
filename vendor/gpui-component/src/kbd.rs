@@ -1,3 +1,4 @@
+// Modified by Whit; its patches/ folder holds the changes.
 use gpui::{
     Action, AsKeystroke, FocusHandle, Half, InteractiveElement as _, IntoElement, KeyBinding,
     KeyContext, Keystroke, ParentElement as _, RenderOnce, StyleRefinement, Styled, Window, div,
@@ -13,18 +14,15 @@ use crate::{ActiveTheme, StyledExt};
 pub struct Kbd {
     style: StyleRefinement,
     stroke: Keystroke,
+    /// The keystrokes after the first of a chord such as `cmd-k w`.
+    chord: Vec<Keystroke>,
     appearance: bool,
     outline: bool,
 }
 
 impl From<Keystroke> for Kbd {
     fn from(stroke: Keystroke) -> Self {
-        Self {
-            style: StyleRefinement::default(),
-            stroke,
-            appearance: true,
-            outline: false,
-        }
+        Self::new(stroke)
     }
 }
 
@@ -34,6 +32,7 @@ impl Kbd {
         Self {
             style: StyleRefinement::default(),
             stroke,
+            chord: Vec::new(),
             appearance: true,
             outline: false,
         }
@@ -95,9 +94,22 @@ impl Kbd {
         Self::from_binding(&binding)
     }
 
+    /// Every keystroke of the binding, a chord's too.
     fn from_binding(binding: &KeyBinding) -> Option<Self> {
-        let key = binding.keystrokes().first()?;
-        Some(Self::new(key.as_keystroke().clone()))
+        let mut keys = binding.keystrokes().iter().map(|key| key.as_keystroke().clone());
+        let mut kbd = Self::new(keys.next()?);
+        kbd.chord = keys.collect();
+        Some(kbd)
+    }
+
+    /// The keystrokes as shown, a chord's apart by a space as VS Code's
+    /// keybinding labels: `⌘K W`.
+    pub fn label(&self) -> String {
+        std::iter::once(&self.stroke)
+            .chain(&self.chord)
+            .map(Self::format)
+            .collect::<Vec<_>>()
+            .join(" ")
     }
 
     /// Return the Platform specific keybinding string by KeyStroke
@@ -233,8 +245,9 @@ impl Styled for Kbd {
 
 impl RenderOnce for Kbd {
     fn render(self, _: &mut gpui::Window, cx: &mut gpui::App) -> impl gpui::IntoElement {
+        let label = self.label();
         if !self.appearance {
-            return Self::format(&self.stroke).into_any_element();
+            return label.into_any_element();
         }
 
         div()
@@ -258,8 +271,8 @@ impl RenderOnce for Kbd {
             .whitespace_normal()
             .flex_shrink_0()
             .refine_style(&self.style)
-            .child(Self::format(&self.stroke))
-            .test_text(Self::format(&self.stroke))
+            .child(label.clone())
+            .test_text(label)
             .into_any_element()
     }
 }
@@ -273,6 +286,9 @@ mod tests {
 
         if cfg!(target_os = "macos") {
             assert_eq!(Kbd::format(&Keystroke::parse("cmd-a").unwrap()), "⌘A");
+            let mut chord = Kbd::new(Keystroke::parse("cmd-k").unwrap());
+            chord.chord = vec![Keystroke::parse("w").unwrap()];
+            assert_eq!(chord.label(), "⌘K W");
             assert_eq!(Kbd::format(&Keystroke::parse("cmd--").unwrap()), "⌘-");
             assert_eq!(Kbd::format(&Keystroke::parse("cmd-+").unwrap()), "⌘+");
             assert_eq!(Kbd::format(&Keystroke::parse("cmd-enter").unwrap()), "⌘⏎");

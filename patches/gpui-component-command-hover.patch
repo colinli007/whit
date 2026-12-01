@@ -1,0 +1,125 @@
+diff --git a/src/command/state.rs b/src/command/state.rs
+--- a/src/command/state.rs
++++ b/src/command/state.rs
+@@ -130,6 +130,9 @@
+     measured_bindings: Vec<Option<Keystroke>>,
+     matched: Vec<MatchedItem>,
+     selected_index: Option<usize>,
++    /// The item under the pointer, which shows the hover background only:
++    /// as in VS Code's quick pick, hovering does not move the highlight.
++    hovered_index: Option<usize>,
+     preserve_no_selection: bool,
+     loading: bool,
+     pending_scroll: Option<usize>,
+@@ -162,6 +165,7 @@
+             measured_bindings: Vec::new(),
+             matched: Vec::new(),
+             selected_index: None,
++            hovered_index: None,
+             preserve_no_selection: false,
+             loading: false,
+             pending_scroll: None,
+@@ -212,7 +216,7 @@
+         if let Some(matched_ix) = preserved_selection {
+             // Preserving the selection is not a navigation: the model
+             // reinstalls on every host re-render, so scrolling here would
+-            // move the list one frame after a hover selection.
++            // move the list.
+             self.selected_index = Some(matched_ix);
+             self.preserve_no_selection = false;
+         } else if self.preserve_no_selection {
+@@ -246,6 +250,14 @@
+         self.query_input
+             .update(cx, |input, cx| input.set_value(query, window, cx));
+         self.on_query_changed(window, cx);
++    }
++
++    /// The item under the pointer, by its path as [`Self::selected_index`]
++    /// gives the highlighted one.
++    pub fn hovered_index(&self) -> Option<IndexPath> {
++        self.hovered_index
++            .and_then(|hovered_index| self.matched.get(hovered_index))
++            .map(|matched| matched.index_path)
+     }
+ 
+     /// The highlighted item's path in the model installed by the latest
+@@ -532,9 +544,7 @@
+         self.model.on_select.clone().zip(index)
+     }
+ 
+-    /// Highlight an item without scrolling it into view. Hover goes through
+-    /// here, and revealing a half-clipped edge row would slide the next row
+-    /// under the resting cursor, hover-selecting and scrolling in a loop.
++    /// Highlight an item without scrolling it into view.
+     fn select(&mut self, matched_ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+         if self.selected_index == Some(matched_ix) {
+             return;
+@@ -722,7 +732,7 @@
+ 
+     /// The frame every item row shares, so that the measured height matches the
+     /// rendered one.
+-    fn item_row(&self, selected: bool, window: &Window, cx: &App) -> gpui::Div {
++    fn item_row(&self, selected: bool, hovered: bool, window: &Window, cx: &App) -> gpui::Div {
+         div()
+             .flex()
+             .flex_row()
+@@ -737,6 +747,7 @@
+                 this.bg(cx.theme().accent)
+                     .text_color(cx.theme().accent_foreground)
+             })
++            .when(hovered && !selected, |this| this.bg(cx.theme().list_hover))
+     }
+ 
+     fn heading_row(&self, heading: SharedString, cx: &App) -> gpui::Div {
+@@ -825,6 +836,7 @@
+ 
+         let disabled = item.is_disabled();
+         let selected = self.selected_index == Some(matched_ix) && !disabled;
++        let hovered = self.hovered_index == Some(matched_ix) && !disabled;
+         let muted_foreground = cx.theme().muted_foreground;
+         let icon_color = if selected {
+             cx.theme().accent_foreground
+@@ -844,7 +856,7 @@
+                 .into_any_element(),
+         };
+ 
+-        self.item_row(selected, window, cx)
++        self.item_row(selected, hovered, window, cx)
+             .id(self.matched[matched_ix].index_path)
+             .test_support()
+             .role(Role::ListBoxOption)
+@@ -857,12 +869,17 @@
+             .when(disabled, |this| this.text_color(muted_foreground))
+             .when(!disabled, |this| {
+                 this.cursor_default()
+-                    .on_hover(cx.listener(move |this, hovered: &bool, window, cx| {
++                    .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                         if *hovered {
+-                            this.select(matched_ix, window, cx);
++                            this.hovered_index = Some(matched_ix);
++                        } else if this.hovered_index == Some(matched_ix) {
++                            this.hovered_index = None;
+                         }
++                        cx.notify();
+                     }))
++                    // A click highlights and confirms the item clicked.
+                     .on_click(cx.listener(move |this, _, window, cx| {
++                        this.select(matched_ix, window, cx);
+                         this.confirm(matched_ix, window, cx);
+                     }))
+             })
+@@ -2676,10 +2693,10 @@
+ 
+         let state = cx.update(|_, cx| harness.read(cx).state.clone());
+ 
+-        // Hover selection does not scroll, and the host re-render it notifies
+-        // reinstalls the model with the selection preserved. That reinstall
+-        // must not scroll either, or the hover still moves the list one frame
+-        // later.
++        // Highlighting without navigating does not scroll, and the host
++        // re-render it notifies reinstalls the model with the selection
++        // preserved. That reinstall must not scroll either, or the list still
++        // moves one frame later.
+         cx.update(|window, cx| {
+             state.update(cx, |state, cx| state.select(10, window, cx));
+         });

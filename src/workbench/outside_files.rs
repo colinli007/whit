@@ -33,8 +33,14 @@ impl Workbench {
             .tabs()
             .iter()
             .filter_map(|key| match key {
-                TabKey::File(path) => Some(path),
-                TabKey::Diff { .. } | TabKey::Revision { .. } | TabKey::Commit { .. } | TabKey::Settings => {
+                // A comparison follows its file on disk too.
+                TabKey::File(path) | TabKey::SaveConflict(path) => Some(path),
+                TabKey::Diff { .. }
+                | TabKey::Revision { .. }
+                | TabKey::Commit { .. }
+                | TabKey::Compare { .. }
+                | TabKey::Settings
+                | TabKey::Output(_) => {
                     None
                 }
             })
@@ -134,5 +140,12 @@ impl Workbench {
         for buffer in changed {
             buffer.update(cx, |buffer, cx| buffer.disk_changed(window, cx));
         }
+        self.save_conflicts_changed(
+            |path| {
+                root.as_ref().is_none_or(|root| !path.starts_with(root))
+                    && (batch.rescan || batch.paths.contains(path))
+            },
+            cx,
+        );
     }
 }

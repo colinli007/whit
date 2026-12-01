@@ -116,6 +116,15 @@ pub mod colors {
     pub fn tab_border() -> Hsla {
         rgb(0x303030).into()
     }
+    /// `tab.dragAndDropBorder`: `tab.activeForeground`, which Monokai Dimmed
+    /// leaves at VS Code's dark default.
+    pub fn tab_drag_and_drop_border() -> Hsla {
+        rgb(0xFFFFFF).into()
+    }
+    /// `tab.lastPinnedBorder` of Monokai Dimmed, after the sticky tabs.
+    pub fn tab_last_pinned_border() -> Hsla {
+        rgb(0x505050).into()
+    }
     /// `list.activeSelectionBackground`: the selected row of a focused list.
     /// The theme's `list.active` is the unfocused one.
     pub fn list_focused_selection() -> Hsla {
@@ -202,9 +211,16 @@ pub mod colors {
     pub fn ignored() -> Hsla {
         rgb(0x8C8C8C).into()
     }
-    /// `tree.indentGuidesStroke`.
+    /// `tree.indentGuidesStroke`, which Monokai Dimmed leaves at VS Code's
+    /// dark default: the guides of the focused and selected rows' level.
     pub fn tree_indent_guide() -> Hsla {
         rgb(0x585858).into()
+    }
+    /// `tree.inactiveIndentGuidesStroke`, VS Code's
+    /// `transparent(indentGuidesStroke, 0.4)`: the other guides, shown while
+    /// the pointer is over the tree.
+    pub fn tree_inactive_indent_guide() -> Hsla {
+        tree_indent_guide().opacity(0.4)
     }
     /// `sideBarSectionHeader.background` of Monokai Dimmed.
     pub fn side_bar_section_header() -> Hsla {

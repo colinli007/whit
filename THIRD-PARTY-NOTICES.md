@@ -26,6 +26,9 @@ Parts of Whit follow the source of [Visual Studio Code](https://github.com/micro
   ported from `guidesTextModelPart.ts` and `indentGuides.ts`;
 - the diff overview ruler (`vendor/gpui-component/src/diff/overview.rs`), from
   `overviewRulerFeature.ts`, `overviewZoneManager.ts` and `scrollbarState.ts`;
+- the quick pick's matching and ordering (`src/workbench/quick_input/filter.rs`),
+  ported from `matchesFuzzy` and `matchesCamelCase` in `filters.ts` and from
+  `compareEntries` and `compareAnything` (`quickInputTree.ts`, `comparers.ts`);
 - the Monokai Dimmed colors (`assets/themes/monokai-dimmed.json`) and the default
   colors in `src/theme.rs`, from `extensions/theme-monokai-dimmed` and VS Code's
   color registry.

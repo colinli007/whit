@@ -1,6 +1,9 @@
 use std::path::PathBuf;
 
-use whit::{AppAssets, RecentFolders, ScmState, SettingsStore, Workbench, git_editor, init};
+use whit::{
+    AppAssets, RecentFolders, ScmState, SessionStore, SettingsStore, git_editor, init,
+    install_app_handlers, reopen, restore_or_open,
+};
 
 fn main() {
     env_logger::init();
@@ -8,26 +11,18 @@ fn main() {
     git_editor::exit_if_run_by_git();
     let initial_folder = std::env::args_os().nth(1).map(PathBuf::from);
 
-    gpui_kit::application()
-        .with_assets(AppAssets)
-        .run(move |cx| {
+    let app = gpui_kit::application().with_assets(AppAssets);
+    app.on_reopen(reopen);
+    app.run(move |cx| {
             init(cx);
             cx.set_global(SettingsStore::load());
             SettingsStore::watch(cx);
             cx.set_global(RecentFolders::load());
             cx.set_global(ScmState::load());
-            // Once the last window is gone there is nothing left to use.
-            cx.on_window_closed(|cx, _| {
-                if cx.windows().is_empty() {
-                    cx.quit();
-                }
-            })
-            .detach();
+            cx.set_global(SessionStore::load());
+            install_app_handlers(cx);
 
-            if let Err(error) = Workbench::open_window(initial_folder, cx) {
-                log::error!("failed to open window: {error:#}");
-                cx.quit();
-            }
+            restore_or_open(initial_folder, cx);
             cx.activate(true);
         });
 }

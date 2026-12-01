@@ -13,6 +13,7 @@ use gpui_kit::component::{
 use gpui_kit::{TestSupportExt as _, prelude::FluentBuilder as _, *};
 
 use super::{
+    OpenAs,
     Repository, Workbench,
     editor_group::TabKey,
     paths_of, scm_actions,
@@ -22,7 +23,8 @@ use super::{
 use crate::{
     AbortRebase, Checkout, Commit, CommitAmend, CommitAndPush, CommitAndSync,
     CreateBranch, CreateBranchFrom, DeleteBranch, DeleteRemoteBranch, DiscardAll, Fetch,
-    MergeBranch, PublishBranch, Pull, Push, RebaseBranch, RenameBranch, StageAll, Sync, UnstageAll,
+    MergeBranch, PublishBranch, Pull, Push, RebaseBranch, RenameBranch, ShowGitOutput, StageAll, Sync,
+    UnstageAll,
     codicons::Codicon,
     file_icons,
     git::{ChangeGroup, ChangedFile, Head, InProgress, StatusLetter},
@@ -209,6 +211,9 @@ fn more_menu(
         .submenu("更改", window, cx, submenu(changes_submenu))
         .submenu("拉取，推送", window, cx, submenu(pull_push_submenu))
         .submenu("分支", window, cx, submenu(branch_submenu))
+        // git's `3_footer` group.
+        .separator()
+        .menu("显示 GIT 输出", Box::new(ShowGitOutput))
 }
 
 fn commit_submenu(menu: PopupMenu, state: MoreMenuState) -> PopupMenu {
@@ -723,7 +728,8 @@ impl Workbench {
                     repository.scm_selection.extend(row.clone(), &rows);
                 } else {
                     repository.scm_selection.select(row.clone());
-                    this.open_change(&opened, event.click_count() < 2, window, cx);
+                    let open_as = if event.click_count() < 2 { OpenAs::Peek } else { OpenAs::Open };
+                    this.open_change(&opened, open_as, window, cx);
                 }
                 cx.notify();
             }))
@@ -794,7 +800,7 @@ impl Workbench {
                 let Some(changed) = repository.file(group, &path).cloned() else {
                     return;
                 };
-                self.open_change(&changed, true, window, cx);
+                self.open_change(&changed, OpenAs::Peek, window, cx);
             }
             ("enter", Some(Row::Group(group))) => self.toggle_group(group, cx),
             ("left", Some(Row::File(group, _))) => {

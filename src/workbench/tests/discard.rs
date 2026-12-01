@@ -148,7 +148,7 @@ async fn mixed_files_can_keep_the_untracked_ones(cx: &mut TestAppContext) {
     );
 
     write(path, "a.txt", "after\n");
-    harness.press("cmd-r", cx);
+    harness.refresh(cx);
     harness
         .wait_for(&[(Changes, "a.txt"), (Changes, untracked.name())], cx)
         .await;

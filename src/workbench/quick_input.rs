@@ -1,23 +1,25 @@
 //! VS Code's Quick Input: the picker and the input box that drop from the top
 //! of the window. Callers await the answer, so a flow of several questions
 //! reads top to bottom, as VS Code's `await showQuickPick(...)` does.
-use std::ops::Range;
+use std::{collections::HashSet, ops::Range, sync::Arc};
 
 use futures_channel::oneshot;
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, IndexPath, Sizable as _, WindowExt as _,
+    ActiveTheme as _, Icon, IndexPath, Sizable as _,
     command::{Command, CommandItem, CommandState},
     h_flex,
     input::{
         Escape, Input, InputEvent, InputState, MovePageDown, MovePageUp, MoveToEnd, MoveToStart,
     },
-    notification::Notification,
     v_flex,
 };
 use gpui_kit::{prelude::FluentBuilder as _, *};
 
-use super::Workbench;
+use super::{Workbench, scm_panel::icon_button};
 use crate::theme::colors;
+use filter::{Query, compare_by_match};
+
+mod filter;
 
 /// VS Code's quick input width: 62% of the window, at most 600 pixels.
 const MAX_WIDTH: f32 = 600.;
@@ -25,30 +27,99 @@ const WIDTH_RATIO: f32 = 0.62;
 const LIST_MAX_HEIGHT: f32 = 440.;
 /// How far PageUp and PageDown move the highlight.
 const PAGE_ITEMS: usize = 10;
+/// A row button: a 16px codicon with `.action-label`'s 2px around it.
+const ROW_BUTTON_SIZE: f32 = 20.;
+/// The key context of a picker gone through with ⌃Tab, VS Code's
+/// `inEditorsPicker` with `quickNavigate`.
+pub const QUICK_NAVIGATE_CONTEXT: &str = "EditorsPicker";
+
+actions!(
+    quick_input,
+    [
+        /// ⌃Tab while the picker is up: the next row.
+        NavigateNext,
+        /// ⌃⇧Tab: the row before.
+        NavigatePrevious,
+        /// Enter on a picker without its field.
+        AcceptPick,
+        /// Escape on a picker without its field.
+        CancelPick,
+    ]
+);
+
+/// How a picker opens.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PickMode {
+    /// With its field, the first row highlighted.
+    #[default]
+    Search,
+    /// VS Code's `quickNavigate`: no field, and letting go of ⌃ takes the
+    /// highlighted row; the second one at first (⌃Tab), or the last
+    /// (⌃⇧Tab).
+    QuickNavigate { from_last: bool },
+}
+
+/// What a row button does; `true` takes its row out.
+pub type OnButtonClick = Arc<dyn Fn(&mut Window, &mut App) -> bool + Send + Sync>;
+
+/// A button at the end of a row, VS Code's `IQuickInputButton` on an item.
+#[derive(Clone)]
+pub struct PickButton {
+    pub icon: Icon,
+    pub tooltip: SharedString,
+    /// Shown on every row, not only the highlighted or hovered one.
+    pub always_visible: bool,
+    /// Run on a click; `true` takes the row out, the picker staying open,
+    /// as VS Code's `removeItem()` from `onDidTriggerItemButton`.
+    pub on_click: OnButtonClick,
+}
 
 /// One row of a picker.
 #[derive(Clone)]
 pub struct PickItem {
     pub icon: Option<Icon>,
+    /// A picture in the icon's place, drawn in its own colors: a file icon.
+    pub image: Option<SharedString>,
     pub label: SharedString,
+    /// The label in italics, as a preview tab's.
+    pub italic: bool,
     /// Muted text after the label.
     pub description: Option<SharedString>,
     /// Muted second line.
     pub detail: Option<SharedString>,
+    pub buttons: Vec<PickButton>,
 }
 
 impl PickItem {
     pub fn new(label: impl Into<SharedString>) -> Self {
         Self {
             icon: None,
+            image: None,
             label: label.into(),
+            italic: false,
             description: None,
             detail: None,
+            buttons: Vec::new(),
         }
+    }
+
+    pub fn button(mut self, button: PickButton) -> Self {
+        self.buttons.push(button);
+        self
     }
 
     pub fn icon(mut self, icon: impl Into<Icon>) -> Self {
         self.icon = Some(icon.into());
+        self
+    }
+
+    pub fn image(mut self, path: impl Into<SharedString>) -> Self {
+        self.image = Some(path.into());
+        self
+    }
+
+    pub fn italic(mut self, italic: bool) -> Self {
+        self.italic = italic;
         self
     }
 
@@ -74,6 +145,23 @@ pub struct PickGroup<T> {
 pub struct PickList<T> {
     pub actions: Vec<(PickItem, T)>,
     pub groups: Vec<PickGroup<T>>,
+    /// Typing matches the description too, VS Code's `matchOnDescription`.
+    pub match_on_description: bool,
+    /// The row highlighted at first, VS Code's `activeItem`.
+    pub active: usize,
+    pub sort: PickSort,
+}
+
+/// How rows are ordered once something is typed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PickSort {
+    /// As given, in their groups: VS Code's `sortByLabel = false`, as git's
+    /// checkout and `pickRef` set.
+    #[default]
+    Keep,
+    /// One list, by how well each label matches: VS Code's default
+    /// `sortByLabel`, for its plain `showQuickPick`.
+    ByLabel,
 }
 
 impl<T> Default for PickList<T> {
@@ -81,6 +169,9 @@ impl<T> Default for PickList<T> {
         Self {
             actions: Vec::new(),
             groups: Vec::new(),
+            match_on_description: false,
+            active: 0,
+            sort: PickSort::Keep,
         }
     }
 }
@@ -105,20 +196,46 @@ impl<T> PickList<T> {
             .into_iter()
             .map(|group| (group.label, take(group.items)))
             .collect();
-        (Entries { actions, groups }, values)
+        let match_on_description = self.match_on_description;
+        let entries = Entries {
+            actions,
+            groups,
+            match_on_description,
+            active: self.active,
+            sort: self.sort,
+        };
+        (entries, values)
     }
 }
 
 struct Entries {
     actions: Vec<PickItem>,
     groups: Vec<(Option<SharedString>, Vec<PickItem>)>,
+    match_on_description: bool,
+    active: usize,
+    sort: PickSort,
 }
 
-/// The confirmed item and the text typed when it was confirmed.
+impl Entries {
+    /// The item numbered `id`: actions first, then each group in order.
+    fn item(&self, id: usize) -> Option<&PickItem> {
+        self.actions
+            .iter()
+            .chain(self.groups.iter().flat_map(|(_, items)| items))
+            .nth(id)
+    }
+}
+
+/// The confirmed item, the text typed and the keys held when it was
+/// confirmed: VS Code's `onKeyMods` (⌘ for a new window, ⌥ for this one).
 pub struct Picked<T> {
     pub value: T,
     pub query: String,
+    pub modifiers: Modifiers,
 }
+
+/// What the picker hands back: the item's number, the query, the keys held.
+type Answer = (usize, String, Modifiers);
 
 enum Row<'a> {
     Separator,
@@ -129,16 +246,27 @@ enum Row<'a> {
     },
 }
 
+
 pub struct QuickPick {
     state: Entity<CommandState>,
+    mode: PickMode,
+    /// The picker's own focus while it has no field to type in.
+    focus_handle: FocusHandle,
+    /// The row to highlight once the list has taken the rows in: the
+    /// command list only takes a highlight among rows it has.
+    pending_highlight: Option<usize>,
     placeholder: SharedString,
     /// `None` while the items are still being read.
     entries: Option<Entries>,
     query: SharedString,
+    /// `query` ready to match labels with.
+    filter: Query,
     /// The id of each item row as last rendered, which is how the command
     /// list's row index maps back to an item.
     shown_ids: Vec<usize>,
-    done: Option<oneshot::Sender<(usize, String)>>,
+    /// Items taken out by one of their buttons.
+    removed: HashSet<usize>,
+    done: Option<oneshot::Sender<Answer>>,
 }
 
 impl EventEmitter<DismissEvent> for QuickPick {}
@@ -146,7 +274,8 @@ impl EventEmitter<DismissEvent> for QuickPick {}
 impl QuickPick {
     fn new(
         placeholder: SharedString,
-        done: oneshot::Sender<(usize, String)>,
+        mode: PickMode,
+        done: oneshot::Sender<Answer>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -155,47 +284,108 @@ impl QuickPick {
             state.set_loading(true, window, cx);
             state
         });
-        state.update(cx, |state, cx| state.focus(window, cx));
+        let focus_handle = cx.focus_handle();
+        match mode {
+            PickMode::Search => state.update(cx, |state, cx| state.focus(window, cx)),
+            PickMode::QuickNavigate { .. } => window.focus(&focus_handle, cx),
+        }
         Self {
             state,
+            mode,
+            focus_handle,
+            pending_highlight: None,
             placeholder,
             entries: None,
             query: SharedString::default(),
+            filter: Query::new(""),
             shown_ids: Vec::new(),
+            removed: HashSet::new(),
             done: Some(done),
         }
     }
 
     fn set_entries(&mut self, entries: Entries, window: &mut Window, cx: &mut Context<Self>) {
+        let active = entries.active;
         self.entries = Some(entries);
         self.state
             .update(cx, |state, cx| state.set_loading(false, window, cx));
+        self.pending_highlight = match self.mode {
+            // VS Code's `itemActivation: SECOND` (with one row, that one), or
+            // `LAST`.
+            PickMode::QuickNavigate { from_last } => Some(if from_last { usize::MAX } else { 1 }),
+            PickMode::Search => (active > 0).then_some(active),
+        };
         cx.notify();
+    }
+
+    /// Moves the highlight `step` rows, round from the last to the first.
+    fn step(&mut self, step: isize, window: &mut Window, cx: &mut Context<Self>) {
+        let count = self.shown_ids.len() as isize;
+        if count == 0 {
+            return;
+        }
+        let row = (self.highlighted_row(cx) as isize + step).rem_euclid(count) as usize;
+        self.highlight(row, window, cx);
     }
 
     /// The rows for the current query, in VS Code's order: with nothing typed,
     /// the actions and then every group; otherwise the matching items of each
-    /// group, then the actions after a separator.
+    /// group, then the actions after a separator, or, sorting by label, every
+    /// matching item and action in one list by how well its label matches.
     fn rows(&self) -> Vec<Row<'_>> {
         let Some(entries) = self.entries.as_ref() else {
             return Vec::new();
         };
-        let query = self.query.trim();
+        let filter = &self.filter;
+        let label_matches = |item: &PickItem| filter.matches(&item.label).is_some();
+        let matches = |item: &PickItem| {
+            filter.is_empty()
+                || label_matches(item)
+                || (entries.match_on_description
+                    && item.description.as_ref().is_some_and(|description| filter.matches(description).is_some()))
+        };
         let action_rows = entries
             .actions
             .iter()
             .enumerate()
+            .filter(|(id, _)| !self.removed.contains(id))
             .map(|(id, item)| Row::Item {
                 id,
                 item,
                 group: None,
             });
+        if entries.sort == PickSort::ByLabel && !filter.is_empty() {
+            // Actions always show; VS Code's `alwaysShow`.
+            let mut items: Vec<(usize, &PickItem)> = action_rows
+                .filter_map(|row| match row {
+                    Row::Item { id, item, .. } => Some((id, item)),
+                    Row::Separator => None,
+                })
+                .collect();
+            let mut id = entries.actions.len();
+            for (_, group) in &entries.groups {
+                for item in group {
+                    if !self.removed.contains(&id) && matches(item) {
+                        items.push((id, item));
+                    }
+                    id += 1;
+                }
+            }
+            let typed = self.query.to_lowercase();
+            items.sort_by(|(_, a), (_, b)| {
+                compare_by_match(&a.label, label_matches(a), &b.label, label_matches(b), &typed)
+            });
+            return items
+                .into_iter()
+                .map(|(id, item)| Row::Item { id, item, group: None })
+                .collect();
+        }
         let mut group_rows = Vec::new();
         let mut id = entries.actions.len();
         for (label, items) in &entries.groups {
             let mut first = true;
             for item in items {
-                if query.is_empty() || find_ignoring_case(&item.label, query).is_some() {
+                if !self.removed.contains(&id) && matches(item) {
                     if first && !group_rows.is_empty() {
                         group_rows.push(Row::Separator);
                     }
@@ -210,7 +400,7 @@ impl QuickPick {
             }
         }
         let mut rows: Vec<Row> = Vec::new();
-        if query.is_empty() {
+        if filter.is_empty() {
             rows.extend(action_rows);
             if !rows.is_empty() && !group_rows.is_empty() {
                 rows.push(Row::Separator);
@@ -226,16 +416,33 @@ impl QuickPick {
         rows
     }
 
-    fn confirm(&mut self, row: usize, cx: &mut Context<Self>) {
+    fn confirm(&mut self, row: usize, modifiers: Modifiers, cx: &mut Context<Self>) {
         let Some(&id) = self.shown_ids.get(row) else {
             return;
         };
         if let Some(done) = self.done.take()
-            && done.send((id, self.query.to_string())).is_err()
+            && done.send((id, self.query.to_string(), modifiers)).is_err()
         {
             log::warn!("nobody awaited the picked item");
         }
         cx.emit(DismissEvent);
+    }
+
+    /// A click on button `ix` of item `id`: what it does, and the row out
+    /// if it says so.
+    fn trigger_button(&mut self, id: usize, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let on_click = self
+            .entries
+            .as_ref()
+            .and_then(|entries| entries.item(id))
+            .and_then(|item| item.buttons.get(ix))
+            .map(|button| button.on_click.clone());
+        if let Some(on_click) = on_click
+            && on_click(window, cx)
+        {
+            self.removed.insert(id);
+            cx.notify();
+        }
     }
 
     /// Moves the highlight to the `row`-th item, clamped to the list.
@@ -283,12 +490,46 @@ impl QuickPick {
             .filter(|row| matches!(row, Row::Item { .. }))
             .position(|row| matches!(row, Row::Item { item, .. } if item.label == label))
             .unwrap_or_else(|| panic!("no item {label:?} in {:?}", self.shown_labels()));
-        self.confirm(row, cx);
+        self.confirm(row, Modifiers::default(), cx);
     }
 
     #[cfg(test)]
     pub(super) fn placeholder(&self) -> &SharedString {
         &self.placeholder
+    }
+
+    /// The label of the row under the pointer.
+    #[cfg(test)]
+    pub(super) fn hovered(&self, cx: &App) -> Option<SharedString> {
+        let row = self.state.read(cx).hovered_index()?.row;
+        let id = *self.shown_ids.get(row)?;
+        self.rows().into_iter().find_map(|shown| match shown {
+            Row::Item { id: shown, item, .. } if shown == id => Some(item.label.clone()),
+            _ => None,
+        })
+    }
+
+    /// The label of the highlighted row.
+    #[cfg(test)]
+    pub(super) fn highlighted(&self, cx: &App) -> Option<SharedString> {
+        let id = *self.shown_ids.get(self.highlighted_row(cx))?;
+        self.rows().into_iter().find_map(|row| match row {
+            Row::Item { id: shown, item, .. } if shown == id => Some(item.label.clone()),
+            _ => None,
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) fn shows_field(&self) -> bool {
+        self.mode == PickMode::Search
+    }
+
+    /// Whether the row labelled `label` shows in italics.
+    #[cfg(test)]
+    pub(super) fn is_italic(&self, label: &str) -> bool {
+        self.rows()
+            .iter()
+            .any(|row| matches!(row, Row::Item { item, .. } if item.label == label && item.italic))
     }
 
     #[cfg(test)]
@@ -300,10 +541,11 @@ impl QuickPick {
 impl Render for QuickPick {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let rows = self.rows();
-        let query = self.query.trim().to_owned();
         let weak = cx.entity().downgrade();
+        let quick_navigate = matches!(self.mode, PickMode::QuickNavigate { .. });
         let mut command = Command::new(&self.state)
             .placeholder(self.placeholder.clone())
+            .searchable(!quick_navigate)
             .filterable(false)
             .bordered(false)
             .search_icon(false)
@@ -320,6 +562,7 @@ impl Render for QuickPick {
                 move |query, _, cx| {
                     let updated = weak.update(cx, |this, cx| {
                         this.query = SharedString::from(query.to_owned());
+                        this.filter = Query::new(query);
                         cx.notify();
                     });
                     if let Err(error) = updated {
@@ -327,27 +570,45 @@ impl Render for QuickPick {
                     }
                 }
             })
-            .on_confirm(move |path, _, cx| {
-                if let Err(error) = weak.update(cx, |this, cx| this.confirm(path.row, cx)) {
+            .on_confirm({
+                let weak = weak.clone();
+                move |path, window, cx| {
+                let modifiers = window.modifiers();
+                if let Err(error) = weak.update(cx, |this, cx| this.confirm(path.row, modifiers, cx)) {
                     log::warn!("picker released while confirming: {error:#}");
                 }
-            });
+            }});
+        // Read here, not in a row: the rows are drawn inside the list's own
+        // update. Reading them also redraws the picker when they move.
+        let state = self.state.read(cx);
+        let highlighted_row = state.selected_index().map(|path| path.row);
+        let hovered_row = state.hovered_index().map(|path| path.row);
         let mut shown_ids = Vec::new();
         for row in rows {
             command = match row {
                 Row::Separator => command.separator(),
                 Row::Item { id, item, group } => {
+                    let row = shown_ids.len();
                     shown_ids.push(id);
-                    let highlight = find_ignoring_case(&item.label, &query);
+                    let highlight = self.filter.matches(&item.label).unwrap_or_default();
                     let item = item.clone();
                     let label = item.label.clone();
+                    let weak = weak.clone();
+                    // VS Code shows a row's buttons on `.focused, :hover`.
+                    let active = highlighted_row == Some(row) || hovered_row == Some(row);
                     command.item(CommandItem::new().label(label).child(move |_, cx| {
-                        render_row(&item, highlight.clone(), group.clone(), cx)
+                        let buttons = row_buttons(&item, id, active, weak.clone());
+                        render_row(&item, highlight.clone(), group.clone(), buttons, cx)
                     }))
                 }
             };
         }
         self.shown_ids = shown_ids;
+        if self.state.read(cx).matched_count() > 0
+            && let Some(row) = self.pending_highlight.take()
+        {
+            self.highlight(row, window, cx);
+        }
 
         let width = (window.viewport_size().width * WIDTH_RATIO).min(px(MAX_WIDTH));
         frame(width, cx)
@@ -375,6 +636,26 @@ impl Render for QuickPick {
                 this.highlight(row, window, cx);
             }))
             .on_mouse_down_out(cx.listener(|_, _, _, cx| cx.emit(DismissEvent)))
+            .when(quick_navigate, |this| {
+                this.track_focus(&self.focus_handle)
+                    .key_context(QUICK_NAVIGATE_CONTEXT)
+                    .on_action(cx.listener(|this, _: &NavigateNext, window, cx| this.step(1, window, cx)))
+                    .on_action(
+                        cx.listener(|this, _: &NavigatePrevious, window, cx| this.step(-1, window, cx)),
+                    )
+                    .on_action(cx.listener(|this, _: &AcceptPick, window, cx| {
+                        let row = this.highlighted_row(cx);
+                        this.confirm(row, window.modifiers(), cx)
+                    }))
+                    .on_action(cx.listener(|_, _: &CancelPick, _, cx| cx.emit(DismissEvent)))
+                    // Letting go of ⌃ takes the highlighted row.
+                    .on_modifiers_changed(cx.listener(|this, event: &ModifiersChangedEvent, _, cx| {
+                        if !event.modifiers.control {
+                            let row = this.highlighted_row(cx);
+                            this.confirm(row, event.modifiers, cx);
+                        }
+                    }))
+            })
             .child(command)
     }
 }
@@ -400,14 +681,40 @@ fn frame(width: Pixels, cx: &App) -> Div {
         }])
 }
 
+/// The buttons at the end of item `id`'s row: those always shown, and the
+/// others while the row is highlighted. A hidden one keeps its place.
+/// A row's buttons, shown while `active` (highlighted or hovered) unless
+/// always visible.
+fn row_buttons(item: &PickItem, id: usize, active: bool, picker: WeakEntity<QuickPick>) -> Option<Div> {
+    if item.buttons.is_empty() {
+        return None;
+    }
+    Some(h_flex().flex_none().children(item.buttons.iter().enumerate().map(|(ix, button)| {
+        let picker = picker.clone();
+        let tooltip = button.tooltip.clone();
+        let element_id = SharedString::from(format!("pick-button-{id}-{ix}"));
+        icon_button(element_id, button.icon.clone(), ROW_BUTTON_SIZE, false)
+            .tooltip(tooltip)
+            .when(!active && !button.always_visible, |this| this.invisible())
+            .on_click(move |_, window, cx| {
+                cx.stop_propagation();
+                let triggered = picker.update(cx, |picker, cx| picker.trigger_button(id, ix, window, cx));
+                if let Err(error) = triggered {
+                    log::warn!("picker released before its button ran: {error:#}");
+                }
+            })
+    })))
+}
+
 fn render_row(
     item: &PickItem,
-    highlight: Option<Range<usize>>,
+    highlights: Vec<Range<usize>>,
     group: Option<SharedString>,
+    buttons: Option<Div>,
     cx: &App,
 ) -> Div {
     let muted = cx.theme().muted_foreground;
-    let label = StyledText::new(item.label.clone()).with_highlights(highlight.map(|range| {
+    let label = StyledText::new(item.label.clone()).with_highlights(highlights.into_iter().map(|range| {
         (
             range,
             HighlightStyle {
@@ -428,7 +735,10 @@ fn render_row(
                 .when_some(item.icon.clone(), |this, icon| {
                     this.child(icon.size(px(16.)).flex_none())
                 })
-                .child(div().flex_none().child(label))
+                .when_some(item.image.clone(), |this, image| {
+                    this.child(img(image).size(px(16.)).flex_none())
+                })
+                .child(div().flex_none().when(item.italic, |this| this.italic()).child(label))
                 .when_some(item.description.clone(), |this, description| {
                     this.child(
                         div()
@@ -448,7 +758,8 @@ fn render_row(
                             .text_color(muted)
                             .child(group),
                     )
-                }),
+                })
+                .children(buttons),
         )
         .when_some(item.detail.clone(), |this, detail| {
             this.child(
@@ -463,33 +774,14 @@ fn render_row(
         })
 }
 
-/// Where `needle` occurs in `haystack`, ignoring case, as a byte range of
-/// `haystack`.
-fn find_ignoring_case(haystack: &str, needle: &str) -> Option<Range<usize>> {
-    if needle.is_empty() {
-        return None;
-    }
-    haystack.char_indices().find_map(|(start, _)| {
-        let mut rest = haystack[start..].chars();
-        let mut end = start;
-        for wanted in needle.chars() {
-            let got = rest.next()?;
-            if !got.to_lowercase().eq(wanted.to_lowercase()) {
-                return None;
-            }
-            end += got.len_utf8();
-        }
-        Some(start..end)
-    })
-}
-
-/// How a typed value fares, checked after every keystroke.
+/// How a typed value fares, checked after every keystroke. Only shown:
+/// Enter accepts in any case.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Validation {
     Valid,
-    /// Shown, and Enter still accepts.
+    /// Shown as a hint.
     Info(SharedString),
-    /// Shown, and Enter does nothing.
+    /// Shown as an error.
     Error(SharedString),
 }
 
@@ -549,10 +841,10 @@ impl InputBox {
         }
     }
 
+    /// Enter takes the value whatever the validation says, as VS Code's
+    /// branch name box (`createInputBox`, `onDidAccept`) does: the caller
+    /// decides, git refusing a name taken.
     fn accept(&mut self, value: String, cx: &mut Context<Self>) {
-        if matches!(self.validation, Validation::Error(_)) {
-            return;
-        }
         if let Some(done) = self.done.take()
             && done.send(value).is_err()
         {
@@ -661,11 +953,12 @@ impl Workbench {
     fn open_pick(
         &mut self,
         placeholder: SharedString,
+        mode: PickMode,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> (Entity<QuickPick>, oneshot::Receiver<(usize, String)>) {
+    ) -> (Entity<QuickPick>, oneshot::Receiver<Answer>) {
         let (sender, receiver) = oneshot::channel();
-        let pick = cx.new(|cx| QuickPick::new(placeholder, sender, window, cx));
+        let pick = cx.new(|cx| QuickPick::new(placeholder, mode, sender, window, cx));
         let subscription =
             cx.subscribe_in(&pick, window, |this, _, _: &DismissEvent, window, cx| {
                 this.dismiss_quick_input(window, cx)
@@ -700,12 +993,23 @@ pub(super) async fn pick<T>(
     placeholder: impl Into<SharedString>,
     list: impl Future<Output = Result<PickList<T>, crate::git::GitError>>,
 ) -> Option<Picked<T>> {
+    pick_in(this, cx, placeholder, PickMode::Search, list).await
+}
+
+/// [`pick`], opened as `mode` says.
+pub(super) async fn pick_in<T>(
+    this: &WeakEntity<Workbench>,
+    cx: &mut AsyncWindowContext,
+    placeholder: impl Into<SharedString>,
+    mode: PickMode,
+    list: impl Future<Output = Result<PickList<T>, crate::git::GitError>>,
+) -> Option<Picked<T>> {
     let placeholder = placeholder.into();
     // Only the window holds the picker strongly: once it is dismissed or
     // replaced, it and its sender go, and `receiver` reports no answer.
     let (pick, receiver) = this
         .update_in(cx, |this, window, cx| {
-            let (pick, receiver) = this.open_pick(placeholder, window, cx);
+            let (pick, receiver) = this.open_pick(placeholder, mode, window, cx);
             (pick.downgrade(), receiver)
         })
         .ok()?;
@@ -719,12 +1023,7 @@ pub(super) async fn pick<T>(
         Err(error) => {
             let reported = this.update_in(cx, |this, window, cx| {
                 this.dismiss_quick_input(window, cx);
-                window.push_notification(
-                    Notification::error(error.to_string())
-                        .title("读取引用失败")
-                        .autohide(false),
-                    cx,
-                );
+                this.report_failure(error, window, cx);
             });
             if let Err(error) = reported {
                 log::warn!("view released before reporting a picker failure: {error:#}");
@@ -732,10 +1031,11 @@ pub(super) async fn pick<T>(
             return None;
         }
     };
-    let (id, query) = receiver.await.ok()?;
+    let (id, query, modifiers) = receiver.await.ok()?;
     (id < values.len()).then(|| Picked {
         value: values.swap_remove(id),
         query,
+        modifiers,
     })
 }
 
@@ -749,19 +1049,4 @@ pub(super) async fn input(
         .update_in(cx, |this, window, cx| this.open_input(options, window, cx))
         .ok()?;
     receiver.await.ok()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use core::prelude::v1::test;
-
-    #[test]
-    fn case_insensitive_matching_reports_byte_ranges() {
-        assert_eq!(find_ignoring_case("main-next", "MAIN"), Some(0..4));
-        assert_eq!(find_ignoring_case("feature/Login", "login"), Some(8..13));
-        assert_eq!(find_ignoring_case("中文分支", "分支"), Some(6..12));
-        assert_eq!(find_ignoring_case("dev", "main"), None);
-        assert_eq!(find_ignoring_case("dev", ""), None);
-    }
 }

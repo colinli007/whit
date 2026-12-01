@@ -223,7 +223,7 @@ def whit_literals():
         if "/tests/" in relative or path.name == "tests.rs":
             continue
         text = path.read_text()
-        cut = re.search(r"#\[cfg\(test\)\]\s*mod tests\b", text)
+        cut = re.search(r"#\[cfg\(test\)\]\s*mod tests\s*\{", text)
         if cut:
             text = text[:cut.start()]
         for line, literal in string_literals(text):

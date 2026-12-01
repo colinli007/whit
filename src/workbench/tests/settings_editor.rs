@@ -106,7 +106,7 @@ async fn the_page_opens_once_with_or_without_a_folder(cx: &mut TestAppContext) {
     let view = harness.view.clone();
     let key = harness.file_tab("a.txt");
     harness.update(cx, |window, cx| {
-        view.update(cx, |view, cx| view.open_tab(key, false, window, cx))
+        view.update(cx, |view, cx| view.open_tab(key, OpenAs::Open, window, cx))
     });
     cx.run_until_parked();
     // Picked by clicking: the diff tab takes no keyboard, the window does.
@@ -293,7 +293,7 @@ async fn the_json_button_opens_and_if_need_be_makes_the_file(cx: &mut TestAppCon
 async fn the_table_of_contents_is_in_vs_code_s_order(cx: &mut TestAppContext) {
     let harness = open_window(None, cx);
     harness.open_settings(cx);
-    let labels = ["文本编辑器", "差异编辑器", "工作台", "外观", "扩展", "Git"];
+    let labels = ["文本编辑器", "差异编辑器", "工作台", "外观", "编辑管理", "扩展", "Git"];
     let tops: Vec<Pixels> = harness.update(cx, |window, cx| {
         window.render_frame(cx);
         labels
@@ -312,6 +312,43 @@ async fn the_table_of_contents_is_in_vs_code_s_order(cx: &mut TestAppContext) {
     assert!(first, "the diff editor's group comes first");
 }
 
+/// `settings-editor`「编辑管理目录项」: the group holds Enable Preview alone,
+/// off and not marked modified.
+#[gpui_kit::test]
+async fn editor_management_holds_enable_preview(cx: &mut TestAppContext) {
+    let harness = open_window(None, cx);
+    harness.open_settings(cx);
+    harness.click("settings-toc-编辑管理", cx);
+    assert!(harness.is_selected("settings-toc-编辑管理", cx));
+    let preview = setting("workbench.editor.enablePreview");
+    let between = harness.update(cx, |window, cx| {
+        window.render_frame(cx);
+        let heading = window.find("settings-heading-编辑管理").bounds().origin.y;
+        let item = window.find(preview.clone()).bounds().origin.y;
+        let git = window.find("settings-heading-Git").bounds().origin.y;
+        let next = window.find(setting("git.blame.editorDecoration.disableHover")).bounds().origin.y;
+        heading < item && item < git && git < next
+    });
+    assert!(between, "the only setting between its heading and Git's");
+    assert!(!harness.is_selected(format!("{preview}-control"), cx));
+    assert!(!harness.shows_element(format!("{preview}-modified"), cx));
+
+    // Checked, VS Code's default is written, as it is not Whit's.
+    harness.reveal(format!("{preview}-control"), cx);
+    harness.click(format!("{preview}-control"), cx);
+    cx.run_until_parked();
+    assert_eq!(
+        harness.settings_text(),
+        "{\n    \"workbench.editor.enablePreview\": true\n}\n"
+    );
+    assert!(harness.shows_element(format!("{preview}-modified"), cx));
+    harness.reveal(format!("{preview}-control"), cx);
+    harness.click(format!("{preview}-control"), cx);
+    cx.run_until_parked();
+    assert!(!harness.settings_text().contains("enablePreview"));
+    assert!(!harness.shows_element(format!("{preview}-modified"), cx));
+}
+
 /// `settings-editor`「列表内容」: every setting in order, with its default.
 #[gpui_kit::test]
 async fn the_settings_are_listed_by_id(cx: &mut TestAppContext) {
@@ -323,6 +360,7 @@ async fn the_settings_are_listed_by_id(cx: &mut TestAppContext) {
         "diffEditor.renderSideBySide",
         "diffEditor.useInlineViewWhenSpaceIsLimited",
         "workbench.activityBar.location",
+        "workbench.editor.enablePreview",
         "git.blame.editorDecoration.disableHover",
         "git.blame.editorDecoration.enabled",
         "git.blame.editorDecoration.template",
@@ -346,6 +384,8 @@ async fn the_settings_are_listed_by_id(cx: &mut TestAppContext) {
         ("diffEditor.ignoreTrimWhitespace", false),
         ("diffEditor.renderSideBySide", true),
         ("diffEditor.useInlineViewWhenSpaceIsLimited", true),
+        // Whit's default, the user's own; VS Code's is on.
+        ("workbench.editor.enablePreview", false),
         ("git.blame.editorDecoration.enabled", true),
         ("git.blame.statusBarItem.enabled", true),
         ("git.blame.editorDecoration.disableHover", false),

@@ -105,6 +105,8 @@ async fn a_button_acts_on_the_selection(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 async fn the_keys_move_open_fold_and_select_all(cx: &mut TestAppContext) {
     let (_repository, harness) = four_changes(cx);
+    // 「键盘浏览」 with previews on, so Enter's preview replaces the click's.
+    harness.enable_previews(cx);
     wait_for_four(&harness, cx).await;
     harness.click(file_row_id(Changes, "a.txt"), cx);
 
@@ -152,7 +154,7 @@ async fn the_active_tab_selects_its_row(cx: &mut TestAppContext) {
 
     // A refresh leaves a selection made by hand alone.
     harness.click_with(file_row_id(Changes, "b.txt"), Modifiers::command(), cx);
-    harness.press("cmd-r", cx);
+    harness.refresh(cx);
     cx.run_until_parked();
     assert_eq!(harness.selected(cx), [file(Changes, "a.txt"), file(Changes, "b.txt")]);
 }

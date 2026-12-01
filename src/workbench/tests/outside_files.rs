@@ -126,3 +126,26 @@ async fn the_page_follows_a_dialog_s_write_and_keeps_the_search(cx: &mut TestApp
     assert!(!harness.is_selected("setting-git.confirmSync-control", cx), "unchecked");
     assert_eq!(harness.count(cx).as_deref(), Some("找到 9 个设置"), "the search stays");
 }
+
+/// 「解决保存冲突标签」 for a file outside any repository, with none open.
+#[gpui_kit::test]
+async fn an_outside_file_compares_without_a_repository(cx: &mut TestAppContext) {
+    let harness = open_window(None, cx);
+    harness.write_settings("{}\n", cx);
+    let path = harness.open_settings_json(cx);
+    harness.type_text(" ", cx);
+    fs::write(&path, "{ \"theirs\": 1 }\n").unwrap();
+    harness.outside_changed(&path, cx);
+    harness.press("cmd-s", cx);
+    cx.run_until_parked();
+    harness.notices_shown(cx);
+    harness.click("save-compare", cx);
+    cx.run_until_parked();
+    assert_eq!(harness.active_tab(cx), Some(TabKey::SaveConflict(path.clone())));
+    let diff = harness.view.read_with(cx, |view, _| view.editors.diff.clone());
+    cx.read(|cx| assert!(diff.read(cx).has_changes()));
+    // The disk changing again updates the left side.
+    fs::write(&path, " {}\n").unwrap();
+    harness.outside_changed(&path, cx);
+    cx.read(|cx| assert!(!diff.read(cx).has_changes()));
+}

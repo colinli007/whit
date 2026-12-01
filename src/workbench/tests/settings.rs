@@ -22,6 +22,13 @@ impl Harness {
         cx.run_until_parked();
     }
 
+    /// Turns preview tabs on, as VS Code has them by default: the scenarios
+    /// of italic preview tabs hold with `workbench.editor.enablePreview`
+    /// set to `true` (`file-editor`「预览标签」).
+    pub(super) fn enable_previews(&self, cx: &mut TestAppContext) {
+        self.write_settings("{ \"workbench.editor.enablePreview\": true }", cx);
+    }
+
     pub(super) fn settings_text(&self) -> String {
         fs::read_to_string(self.settings_file()).expect("read settings")
     }

@@ -5,22 +5,26 @@
 use std::path::{Path, PathBuf};
 
 use gpui_kit::component::{Icon, WindowExt as _, notification::Notification};
+use futures_channel::oneshot;
 use gpui_kit::*;
 
 use super::{
-    Operation, Workbench,
+    Operation, Workbench, spawn_git,
     confirm::ask,
-    quick_input::{self, InputOptions, PickGroup, PickItem, PickList, Validation},
+    quick_input::{self, InputOptions, PickGroup, PickItem, PickList, PickSort, Validation},
     relative_time::{now, relative_time},
-    report_failure,
 };
 use crate::codicons::Codicon;
-use crate::git::{self, GitError, Head, InProgress, RefKind, Reference, Remote};
+use crate::git::{
+    self, FailureCode, GitError, Head, InProgress, RefKind, Reference, Remote, log::GitLog,
+};
 
 /// What a flow needs to know about the repository when it starts.
 #[derive(Clone)]
 struct BranchContext {
     root: PathBuf,
+    /// The window's git log, for the git the flow runs to ask its questions.
+    log: GitLog,
     /// The checked-out branch; `None` when HEAD is detached.
     branch: Option<String>,
     /// Its upstream, such as `origin/main`.
@@ -53,21 +57,19 @@ const STASH_AND_CHECKOUT: usize = 0;
 const MIGRATE_CHANGES: usize = 1;
 const FORCE_CHECKOUT: usize = 2;
 
-const CONFLICT_MESSAGE: &str = "存在合并冲突。请先解决这些问题，然后再提交更改。";
 
 impl Workbench {
-    /// What a branch flow starts from, or `None` while a change is running.
+    /// What a branch flow starts from. A change in progress does not stop
+    /// it: the flow asks its questions, and its own change waits its turn.
     fn branch_context(&self) -> Option<BranchContext> {
         let repository = self.repository.as_ref()?;
-        if repository.is_busy() {
-            return None;
-        }
         let branch = repository.branch()?;
         Some(BranchContext {
             root: repository.root.clone(),
+            log: self.git_log.clone(),
             branch: match &branch.head {
                 Head::Branch(name) => Some(name.clone()),
-                Head::Detached(_) => None,
+                Head::Detached { .. } => None,
             },
             upstream: branch
                 .upstream
@@ -76,8 +78,7 @@ impl Workbench {
         })
     }
 
-    /// Runs `flow` with the repository as it is now, unless a change is
-    /// already running.
+    /// Runs `flow` with the repository as it is now.
     fn start_flow<F>(&mut self, window: &mut Window, cx: &mut Context<Self>, flow: F)
     where
         F: AsyncFnOnce(WeakEntity<Workbench>, &mut AsyncWindowContext, BranchContext) -> Option<()>
@@ -202,8 +203,8 @@ async fn checkout_flow(
     context: BranchContext,
     detached: bool,
 ) -> Option<()> {
-    let root = context.root.clone();
-    let list = cx.background_spawn(async move {
+    let (root, log) = (context.root.clone(), context.log.clone());
+    let list = spawn_git(cx.background_executor(), &log, move || {
         git::list_references(&root).map(|references| checkout_list(&references, now(), detached))
     });
     let placeholder = if detached {
@@ -232,7 +233,11 @@ async fn checkout_target(
     target: CheckoutTarget,
 ) -> Option<()> {
     let first = target.clone();
-    let result = run(this, cx, Operation::Checkout, move |root| first.run(root)).await?;
+    let label = target.label();
+    let result = run_as(this, cx, Operation::Checkout, Some(label.clone()), move |root| {
+        first.run(root)
+    })
+    .await?;
     let Err(GitError::DirtyWorkTree) = result else {
         finish(this, cx, Operation::Checkout, result);
         return Some(());
@@ -262,12 +267,22 @@ async fn checkout_target(
         }),
         _ => return None,
     };
-    let result = run(this, cx, Operation::Checkout, work).await?;
+    let result = run_as(this, cx, Operation::Checkout, Some(label), work).await?;
     finish(this, cx, Operation::Checkout, result);
     Some(())
 }
 
 impl CheckoutTarget {
+    /// What the status bar names while it is checked out: the branch, the
+    /// remote branch, or the commit abbreviated as VS Code's
+    /// `git.commitShortHashLength` (7) does.
+    fn label(&self) -> SharedString {
+        match self {
+            CheckoutTarget::Name(name) | CheckoutTarget::Track(name) => name.clone().into(),
+            CheckoutTarget::Detached(commit) => commit.chars().take(7).collect::<String>().into(),
+        }
+    }
+
     fn run(&self, root: &Path) -> Result<(), GitError> {
         match self {
             CheckoutTarget::Name(name) => git::checkout(root, name),
@@ -325,6 +340,7 @@ fn checkout_list(references: &[Reference], now: i64, detached: bool) -> PickList
         groups: reference_groups(references, now, &kinds, |reference| {
             CheckoutChoice::Target(target(reference))
         }),
+        ..Default::default()
     }
 }
 
@@ -424,8 +440,8 @@ async fn create_branch_flow(
     from: bool,
 ) -> Option<()> {
     let start = if from {
-        let root = context.root.clone();
-        let list = cx.background_spawn(async move {
+        let (root, log) = (context.root.clone(), context.log.clone());
+        let list = spawn_git(cx.background_executor(), &log, move || {
             let references = git::list_references(&root)?;
             let head = git::head_commit(&root)?;
             Ok(start_point_list(&references, head.as_deref(), now()))
@@ -437,7 +453,7 @@ async fn create_branch_flow(
         "HEAD".to_owned()
     };
     let name = if typed.trim().is_empty() {
-        let typed = ask_branch_name(this, cx, &context.root, String::new()).await?;
+        let typed = ask_branch_name(this, cx, context, String::new()).await?;
         git::sanitize_branch_name(&typed)
     } else {
         git::sanitize_branch_name(&typed)
@@ -454,43 +470,47 @@ async fn create_branch_flow(
 }
 
 /// `HEAD` first, then every branch, remote branch and tag to start from.
+/// VS Code's `showQuickPick`, so sorted by how well each label matches once
+/// something is typed. `HEAD` always shows (its item's `alwaysShow`), last
+/// when it does not match.
 fn start_point_list(references: &[Reference], head: Option<&str>, now: i64) -> PickList<String> {
-    let mut list = PickList {
-        actions: Vec::new(),
+    let head_item = PickItem::new("HEAD").description(
+        head.map(|commit| commit[..commit.len().min(7)].to_owned())
+            .unwrap_or_default(),
+    );
+    PickList {
+        actions: vec![(head_item, "HEAD".to_owned())],
         groups: reference_groups(
             references,
             now,
             &[GroupKind::Local, GroupKind::Remote, GroupKind::Tag],
             |reference| reference.name.clone(),
         ),
-    };
-    let head_item = PickItem::new("HEAD").description(
-        head.map(|commit| commit[..commit.len().min(7)].to_owned())
-            .unwrap_or_default(),
-    );
-    list.actions.push((head_item, "HEAD".to_owned()));
-    list
+        sort: PickSort::ByLabel,
+        ..Default::default()
+    }
 }
 
 /// The input box for a branch name, checked against the existing branches.
 async fn ask_branch_name(
     this: &WeakEntity<Workbench>,
     cx: &mut AsyncWindowContext,
-    root: &Path,
+    context: &BranchContext,
     value: String,
 ) -> Option<String> {
-    let root = root.to_owned();
-    let existing: Vec<String> = cx
-        .background_spawn(async move { git::list_references(&root) })
-        .await
-        .map(|references| {
-            references
-                .into_iter()
-                .filter(|reference| reference.kind == RefKind::Local)
-                .map(|reference| reference.name)
-                .collect()
-        })
-        .unwrap_or_default();
+    let root = context.root.clone();
+    let existing: Vec<String> = spawn_git(cx.background_executor(), &context.log, move || {
+        git::list_references(&root)
+    })
+    .await
+    .map(|references| {
+        references
+            .into_iter()
+            .filter(|reference| reference.kind == RefKind::Local)
+            .map(|reference| reference.name)
+            .collect()
+    })
+    .unwrap_or_default();
     quick_input::input(
         this,
         cx,
@@ -520,17 +540,29 @@ async fn rename_branch_flow(
     cx: &mut AsyncWindowContext,
     context: BranchContext,
 ) -> Option<()> {
-    let current = context.branch?;
-    let typed = ask_branch_name(this, cx, &context.root, current).await?;
+    let current = context.branch.clone()?;
+    let typed = ask_branch_name(this, cx, &context, current).await?;
     let name = git::sanitize_branch_name(&typed);
     if name.is_empty() {
         return None;
     }
+    let renamed = name.clone();
     let result = run(this, cx, Operation::RenameBranch, move |root| {
-        git::rename_branch(root, &name)
+        git::rename_branch(root, &renamed)
     })
     .await?;
-    finish(this, cx, Operation::RenameBranch, result);
+    // VS Code's `renameBranch` words these two itself, in a notification;
+    // the match on a taken name is VS Code's, case and all, which git 2.50's
+    // lowercase `a branch named` no longer meets, there as here.
+    let refused = match result.as_ref().err().and_then(GitError::code) {
+        Some(FailureCode::InvalidBranchName) => Some("分支名称无效".to_owned()),
+        Some(FailureCode::BranchAlreadyExists) => Some(format!("已存在名为“{name}”的分支")),
+        _ => None,
+    };
+    match refused {
+        Some(message) => notify(this, cx, Notification::error(message)),
+        None => finish(this, cx, Operation::RenameBranch, result),
+    }
     Some(())
 }
 
@@ -555,14 +587,15 @@ async fn delete_branch_flow(
     cx: &mut AsyncWindowContext,
     context: BranchContext,
 ) -> Option<()> {
-    let root = context.root.clone();
-    let list = cx.background_spawn(async move {
+    let (root, log) = (context.root.clone(), context.log.clone());
+    let list = spawn_git(cx.background_executor(), &log, move || {
         let references = other_references(&context, git::list_references(&root)?);
         Ok(PickList {
             actions: Vec::new(),
             groups: reference_groups(&references, now(), &[GroupKind::Local], |reference| {
                 reference.name.clone()
             }),
+            ..Default::default()
         })
     });
     let name = quick_input::pick(this, cx, "选择要删除的分支", list)
@@ -599,14 +632,15 @@ async fn delete_remote_branch_flow(
     cx: &mut AsyncWindowContext,
     context: BranchContext,
 ) -> Option<()> {
-    let root = context.root.clone();
-    let list = cx.background_spawn(async move {
+    let (root, log) = (context.root.clone(), context.log.clone());
+    let list = spawn_git(cx.background_executor(), &log, move || {
         let references = other_references(&context, git::list_references(&root)?);
         Ok(PickList {
             actions: Vec::new(),
             groups: reference_groups(&references, now(), &[GroupKind::Remote], |reference| {
                 reference.clone()
             }),
+            ..Default::default()
         })
     });
     let reference = quick_input::pick(this, cx, "选择要删除的远程分支", list)
@@ -629,8 +663,8 @@ async fn merge_flow(
     cx: &mut AsyncWindowContext,
     context: BranchContext,
 ) -> Option<()> {
-    let root = context.root.clone();
-    let list = cx.background_spawn(async move {
+    let (root, log) = (context.root.clone(), context.log.clone());
+    let list = spawn_git(cx.background_executor(), &log, move || {
         let references = other_references(&context, git::list_references(&root)?);
         Ok(PickList {
             actions: Vec::new(),
@@ -640,6 +674,7 @@ async fn merge_flow(
                 &[GroupKind::Local, GroupKind::Remote, GroupKind::Tag],
                 |reference| reference.name.clone(),
             ),
+            ..Default::default()
         })
     });
     let name = quick_input::pick(this, cx, "选择要合并的分支或标记", list)
@@ -658,8 +693,8 @@ async fn rebase_flow(
     cx: &mut AsyncWindowContext,
     context: BranchContext,
 ) -> Option<()> {
-    let root = context.root.clone();
-    let list = cx.background_spawn(async move {
+    let (root, log) = (context.root.clone(), context.log.clone());
+    let list = spawn_git(cx.background_executor(), &log, move || {
         let references = git::list_references(&root)?;
         Ok(rebase_list(&context, references, now()))
     });
@@ -706,6 +741,7 @@ fn rebase_list(context: &BranchContext, references: Vec<Reference>, now: i64) ->
     PickList {
         actions: Vec::new(),
         groups,
+        ..Default::default()
     }
 }
 
@@ -717,9 +753,7 @@ async fn publish_flow(
 ) -> Option<()> {
     let branch = context.branch?;
     let root = context.root.clone();
-    let remotes = cx
-        .background_spawn(async move { git::remotes(&root) })
-        .await;
+    let remotes = spawn_git(cx.background_executor(), &context.log, move || git::remotes(&root)).await;
     let remote = match remotes {
         Err(error) => {
             finish(this, cx, Operation::Publish, Err(error));
@@ -750,6 +784,9 @@ async fn publish_flow(
                             })
                             .collect(),
                     }],
+                    // VS Code's `showQuickPick`.
+                    sort: PickSort::ByLabel,
+                    ..Default::default()
                 };
                 let placeholder = format!("选取要将分支“{branch}”发布到的远程:");
                 quick_input::pick(this, cx, placeholder, async { Ok(list) })
@@ -767,23 +804,52 @@ async fn publish_flow(
 }
 
 /// Starts `work` as the change in progress and waits for its result; `None`
-/// when it could not start or the window went away.
+/// when the window or the repository went away.
 async fn run(
     this: &WeakEntity<Workbench>,
     cx: &mut AsyncWindowContext,
     operation: Operation,
     work: impl FnOnce(&Path) -> Result<(), GitError> + Send + 'static,
 ) -> Option<Result<(), GitError>> {
-    let result = this
-        .update_in(cx, |this, window, cx| {
-            this.start_operation(operation, work, window, cx)
-        })
-        .ok()??;
-    result.await.ok()
+    run_as(this, cx, operation, None, work).await
 }
 
-/// Reports a failure: a stop for conflicts as VS Code's warning, anything
-/// else as the operation's failure.
+/// [`run`], naming what a checkout goes to. While another change runs, the
+/// work waits for it to end rather than being dropped: the user already
+/// answered every question, as VS Code queues a command's git work.
+async fn run_as(
+    this: &WeakEntity<Workbench>,
+    cx: &mut AsyncWindowContext,
+    operation: Operation,
+    target: Option<SharedString>,
+    work: impl FnOnce(&Path) -> Result<(), GitError> + Send + 'static,
+) -> Option<Result<(), GitError>> {
+    let mut work = Some(work);
+    loop {
+        let started = this
+            .update_in(cx, |this, window, cx| {
+                let repository = this.repository.as_mut()?;
+                if repository.is_busy() {
+                    let (idle, wait) = oneshot::channel();
+                    repository.idle_waiters.push(idle);
+                    return Some(Err(wait));
+                }
+                let result = this.start_operation(operation, work.take()?, window, cx)?;
+                if let Some(running) = this.repository.as_mut()?.operation.as_mut() {
+                    running.target = target.clone();
+                }
+                Some(Ok(result))
+            })
+            .ok()??;
+        match started {
+            Ok(result) => return result.await.ok(),
+            // The repository closed when its waiters dropped.
+            Err(wait) => wait.await.ok()?,
+        }
+    }
+}
+
+/// Reports a failure, a stop for conflicts included, as VS Code does.
 fn finish(
     this: &WeakEntity<Workbench>,
     cx: &mut AsyncWindowContext,
@@ -793,10 +859,7 @@ fn finish(
     let Err(error) = result else {
         return;
     };
-    let reported = this.update_in(cx, |_, window, cx| match error {
-        GitError::Conflict => window.push_notification(Notification::warning(CONFLICT_MESSAGE), cx),
-        error => report_failure(operation, &error, window, cx),
-    });
+    let reported = this.update_in(cx, |this, window, cx| this.report_failure(error, window, cx));
     if let Err(error) = reported {
         log::warn!("view released before reporting {operation:?}: {error:#}");
     }
@@ -812,6 +875,16 @@ fn notify(this: &WeakEntity<Workbench>, cx: &mut AsyncWindowContext, note: Notif
 mod tests {
     use super::*;
     use core::prelude::v1::test;
+
+    #[test]
+    fn a_checkout_names_where_it_goes() {
+        assert_eq!(CheckoutTarget::Name("dev".into()).label(), "dev");
+        assert_eq!(CheckoutTarget::Track("origin/dev".into()).label(), "origin/dev");
+        assert_eq!(
+            CheckoutTarget::Detached("05c648e0123456789".into()).label(),
+            "05c648e"
+        );
+    }
 
     fn reference(kind: RefKind, name: &str) -> Reference {
         Reference {

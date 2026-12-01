@@ -13,6 +13,8 @@ use gpui_kit::component::{
 use gpui_kit::*;
 
 use super::{
+    file_buffer::SaveOptions,
+    OpenAs,
     AfterCommit, Operation, Repository, Workbench,
     confirm::ask,
     editor_group::TabKey,
@@ -145,7 +147,7 @@ impl Workbench {
             match self.commit_editor_environment(window, cx) {
                 Ok(environment) => Some(environment),
                 Err(error) => {
-                    super::report_failure(Operation::Commit, &git::GitError::Io(error), window, cx);
+                    self.report_failure(git::GitError::Io(error), window, cx);
                     return;
                 }
             }
@@ -245,7 +247,7 @@ impl Workbench {
             tab: tab.clone(),
             reply: request.reply,
         });
-        self.open_tab(tab, false, window, cx);
+        self.open_tab(tab, OpenAs::Open, window, cx);
     }
 
     /// Answers git once its message tab closed.
@@ -300,7 +302,7 @@ async fn commit_flow(
                 .update_in(cx, |this, window, cx| {
                     dirty
                         .iter()
-                        .map(|(path, _)| this.save_file(path.clone(), false, window, cx))
+                        .map(|(path, _)| this.save_file(path.clone(), SaveOptions::default(), window, cx))
                         .collect::<Vec<_>>()
                 })
                 .ok()?;
@@ -313,9 +315,11 @@ async fn commit_flow(
                 restage = dirty.into_iter().map(|(_, relative)| relative).collect();
             } else {
                 // Saved, a file may be a change now: read the groups again.
-                let snapshot = cx
-                    .background_spawn(async move { git::load_snapshot(&root, None) })
-                    .await
+                let log = this.read_with(cx, |this, _| this.git_log.clone()).ok()?;
+                let snapshot = super::spawn_git(cx.background_executor(), &log, move || {
+                    git::load_snapshot(&root, None)
+                })
+                .await
                     .ok()
                     .flatten()?;
                 groups.has_changes = snapshot

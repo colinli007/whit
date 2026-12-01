@@ -4,6 +4,7 @@
 mod blame;
 mod branches;
 mod commits;
+pub mod log;
 mod objects;
 mod read;
 mod refs;
@@ -13,7 +14,11 @@ use std::{
     fmt, io,
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
+    sync::LazyLock,
+    time::Instant,
 };
+
+use regex::Regex;
 
 pub use blame::{Blame, BlameCommit, blame, revisions};
 pub use objects::objects;
@@ -25,8 +30,11 @@ pub use branches::{
 };
 pub use read::{
     BranchStatus, ChangeGroup, ChangedFile, Head, InProgress, Remote, Snapshot, StatusLetter,
-    head_commit, load_snapshot, remotes, trimmed, unchanged,
+    compare, head_commit, load_snapshot, remotes, trimmed, unchanged, unchanged_patch,
 };
+/// Only a test builds a snapshot by hand.
+#[cfg(test)]
+pub use read::Upstream;
 pub use refs::{RefKind, Reference, list_references, sanitize_branch_name};
 pub use write::{
     CommitOptions, commit, commit_in_editor, discard, fetch, ignore, publish, pull, push, stage,
@@ -37,9 +45,14 @@ pub use write::{
 pub enum GitError {
     GitNotFound,
     NotARepository,
+    /// Git exited with a failure. Both outputs are kept, as VS Code's
+    /// `GitError` keeps them: the message shown to the user is picked from
+    /// them, and 「显示命令输出」 shows the error output.
     CommandFailed {
         command: String,
+        stdout: String,
         stderr: String,
+        code: Option<FailureCode>,
     },
     Io(io::Error),
     /// Git produced a patch the diff parser does not understand.
@@ -50,10 +63,53 @@ pub enum GitError {
     DirtyWorkTree,
     /// `branch -d` refused a branch whose commits are not merged anywhere.
     BranchNotFullyMerged,
-    /// A merge, rebase or stash pop stopped with unmerged paths.
+    /// A merge, rebase or pull stopped with unmerged paths.
     Conflict,
+    /// Popping a stash stopped with unmerged paths.
+    StashConflict,
     /// The commit editor was closed with no message.
     EmptyCommitMessage,
+}
+
+/// What a failed command's output says went wrong, for the failures VS Code
+/// words itself (its `GitErrorCode`, read from stderr by `getGitErrorCode`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FailureCode {
+    /// The remote refused the credentials git had.
+    AuthenticationFailed,
+    /// Matched case-sensitively, as VS Code does: git 2.50 says `a branch
+    /// named`, so its message no longer matches, there or here.
+    BranchAlreadyExists,
+    InvalidBranchName,
+    /// No `user.name` or `user.email` to commit with.
+    NoUserNameConfigured,
+    /// Git wanted to ask for credentials and Whit keeps it from asking;
+    /// VS Code answers through its askpass and never sees this.
+    PromptsDisabled,
+    /// Only a push or a publish is classified so, as only VS Code's `push` does.
+    PushRejected,
+}
+
+impl FailureCode {
+    fn of(stderr: &str) -> Option<Self> {
+        static BRANCH_EXISTS: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new("A branch named '.+' already exists").unwrap());
+        static INVALID_NAME: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new("'.+' is not a valid branch name").unwrap());
+        if stderr.to_lowercase().contains("authentication failed") {
+            Some(Self::AuthenticationFailed)
+        } else if BRANCH_EXISTS.is_match(stderr) {
+            Some(Self::BranchAlreadyExists)
+        } else if INVALID_NAME.is_match(stderr) {
+            Some(Self::InvalidBranchName)
+        } else if stderr.contains("Please tell me who you are") {
+            Some(Self::NoUserNameConfigured)
+        } else if stderr.contains("terminal prompts disabled") {
+            Some(Self::PromptsDisabled)
+        } else {
+            None
+        }
+    }
 }
 
 impl fmt::Display for GitError {
@@ -61,17 +117,17 @@ impl fmt::Display for GitError {
         match self {
             GitError::GitNotFound => write!(formatter, "找不到 git 命令，请先安装 git"),
             GitError::NotARepository => write!(formatter, "该文件夹不是 git 仓库"),
-            GitError::CommandFailed { command, stderr } => {
-                write!(formatter, "执行 {command} 失败：{}", stderr.trim())
+            GitError::CommandFailed { command, stdout, stderr, .. } => {
+                let output = if stderr.trim().is_empty() { stdout } else { stderr };
+                write!(formatter, "{command}: {}", output.trim())
             }
-            GitError::Io(error) => write!(formatter, "执行 git 时出错：{error}"),
+            GitError::Io(error) => write!(formatter, "{error}"),
             GitError::Parse(error) => write!(formatter, "解析 diff 失败：{error}"),
             GitError::NoRemote => write!(formatter, "仓库未配置任何要发布到的远程仓库。"),
             GitError::DirtyWorkTree => write!(formatter, "签出会覆盖本地更改。"),
             GitError::BranchNotFullyMerged => write!(formatter, "分支未被完全合并。"),
-            GitError::Conflict => {
-                write!(formatter, "存在合并冲突。请先解决这些问题，然后再提交更改。")
-            }
+            GitError::Conflict => write!(formatter, "merge conflicts"),
+            GitError::StashConflict => write!(formatter, "merge conflicts in the stash"),
             GitError::EmptyCommitMessage => write!(formatter, "由于提交消息为空，已取消提交操作。"),
         }
     }
@@ -80,18 +136,24 @@ impl fmt::Display for GitError {
 impl std::error::Error for GitError {}
 
 impl GitError {
-    /// Whether git stopped because it needed credentials it could not ask for.
-    pub fn needs_authentication(&self) -> bool {
-        const SIGNS: &[&str] = &[
-            "terminal prompts disabled",
-            "could not read Username",
-            "could not read Password",
-            "Authentication failed",
-            "Permission denied (publickey",
-            "Host key verification failed",
-        ];
-        matches!(self, GitError::CommandFailed { stderr, .. }
-            if SIGNS.iter().any(|sign| stderr.contains(sign)))
+    pub fn code(&self) -> Option<FailureCode> {
+        match self {
+            GitError::CommandFailed { code, .. } => *code,
+            _ => None,
+        }
+    }
+
+    /// A push's failure, classified as VS Code's `push` classifies it.
+    fn pushing(self) -> Self {
+        static REJECTED: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"(?m)^error: failed to push some refs to\b").unwrap());
+        match self {
+            GitError::CommandFailed { command, stdout, stderr, code } => {
+                let code = if REJECTED.is_match(&stderr) { Some(FailureCode::PushRejected) } else { code };
+                GitError::CommandFailed { command, stdout, stderr, code }
+            }
+            error => error,
+        }
     }
 }
 
@@ -153,24 +215,33 @@ fn git_command(directory: &Path) -> Command {
 }
 
 fn run(command: &mut Command, success_codes: &[i32]) -> Result<Vec<u8>, GitError> {
+    let started = Instant::now();
     let output = output(command)?;
-    finish(command, output, success_codes)
+    finish(command, output, success_codes, started)
 }
 
-/// Turns a finished command into its standard output or a classified error.
-fn finish(command: &Command, output: Output, success_codes: &[i32]) -> Result<Vec<u8>, GitError> {
+/// Turns a finished command into its standard output or a classified error,
+/// and records it in the window's log. Every command ends here.
+fn finish(
+    command: &Command,
+    output: Output,
+    success_codes: &[i32],
+    started: Instant,
+) -> Result<Vec<u8>, GitError> {
+    log::record(described(command), started, &output.stderr);
     match output.status.code() {
         Some(code) if success_codes.contains(&code) => Ok(output.stdout),
         _ => {
-            let stderr = String::from_utf8_lossy(&output.stderr);
+            let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
             if stderr.contains("not a git repository") {
-                Err(GitError::NotARepository)
-            } else if stderr.trim().is_empty() {
-                // Some refusals, such as "nothing to commit", go to stdout.
-                Err(command_failed(command, &output.stdout))
-            } else {
-                Err(command_failed(command, &output.stderr))
+                return Err(GitError::NotARepository);
             }
+            Err(GitError::CommandFailed {
+                command: described(command),
+                stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+                code: FailureCode::of(&stderr),
+                stderr,
+            })
         }
     }
 }
@@ -186,16 +257,14 @@ fn spawn_failed(error: io::Error) -> GitError {
     }
 }
 
-fn command_failed(command: &Command, stderr: &[u8]) -> GitError {
+/// `git` and its arguments, as VS Code's log and command output show them.
+fn described(command: &Command) -> String {
     let arguments = command
         .get_args()
         .map(|argument| argument.to_string_lossy())
         .collect::<Vec<_>>()
         .join(" ");
-    GitError::CommandFailed {
-        command: format!("git {arguments}"),
-        stderr: String::from_utf8_lossy(stderr).into_owned(),
-    }
+    format!("git {arguments}")
 }
 
 /// Temporary repositories for tests of this module and of the view.
@@ -356,12 +425,49 @@ mod tests {
         )
         .unwrap_err();
         match error {
-            GitError::CommandFailed { command, stderr } => {
+            GitError::CommandFailed { command, stderr, .. } => {
                 assert!(command.contains("rev-parse"), "{command}");
                 assert!(!stderr.trim().is_empty());
             }
             other => panic!("unexpected error: {other:?}"),
         }
+    }
+
+    #[test]
+    fn failures_are_classified_by_their_stderr() {
+        use FailureCode::*;
+        let cases = [
+            ("fatal: Authentication failed for 'https://example.com/a.git/'", Some(AuthenticationFailed)),
+            ("remote: authentication failed", Some(AuthenticationFailed)),
+            ("fatal: A branch named 'dev' already exists.", Some(BranchAlreadyExists)),
+            // Git 2.50's wording, which VS Code's case-sensitive match misses.
+            ("fatal: a branch named 'dev' already exists", None),
+            ("fatal: 'a..b' is not a valid branch name", Some(InvalidBranchName)),
+            ("Author identity unknown\n\n*** Please tell me who you are.", Some(NoUserNameConfigured)),
+            (
+                "fatal: could not read Username for 'https://example.com': terminal prompts disabled",
+                Some(PromptsDisabled),
+            ),
+            ("error: failed to push some refs to 'origin'", None),
+            ("fatal: refusing to merge unrelated histories", None),
+        ];
+        for (stderr, code) in cases {
+            assert_eq!(FailureCode::of(stderr), code, "{stderr}");
+        }
+    }
+
+    #[test]
+    fn commands_in_a_scope_are_logged_with_their_errors() {
+        let repository = new_repository();
+        let log = log::GitLog::default();
+        let failed = log.scope(|| {
+            run(git_command(repository.path()).args(["rev-parse", "--verify", "missing"]), &[0])
+        });
+        assert!(failed.is_err());
+        let entries = log.since(0).entries;
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].command.ends_with("rev-parse --verify missing"), "{}", entries[0].command);
+        assert!(entries[0].stderr.contains("fatal"), "{}", entries[0].stderr);
     }
 
     #[test]

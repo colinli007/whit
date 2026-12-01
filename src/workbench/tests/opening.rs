@@ -141,7 +141,7 @@ async fn an_open_file_keeps_its_title(cx: &mut TestAppContext) {
     let view = harness.view.clone();
     let opened = key.clone();
     harness.update(cx, |window, cx| {
-        view.update(cx, |view, cx| view.open_tab(opened, false, window, cx))
+        view.update(cx, |view, cx| view.open_tab(opened, OpenAs::Open, window, cx))
     });
     assert_eq!(harness.label(tab_id(&key), cx).as_deref(), Some("untracked.txt"));
     harness.click(file_row_id(Changes, "untracked.txt"), cx);
@@ -202,7 +202,7 @@ async fn a_stored_version_follows_the_repository(cx: &mut TestAppContext) {
 
     write(path, "added.txt", "two\n");
     git(path, &["add", "added.txt"]);
-    harness.press("cmd-r", cx);
+    harness.refresh(cx);
     let view = harness.view.clone();
     let shown = key.clone();
     cx.wait_for(harness.handle, TIMEOUT, move |_, cx| {

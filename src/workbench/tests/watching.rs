@@ -36,7 +36,7 @@ impl Harness {
         let view = self.view.clone();
         let key = self.file_tab(path);
         self.update(cx, |window, cx| {
-            view.update(cx, |view, cx| view.open_tab(key, false, window, cx))
+            view.update(cx, |view, cx| view.open_tab(key, OpenAs::Open, window, cx))
         });
         cx.run_until_parked();
     }

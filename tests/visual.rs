@@ -52,6 +52,14 @@ fn main() {
         ("commit_message_in_the_editor", commit_message_in_the_editor),
         ("diff_title_bar", diff_title_bar),
         ("diff_inline_when_narrow", diff_inline_when_narrow),
+        ("editor_tabs", editor_tabs),
+        ("side_bar_hidden", side_bar_hidden),
+        ("welcome_recent_hover", welcome_recent_hover),
+        ("explorer_compact_folders", explorer_compact_folders),
+        ("explorer_indent_guides", explorer_indent_guides),
+        ("explorer_menu_and_compare", explorer_menu_and_compare),
+        ("status_bar", status_bar),
+        ("quick_pick_hover", quick_pick_hover),
     ];
     for (name, scenario) in scenarios {
         println!("visual: {name}");
@@ -112,6 +120,7 @@ impl Visual {
                 SettingsStore::watch(cx);
                 cx.set_global(RecentFolders::load_from(Some(recent_file)));
                 cx.set_global(whit::ScmState::load_from(Some(scm_file)));
+                cx.set_global(whit::SessionStore::load_from(Some(recent.path().to_path_buf())));
                 gpui_kit::open_window(
                     WindowOptions {
                         window_bounds: Some(WindowBounds::Windowed(Bounds {
@@ -405,7 +414,7 @@ fn checkout_over_local_changes() {
     visual.shot("03-checkout-prompt");
 
     visual.click("prompt-迁移更改");
-    assert_eq!(visual.label("status-branch").as_deref(), Some("dev*"));
+    assert_eq!(visual.label("status-branch-label").as_deref(), Some("dev*"));
     assert_eq!(
         std::fs::read_to_string(path.join("a.txt")).unwrap(),
         "one\n2\nthree\n"
@@ -509,7 +518,8 @@ fn in_step_with_upstream() {
         &["push", "--quiet", "--set-upstream", "origin", "main"],
     );
     let mut visual = Visual::open(path);
-    assert_eq!(visual.label("status-sync").as_deref(), Some("0↓ 0↑"));
+    // The icon alone: no counts beside it.
+    assert!(visual.has("status-sync") && !visual.has("status-sync-label"));
     visual.shot("09-in-step");
 }
 
@@ -576,7 +586,7 @@ fn popups() {
 
     // At the window's right edge the tooltip is pushed in, and its arrow
     // stays on the button.
-    visual.hover("diff-more");
+    visual.hover("editor-more");
     visual.wait(Duration::from_millis(1500));
     visual.shot("14b-tooltip-at-edge");
 
@@ -715,7 +725,10 @@ fn explorer_tree() {
     // Opening the change shows its file in the explorer.
     visual.click("scm-file-changes-src/git/read.rs");
     visual.click("activity-explorer");
-    assert!(visual.has("explorer-src/git/read.rs"), "the opened change is revealed");
+    // Each folder above it is read in turn, on the real file system.
+    visual.wait_until("the opened change is revealed", |visual| {
+        visual.has("explorer-src/git/read.rs")
+    });
     visual.hover("explorer-src/git/new.rs");
     visual.shot("22-explorer");
 }
@@ -1268,4 +1281,354 @@ fn diff_inline_when_narrow() {
     visual.drag(point(px(48. + 600.), px(400.)), point(px(48. + 300.), px(400.)));
     assert!(visual.side_by_side(), "wide again: side by side");
     visual.shot("56-diff-wide-again");
+}
+
+/// The tab bar's own interactions (`file-editor`「固定标签」「标签右键菜单」
+/// 「拖动标签」「最近使用的标签列表」, `file-watching`「解决保存冲突标签」),
+/// and the window's title on the real platform.
+fn editor_tabs() {
+    let repository = tempfile::tempdir().expect("temporary directory");
+    let path = repository.path();
+    git(path, &["init", "--quiet", "--initial-branch=main"]);
+    git(path, &["config", "user.name", "Test"]);
+    git(path, &["config", "user.email", "test@example.com"]);
+    git(path, &["config", "commit.gpgsign", "false"]);
+    for name in ["a.rs", "b.rs", "c.rs"] {
+        std::fs::write(path.join(name), "fn main() {\n    let x = 1;\n}\n").unwrap();
+    }
+    git(path, &["add", "--all"]);
+    git(path, &["commit", "--quiet", "--message", "first"]);
+
+    let mut visual = Visual::open(path);
+    visual.wait(Duration::from_millis(300));
+    visual.click("activity-explorer");
+    for name in ["a.rs", "b.rs", "c.rs"] {
+        let row = format!("explorer-{name}");
+        visual.window(|window, cx| {
+            window.render_frame(cx);
+            window.double_click(SharedString::from(row), cx);
+        });
+        visual.settle();
+    }
+    let folder = path.canonicalize().unwrap();
+    let folder = folder.file_name().unwrap().to_string_lossy().into_owned();
+    let title = visual.window(|window, _| window.window_title());
+    assert_eq!(title, format!("c.rs — {folder}"), "the title names the tab and the folder");
+
+    // c.rs pinned: first, its pin in place of the close button, and the
+    // last pinned border before a.rs.
+    visual.press("cmd-k");
+    visual.press("shift-enter");
+    let c_tab = file_tab(path, "c.rs");
+    assert!(visual.has(format!("{c_tab}-unpin")));
+    visual.shot("57-pinned-tab");
+
+    // b.rs's menu, opened over it; the active tab stays c.rs.
+    let b_tab = file_tab(path, "b.rs");
+    visual.window(|window, cx| {
+        window.render_frame(cx);
+        window.right_click(SharedString::from(b_tab.clone()), cx);
+    });
+    visual.wait(Duration::from_millis(300));
+    visual.shot("58-tab-menu");
+    visual.press("escape");
+
+    // a.rs dragged over b.rs's right half, not let go yet.
+    let bounds = |visual: &mut Visual, id: &str| {
+        let id = SharedString::from(id.to_owned());
+        visual.window(|window, cx| {
+            window.render_frame(cx);
+            window.find(id).bounds()
+        })
+    };
+    let a_tab = file_tab(path, "a.rs");
+    let from = bounds(&mut visual, &a_tab).center();
+    let over = bounds(&mut visual, &b_tab);
+    let to = point(over.left() + over.size.width * 0.75, over.center().y);
+    visual.window(|window, cx| window.render_frame(cx));
+    visual.cx.simulate_mouse_move(visual.handle, from, None, Modifiers::default());
+    visual.cx.simulate_mouse_down(visual.handle, from, MouseButton::Left, Modifiers::default());
+    for step in 1..=8 {
+        let fraction = step as f32 / 8.;
+        let position = point(from.x + (to.x - from.x) * fraction, from.y);
+        visual.cx.simulate_mouse_move(visual.handle, position, Some(MouseButton::Left), Modifiers::default());
+        visual.window(|window, cx| window.render_frame(cx));
+    }
+    assert!(visual.has(format!("{b_tab}-drop-right")), "the line shows right of b.rs");
+    visual.shot("59-drag-line");
+    visual.cx.simulate_mouse_up(visual.handle, to, MouseButton::Left, Modifiers::default());
+    visual.settle();
+
+    // ⌃Tab: the tabs by recent use, the one before highlighted.
+    visual.press("ctrl-tab");
+    visual.wait(Duration::from_millis(100));
+    visual.shot("60-recent-tabs");
+    visual.press("escape");
+
+    // Edited here and on disk: the save offers to compare, which opens the
+    // comparison with its two buttons.
+    let c_file = path.join("c.rs");
+    visual.window(|window, cx| {
+        window.render_frame(cx);
+        window.click(SharedString::from(c_tab.clone()), cx);
+    });
+    visual.settle();
+    visual.type_text("// mine\n");
+    std::fs::write(&c_file, "fn main() {\n    let x = 2;\n}\n").unwrap();
+    visual.wait(Duration::from_millis(400));
+    visual.press("cmd-s");
+    visual.wait(Duration::from_millis(400));
+    assert!(visual.has("save-compare"), "the conflict offers to compare");
+    visual.shot("61-save-conflict");
+    visual.click("save-compare");
+    visual.wait(Duration::from_millis(400));
+    assert!(visual.has("accept-local-changes"));
+    visual.shot("62-save-conflict-tab");
+}
+
+/// ⌘B: the side bar gone, the editor right against the activity bar, no
+/// view marked in it (`workbench-layout`「隐藏侧栏」).
+fn side_bar_hidden() {
+    let repository = repository();
+    let path = repository.path();
+    let mut visual = Visual::open(path);
+    visual.wait(Duration::from_millis(300));
+    visual.click("activity-explorer");
+    visual.window(|window, cx| {
+        window.render_frame(cx);
+        window.double_click("explorer-a.txt", cx);
+    });
+    visual.settle();
+    let tab = file_tab(path, "a.txt");
+    assert!(visual.has(tab.clone()));
+    visual.press("cmd-b");
+    visual.settle();
+    assert!(!visual.has("side-bar"), "hidden");
+    let left = visual.window(|window, cx| {
+        window.render_frame(cx);
+        window.find(SharedString::from(tab.clone())).bounds().origin.x
+    });
+    assert_eq!(left, px(48.), "the first tab starts at the activity bar's edge");
+    visual.shot("63-side-bar-hidden");
+    visual.press("cmd-b");
+    visual.settle();
+    assert!(visual.has("side-bar"), "shown again");
+}
+
+/// The welcome page's recent folders with the pointer on one: its remove
+/// button at the row's end, then the whole path as the name's tooltip
+/// (`open-repository`「从欢迎页移除」「完整路径提示」).
+fn welcome_recent_hover() {
+    let mut visual = Visual::welcome();
+    let home = dirs::home_dir().expect("a home folder");
+    visual.window(|_, cx| {
+        cx.update_global::<RecentFolders, _>(|recent, _| {
+            recent.record(&home.join("code/old-app"));
+            recent.record(&home.join("Desktop/xwm/zed-lite"));
+        })
+    });
+    visual.settle();
+    visual.window(|window, cx| {
+        window.render_frame(cx);
+        window.hover(("recent-folder", 0usize), cx);
+    });
+    visual.settle();
+    visual.shot("64-welcome-recent-hover");
+    visual.wait(Duration::from_millis(1500));
+    visual.shot("65-welcome-recent-tooltip");
+}
+
+/// A repository for the explorer's scenarios: `src/main/java` a chain of
+/// single folders, `docs` with folders inside folders.
+fn explorer_repository() -> TempDir {
+    let repository = tempfile::tempdir().expect("temporary directory");
+    let path = repository.path();
+    git(path, &["init", "--quiet", "--initial-branch=main"]);
+    git(path, &["config", "user.name", "Test"]);
+    git(path, &["config", "user.email", "test@example.com"]);
+    git(path, &["config", "commit.gpgsign", "false"]);
+    let write = |name: &str, text: &str| {
+        let file = path.join(name);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, text).unwrap();
+    };
+    write("Cargo.toml", "[package]\n");
+    write("README.md", "readme\n");
+    write("src/main/java/App.java", "class App {}\n");
+    write("src/main/java/Util.java", "class Util {}\n");
+    write("docs/guide/intro.md", "intro\n");
+    write("docs/guide/setup/install.md", "install\n");
+    write("docs/guide/setup/update.md", "update\n");
+    write("docs/api.md", "api\n");
+    git(path, &["add", "--all"]);
+    git(path, &["commit", "--quiet", "--message", "first"]);
+    write("src/main/java/App.java", "class App { }\n");
+    repository
+}
+
+/// `explorer`「紧凑文件夹」「紧凑行中的当前段」: `src/main/java` as one row,
+/// its folder in the modified color with a dot, `main` underlined as the
+/// segment pressed, the `/` between segments fainter.
+fn explorer_compact_folders() {
+    let repository = explorer_repository();
+    let path = repository.path();
+    let mut visual = Visual::open(path);
+    visual.click("activity-explorer");
+    visual.click("explorer-src");
+    visual.wait_until("the chain is read", |visual| visual.has("explorer-src/main/java/App.java"));
+    // A press on `main` makes it the active segment; clicking twice leaves
+    // the row open.
+    visual.click("explorer-segment-src/main");
+    visual.click("explorer-segment-src/main");
+    visual.settle();
+    assert!(visual.has("explorer-src/main/java/App.java"));
+    visual.shot("66-explorer-compact-folders");
+}
+
+/// `explorer`「缩进参考线」: `docs/guide/setup/install.md` selected and the
+/// pointer away from the tree, only `setup`'s level shows its guide; over
+/// the tree, the others show fainter.
+fn explorer_indent_guides() {
+    let repository = explorer_repository();
+    let mut visual = Visual::open(repository.path());
+    visual.click("activity-explorer");
+    visual.click("explorer-docs");
+    visual.wait_until("docs is read", |visual| visual.has("explorer-docs/guide"));
+    visual.click("explorer-docs/guide");
+    visual.wait_until("guide is read", |visual| visual.has("explorer-docs/guide/setup"));
+    visual.click("explorer-docs/guide/setup");
+    visual.wait_until("setup is read", |visual| visual.has("explorer-docs/guide/setup/install.md"));
+    visual.click("explorer-docs/guide/setup/install.md");
+    visual.hover("activity-scm");
+    visual.shot("67-explorer-active-guides");
+    visual.hover("explorer-README.md");
+    visual.shot("68-explorer-hover-guides");
+}
+
+impl Visual {
+    fn right_click(&mut self, id: &'static str) {
+        self.window(|window, cx| {
+            window.render_frame(cx);
+            window.click_with_options(
+                id,
+                gpui_kit::test::ClickOptions::new().with_button(MouseButton::Right),
+                cx,
+            );
+        });
+        self.settle();
+    }
+
+    /// Clicks the open menu's item labelled `label`.
+    fn choose_from_menu(&mut self, label: &str) {
+        self.window(|window, cx| {
+            window.render_frame(cx);
+            let item = window.within("popup-menu").find_by_label(label);
+            let id = item.path().last().cloned().expect("the item's id");
+            window.click(id, cx);
+        });
+        self.settle();
+    }
+}
+
+/// `explorer`「资源管理器的右键菜单」「比较文件」: a file's menu once a file is
+/// picked for comparing, then the comparison tab it opens.
+fn explorer_menu_and_compare() {
+    let repository = explorer_repository();
+    let mut visual = Visual::open(repository.path());
+    visual.click("activity-explorer");
+    visual.click("explorer-docs");
+    visual.wait_until("docs is read", |visual| visual.has("explorer-docs/api.md"));
+    visual.click("explorer-docs/guide");
+    visual.wait_until("guide is read", |visual| visual.has("explorer-docs/guide/intro.md"));
+    visual.right_click("explorer-docs/guide/intro.md");
+    visual.choose_from_menu("选择以进行比较");
+    visual.right_click("explorer-docs/api.md");
+    visual.shot("69-explorer-menu");
+    visual.choose_from_menu("与已选项目进行比较");
+    visual.wait_until("the comparison is read", |visual| visual.drawn_code_pixels() > 0);
+    visual.shot("70-compare-tab");
+}
+
+
+/// The status bar's branch and sync items through the states VS Code marks:
+/// changes and staged changes, a merge in conflict, a detached HEAD on a tag,
+/// a branch without an upstream, and the tooltip of the branch item.
+fn status_bar() {
+    let repository = repository();
+    let path = repository.path();
+    let remote = tempfile::tempdir().expect("temporary directory");
+    git(remote.path(), &["init", "--quiet", "--bare"]);
+    git(path, &["remote", "add", "origin", remote.path().to_str().unwrap()]);
+    git(path, &["push", "--quiet", "--set-upstream", "origin", "main"]);
+    std::fs::write(path.join("staged.txt"), "staged\n").unwrap();
+    git(path, &["add", "staged.txt"]);
+    let mut visual = Visual::open(path);
+    let shown = |visual: &mut Visual, text: &str| {
+        let text = text.to_owned();
+        visual.wait_until(&text.clone(), move |visual| {
+            visual.label("status-branch-label").as_deref() == Some(text.as_str())
+        });
+    };
+    shown(&mut visual, "main*+");
+    visual.shot("71-status-bar-changes");
+
+    // Merging `dev`, which changed the same line.
+    git(path, &["checkout", "--quiet", "--", "a.txt"]);
+    git(path, &["commit", "--quiet", "-m", "staged"]);
+    std::fs::write(path.join("a.txt"), "1\n2\nmain\n").unwrap();
+    git(path, &["commit", "--quiet", "-am", "main"]);
+    git(path, &["checkout", "--quiet", "dev"]);
+    std::fs::write(path.join("a.txt"), "1\n2\ndev\n").unwrap();
+    git(path, &["commit", "--quiet", "-am", "dev"]);
+    git(path, &["checkout", "--quiet", "main"]);
+    let merged = std::process::Command::new("git")
+        .current_dir(path)
+        .args(["merge", "dev"])
+        .output()
+        .expect("git should run");
+    assert!(!merged.status.success(), "the merge stops in conflict");
+    shown(&mut visual, "main!");
+    visual.shot("72-status-bar-conflict");
+
+    git(path, &["merge", "--abort"]);
+    git(path, &["tag", "v1.0", "dev"]);
+    git(path, &["checkout", "--quiet", "v1.0"]);
+    shown(&mut visual, "v1.0");
+    visual.shot("73-status-bar-tag");
+
+    git(path, &["checkout", "--quiet", "-b", "feature"]);
+    shown(&mut visual, "feature");
+    assert!(visual.has("status-sync") && !visual.has("status-sync-label"));
+    visual.shot("74-status-bar-publish");
+
+    visual.hover("status-branch");
+    visual.wait(Duration::from_millis(800));
+    visual.shot("75-status-bar-tooltip");
+}
+
+/// The checkout picker with the highlight on its first row and the pointer
+/// on the third: the first keeps `quickInputList.focusBackground`, the third
+/// shows `list.hoverBackground`, as in VS Code.
+fn quick_pick_hover() {
+    use gpui_kit::component::IndexPath;
+
+    let repository = repository();
+    let mut visual = Visual::open(repository.path());
+    visual.click("status-branch");
+    assert!(visual.has("command"), "the checkout picker opens");
+    let third = IndexPath::new(2);
+    visual.window(|window, cx| {
+        window.render_frame(cx);
+        window.hover(third, cx);
+    });
+    visual.settle();
+    let selected = |visual: &mut Visual, row: IndexPath| {
+        visual.window(|window, cx| {
+            window.render_frame(cx);
+            window.find(row).selected()
+        })
+    };
+    assert_eq!(selected(&mut visual, IndexPath::new(0)), Some(true));
+    assert_ne!(selected(&mut visual, third), Some(true));
+    visual.shot("76-quick-pick-hover");
 }

@@ -111,7 +111,10 @@ pub fn stash_all(root: &Path) -> Result<(), GitError> {
 
 /// Applies and drops the latest stash.
 pub fn stash_pop(root: &Path) -> Result<(), GitError> {
-    stopping_on_conflict(root, write_command(root).args(["stash", "pop"]))
+    match stopping_on_conflict(root, write_command(root).args(["stash", "pop"])) {
+        Err(GitError::Conflict) => Err(GitError::StashConflict),
+        result => result,
+    }
 }
 
 /// Throws away every change: the index and working tree return to HEAD and
@@ -123,7 +126,10 @@ pub fn discard_everything(root: &Path) -> Result<(), GitError> {
 
 /// Runs a command that may stop for conflicts; a failure that left unmerged
 /// paths is a conflict, whatever words git used.
-fn stopping_on_conflict(root: &Path, command: &mut std::process::Command) -> Result<(), GitError> {
+pub(super) fn stopping_on_conflict(
+    root: &Path,
+    command: &mut std::process::Command,
+) -> Result<(), GitError> {
     match run(command, &[0]) {
         Err(error) if has_unmerged_paths(root)? => {
             log::info!("stopped for conflicts: {error}");
@@ -245,7 +251,7 @@ mod tests {
 
         // Migrating the change to `dev` conflicts with its own `a.txt`.
         checkout(path, "dev").unwrap();
-        assert!(matches!(stash_pop(path), Err(GitError::Conflict)));
+        assert!(matches!(stash_pop(path), Err(GitError::StashConflict)));
         assert!(path.join("new.txt").exists());
 
         discard_everything(path).unwrap();

@@ -49,9 +49,7 @@ impl Harness {
     /// The files of the diff, as git names them, with their status.
     fn diff_files(&self, cx: &mut TestAppContext) -> Vec<(String, DiffFileStatus)> {
         self.view.read_with(cx, |view, cx| {
-            view.repository
-                .as_ref()
-                .expect("repository")
+            view.editors
                 .diff
                 .read(cx)
                 .files()
@@ -237,13 +235,13 @@ async fn a_refresh_leaves_the_commit_tab_as_it_was(cx: &mut TestAppContext) {
     harness.open_commit(&second, None, cx);
     let diff = harness
         .view
-        .read_with(cx, |view, _| view.repository.as_ref().unwrap().diff.clone());
+        .read_with(cx, |view, _| view.editors.diff.clone());
     harness.update(cx, |_, cx| {
         diff.update(cx, |diff, cx| diff.set_file_collapsed("a.txt", true, cx))
     });
 
     write(repository.path(), "a.txt", "edited elsewhere\n");
-    harness.press("cmd-r", cx);
+    harness.refresh(cx);
     harness.wait_for(&[(Changes, "a.txt")], cx).await;
     assert_eq!(harness.active_tab(cx), Some(commit_tab(&second)));
     assert!(diff.read_with(cx, |diff, _| diff.is_file_collapsed("a.txt")));

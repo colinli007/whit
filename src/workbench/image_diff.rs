@@ -133,7 +133,9 @@ impl Workbench {
             .map(|source| source.as_ref().map(|_| None));
         let root = repository.root.clone();
         let svg_renderer = cx.svg_renderer();
-        let read = cx.background_spawn(async move { read(root, sources, format, svg_renderer) });
+        let read = super::spawn_git(cx.background_executor(), &self.git_log, move || {
+            read(root, sources, format, svg_renderer)
+        });
         let read_for = patch.clone();
         let load = cx.spawn(async move |this, cx| {
             let [original, modified] = read.await;

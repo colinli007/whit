@@ -9,7 +9,9 @@
 use std::{
     fs, io,
     ops::Range,
-    path::Path,
+    os::unix::fs::PermissionsExt as _,
+    path::{Path, PathBuf},
+    process::Command,
     sync::Arc,
     time::{Duration, SystemTime},
 };
@@ -51,17 +53,40 @@ pub(crate) struct Stamp {
     len: u64,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+/// How a save writes, as VS Code's text file save options.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SaveOptions {
+    /// Over a file changed on disk since it was read (`ignoreModifiedSince`).
+    pub overwrite: bool,
+    /// Making a read-only file writable first (`writeUnlock`).
+    pub unlock: bool,
+    /// With an administrator's rights, which macOS asks for
+    /// (`writeElevated`).
+    pub elevated: bool,
+}
+
+/// Why a save failed, as VS Code's `textFileSaveErrorHandler` tells the
+/// cases apart.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum SaveError {
     /// The file changed on disk after it was last read or saved.
     Conflict,
-    Io(String),
+    /// The file has no write permission for its owner
+    /// (`FILE_WRITE_LOCKED`); `unlocked` once making it writable was tried.
+    WriteLocked { unlocked: bool },
+    /// The system refused the write (`FILE_PERMISSION_DENIED`).
+    PermissionDenied,
+    /// Anything else, with the system's reason.
+    Other(String),
 }
 
 pub(crate) enum FileBufferEvent {
     /// The text went from saved to having unsaved edits; VS Code pins a
     /// preview tab at that moment.
     Dirtied,
+    /// The text was written to the file or reverted to it, VS Code's
+    /// `onDidSave` and `onDidRevert`: a notice about a failed save is done.
+    Synced,
 }
 
 pub(crate) struct FileBuffer {
@@ -218,12 +243,29 @@ impl FileBuffer {
 
     /// Reads the whole file into the editor.
     fn load(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.read(false, window, cx);
+    }
+
+    /// Drops the unsaved edits and reads the file again, VS Code's 「还原」.
+    pub(crate) fn revert(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.read(true, window, cx);
+    }
+
+    /// Reads the whole file into the editor; `reverted` tells it was asked
+    /// to drop the edits.
+    fn read(&mut self, reverted: bool, window: &mut Window, cx: &mut Context<Self>) {
         let abs_path = self.abs_path.clone();
         let image = self.image.map(|format| (format, cx.svg_renderer()));
         let read = cx.background_spawn(async move { read_file(&abs_path, image) });
         self.load_task = cx.spawn_in(window, async move |this, cx| {
             let read = read.await;
-            let applied = this.update_in(cx, |this, window, cx| this.show(read, window, cx));
+            let applied = this.update_in(cx, |this, window, cx| {
+                let read_in = read.is_ok();
+                this.show(read, window, cx);
+                if reverted && read_in {
+                    cx.emit(FileBufferEvent::Synced);
+                }
+            });
             if let Err(error) = applied {
                 log::warn!("buffer released before its file was read: {error:#}");
             }
@@ -271,29 +313,25 @@ impl FileBuffer {
         }
     }
 
+    /// The text as the file's bytes, while it is text.
+    fn bytes(&self, cx: &App) -> Option<(u64, Vec<u8>)> {
+        let Content::Text(format) = self.content else {
+            return None;
+        };
+        let editor = self.editor.read(cx);
+        Some((editor.version(), encode(&editor.value(), format)))
+    }
+
     /// Writes the text back over the file. Without `overwrite`, a file changed
     /// on disk since it was last read or saved is left alone and reported as
-    /// a conflict, as VS Code does.
-    pub(crate) fn save(&mut self, overwrite: bool, cx: &mut Context<Self>) -> Task<Result<(), SaveError>> {
-        let Content::Text(format) = self.content else {
+    /// a conflict, as VS Code does; without `unlock`, so is a read-only one.
+    pub(crate) fn save(&mut self, options: SaveOptions, cx: &mut Context<Self>) -> Task<Result<(), SaveError>> {
+        let Some((version, bytes)) = self.bytes(cx) else {
             return Task::ready(Ok(()));
         };
-        let (version, text) = {
-            let editor = self.editor.read(cx);
-            (editor.version(), editor.value())
-        };
-        let bytes = encode(&text, format);
         let abs_path = self.abs_path.clone();
         let synced = self.synced;
-        let write = cx.background_spawn(async move {
-            let on_disk = stamp(&abs_path).map_err(|error| SaveError::Io(error.to_string()))?;
-            // A deleted file is recreated, as VS Code does.
-            let changed = on_disk.is_some() && on_disk != synced;
-            if changed && !overwrite {
-                return Err(SaveError::Conflict);
-            }
-            write_file(&abs_path, &bytes).map_err(|error| SaveError::Io(error.to_string()))
-        });
+        let write = cx.background_spawn(async move { save_bytes(&abs_path, &bytes, synced, options) });
         cx.spawn(async move |this, cx| {
             let stamp = write.await?;
             this.update(cx, |this, cx| {
@@ -305,10 +343,20 @@ impl FileBuffer {
                     // returns to the saved text.
                     editor.update(cx, |editor, _| editor.break_undo_coalescing());
                 }
+                cx.emit(FileBufferEvent::Synced);
                 cx.notify();
             })
-            .map_err(|error| SaveError::Io(error.to_string()))
+            .map_err(|error| SaveError::Other(error.to_string()))
         })
+    }
+
+    /// 「另存为...」: the text written to `path`, which this buffer does not
+    /// follow; the window opens it in the file's place.
+    pub(crate) fn save_as(&self, path: PathBuf, cx: &mut Context<Self>) -> Task<io::Result<()>> {
+        let Some((_, bytes)) = self.bytes(cx) else {
+            return Task::ready(Ok(()));
+        };
+        cx.background_spawn(async move { write_file(&path, &bytes).map(|_| ()) })
     }
 
     /// Follows the file after something changed it on disk: a deleted file is
@@ -456,6 +504,67 @@ fn stamp(path: &Path) -> io::Result<Option<Stamp>> {
     }
 }
 
+/// Writes `bytes` over the file as `options` allow; the stamp it has after.
+fn save_bytes(path: &Path, bytes: &[u8], synced: Option<Stamp>, options: SaveOptions) -> Result<Stamp, SaveError> {
+    let other = |error: io::Error| SaveError::Other(error.to_string());
+    let on_disk = stamp(path).map_err(other)?;
+    // A deleted file is recreated, as VS Code does.
+    if on_disk.is_some() && on_disk != synced && !options.overwrite {
+        return Err(SaveError::Conflict);
+    }
+    if options.elevated {
+        return write_elevated(path, bytes, options.unlock);
+    }
+    // VS Code's file service refuses a file without the owner's write bit
+    // (`stat.locked`) unless asked to unlock it, which adds that bit.
+    if let Ok(metadata) = fs::metadata(path)
+        && metadata.permissions().mode() & 0o200 == 0
+    {
+        if !options.unlock {
+            return Err(SaveError::WriteLocked { unlocked: false });
+        }
+        let mut permissions = metadata.permissions();
+        permissions.set_mode(permissions.mode() | 0o200);
+        fs::set_permissions(path, permissions).map_err(|_| SaveError::WriteLocked { unlocked: true })?;
+    }
+    write_file(path, bytes).map_err(|error| match error.kind() {
+        io::ErrorKind::PermissionDenied if options.unlock => SaveError::WriteLocked { unlocked: true },
+        io::ErrorKind::PermissionDenied => SaveError::PermissionDenied,
+        _ => other(error),
+    })
+}
+
+/// Writes `bytes` over the file with an administrator's rights: they go to a
+/// file of our own, which a shell run with macOS's administrator prompt
+/// copies over the file, as VS Code's `sudo-prompt` does.
+fn write_elevated(path: &Path, bytes: &[u8], unlock: bool) -> Result<Stamp, SaveError> {
+    let other = |error: io::Error| SaveError::Other(error.to_string());
+    let mut source = tempfile::NamedTempFile::new().map_err(other)?;
+    io::Write::write_all(&mut source, bytes).map_err(other)?;
+    let output = Command::new("osascript")
+        .arg("-e")
+        .arg(elevated_script(source.path(), path, unlock))
+        .output()
+        .map_err(other)?;
+    if !output.status.success() {
+        let reason = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        return Err(SaveError::Other(reason));
+    }
+    stamp(path).map_err(other)?.ok_or_else(|| SaveError::Other(io::Error::from(io::ErrorKind::NotFound).to_string()))
+}
+
+/// The AppleScript that copies `source` over `target` as an administrator,
+/// making it writable first when `unlock`. `cat` into the file keeps its
+/// inode, owner and links, as a normal save does.
+pub(crate) fn elevated_script(source: &Path, target: &Path, unlock: bool) -> String {
+    let quote = |path: &Path| format!("'{}'", path.to_string_lossy().replace('\'', "'\\''"));
+    let (source, target) = (quote(source), quote(target));
+    let unlock = if unlock { format!("chmod u+w {target} && ") } else { String::new() };
+    let shell = format!("{unlock}cat {source} > {target}");
+    let shell = shell.replace('\\', "\\\\").replace('"', "\\\"");
+    format!("do shell script \"{shell}\" with administrator privileges")
+}
+
 /// Writes over the file in place, as Zed's `RealFs::save` and VS Code do:
 /// truncating keeps its inode and permissions, and writing through a symbolic
 /// link keeps the link. A missing file is created along with its folders.
@@ -467,7 +576,6 @@ fn write_file(path: &Path, bytes: &[u8]) -> io::Result<Stamp> {
     stamp(path)?.ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))
 }
 
-/// Text when the bytes are UTF-8 without a NUL near the start, as the editor
 /// The byte offset of `position` in `text`: the line clamped to the last,
 /// the offset to the line's end.
 fn text_offset(text: &str, position: DiffTextPosition) -> usize {
@@ -483,6 +591,7 @@ fn text_offset(text: &str, position: DiffTextPosition) -> usize {
     (start + position.offset).min(line_end)
 }
 
+/// Text when the bytes are UTF-8 without a NUL near the start, as the editor
 /// holds it: `\n` line breaks and no byte order mark.
 pub(crate) fn decode(bytes: Vec<u8>) -> Decoded {
     if bytes[..bytes.len().min(BINARY_SNIFF_LEN)].contains(&0) {
@@ -593,6 +702,20 @@ mod tests {
     fn the_language_follows_the_diff() {
         assert_eq!(detected_language("src/main.rs").as_ref(), "rust");
         assert_eq!(detected_language("web/app.tsx").as_ref(), "tsx");
+    }
+
+    #[test]
+    fn the_elevated_script_quotes_its_paths() {
+        let script = elevated_script(Path::new("/tmp/x"), Path::new("/a b/it's \"q\".txt"), false);
+        assert_eq!(
+            script,
+            r#"do shell script "cat '/tmp/x' > '/a b/it'\\''s \"q\".txt'" with administrator privileges"#
+        );
+        let script = elevated_script(Path::new("/tmp/x"), Path::new("/etc/hosts"), true);
+        assert_eq!(
+            script,
+            r#"do shell script "chmod u+w '/etc/hosts' && cat '/tmp/x' > '/etc/hosts'" with administrator privileges"#
+        );
     }
 
     #[test]

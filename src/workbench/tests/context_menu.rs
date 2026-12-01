@@ -5,10 +5,10 @@ use editor_group::Rev;
 use gpui_kit::test::ClickOptions;
 
 /// Where an open context menu draws its items.
-const MENU: &str = "popup-menu";
+pub(super) const MENU: &str = "popup-menu";
 
 impl Harness {
-    fn right_click(&self, id: SharedString, cx: &mut TestAppContext) {
+    pub(super) fn right_click(&self, id: SharedString, cx: &mut TestAppContext) {
         self.update(cx, |window, cx| {
             window.render_frame(cx);
             window.click_with_options(id, ClickOptions::new().with_button(MouseButton::Right), cx);
@@ -18,7 +18,7 @@ impl Harness {
 
     /// The open menu's items, top to bottom, with a `-` for each separator
     /// between them.
-    fn menu_items(&self, labels: &[&str], cx: &mut TestAppContext) -> Vec<String> {
+    pub(super) fn menu_items(&self, labels: &[&str], cx: &mut TestAppContext) -> Vec<String> {
         let mut tops: Vec<(Pixels, String)> = self.update(cx, |window, cx| {
             window.render_frame(cx);
             let menu = window.within(MENU);
@@ -42,7 +42,7 @@ impl Harness {
         items
     }
 
-    fn choose_from_menu(&self, label: &str, cx: &mut TestAppContext) {
+    pub(super) fn choose_from_menu(&self, label: &str, cx: &mut TestAppContext) {
         self.update(cx, |window, cx| {
             window.render_frame(cx);
             let target = window.within(MENU).find_by_label(label);
@@ -259,6 +259,6 @@ async fn the_file_shows_in_the_explorer(cx: &mut TestAppContext) {
     harness.view.read_with(cx, |view, _| {
         let repository = view.repository.as_ref().unwrap();
         assert_eq!(repository.side_view, SideView::Explorer);
-        assert_eq!(repository.explorer.selected.as_deref(), Some("src/a.txt"));
+        assert_eq!(repository.explorer.selected(), Some("src/a.txt"));
     });
 }
