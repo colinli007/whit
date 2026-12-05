@@ -444,7 +444,7 @@ impl Workbench {
                 syncing_icon(Codicon::CloudUpload, repository.is_syncing()),
                 "发布分支",
             )
-            .secondary()
+            .primary()
             .w_full()
             .loading(repository.is_syncing())
             .disabled(busy)
@@ -455,7 +455,7 @@ impl Workbench {
                 syncing_icon(Codicon::Sync, repository.is_syncing()),
                 sync_label(behind, ahead),
             )
-            .secondary()
+            .primary()
             .w_full()
             .loading(repository.is_syncing())
             .disabled(busy)
