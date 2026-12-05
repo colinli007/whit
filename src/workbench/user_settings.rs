@@ -3,25 +3,21 @@
 //! opening the file in an editor tab (specs `settings`, design 9).
 use std::{path::Path, sync::Arc};
 
-use gpui_kit::component::{
-    WindowExt as _,
-    button::{Button, ButtonVariants as _},
-    h_flex,
-    notification::Notification,
-};
+use gpui_kit::component::{WindowExt as _, notification::Notification};
 use gpui_kit::*;
 use serde_json::Value;
 
 use super::{
-    file_buffer::SaveOptions,
+    file_buffer::{FileBuffer, SaveError, SaveOptions},
     OpenAs,
     OpenSettingsEditor, Workbench,
     editor_group::TabKey,
+    notices::{NoticeButton, with_buttons},
     settings_editor::{SettingsEditor, SettingsEditorEvent},
 };
 use crate::{
     json_file::{self, real_path},
-    settings::{SettingsStore, WriteError},
+    settings::{self, SettingsStore, WriteError},
 };
 
 /// Marks the notification about a settings file that does not parse, so
@@ -42,10 +38,26 @@ impl Workbench {
         Some(real_path(file).into())
     }
 
-    /// Writes `value` for the setting `id` and applies it, unless the file
-    /// is open with unsaved edits or does not parse: then nothing changes
-    /// and a notice says why, as VS Code does. Returns whether it was
-    /// written.
+    /// Writes `value` for the setting `id` and applies it, as a dialog that
+    /// remembers an answer does (VS Code's `donotNotifyError`): refused when
+    /// the file is open with unsaved edits or does not parse, nothing
+    /// changing and nothing told; the caller decides.
+    pub(super) fn try_write_setting(
+        &mut self,
+        id: &'static str,
+        value: Value,
+        cx: &mut Context<Self>,
+    ) -> Result<(), WriteRefusal> {
+        if self.unsaved_settings_file(cx).is_some() {
+            return Err(WriteRefusal::Dirty);
+        }
+        cx.update_global(|store: &mut SettingsStore, _| store.update(id, value))
+            .map_err(WriteRefusal::from)
+    }
+
+    /// Writes as VS Code does by default (a title bar toggle, a menu): a
+    /// refusal is told, the unsaved file's with 「保存并重试」. Returns
+    /// whether it was written.
     pub(super) fn write_setting(
         &mut self,
         id: &'static str,
@@ -53,114 +65,107 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let unsaved = self.settings_file_key(cx).filter(|key| {
-            self.editors
-                .buffers
-                .get(key)
-                .is_some_and(|open| open.buffer.read(cx).is_dirty(cx))
-        });
-        if let Some(key) = unsaved {
-            self.refuse_dirty(key, id, value, window, cx);
-            return false;
-        }
-        match cx.update_global(|store: &mut SettingsStore, _| store.update(id, value)) {
+        match self.try_write_setting(id, value.clone(), cx) {
             Ok(()) => true,
-            Err(WriteError::Invalid) => {
-                let notice = Notification::error(INVALID).content(self.open_button());
-                window.push_notification(notice, cx);
+            Err(WriteRefusal::Dirty) => {
+                self.refuse_dirty(id, value, window, cx);
                 false
             }
-            Err(WriteError::Io(reason)) => {
-                let notice = Notification::error(format!("无法写入用户设置：{reason}"));
-                window.push_notification(notice.autohide(false), cx);
+            Err(refusal) => {
+                self.tell_refusal(&refusal, window, cx);
                 false
             }
         }
     }
 
-    /// 「保存并重试」 saves the open file, then writes the change again.
-    fn refuse_dirty(
+    /// Writes as the settings page does (VS Code's `handleDirtyFile:
+    /// "save"`): unsaved edits to the file are saved first, unless they do
+    /// not parse; a file changed on disk since loses them, as VS Code's
+    /// retry with `"revert"` does.
+    pub(super) fn write_setting_from_page(
         &mut self,
-        key: Arc<Path>,
         id: &'static str,
         value: Value,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let workbench = cx.entity().downgrade();
-        let open = self.open_button();
-        let notice = Notification::error(DIRTY).content(move |notice, window, cx| {
-            let workbench = workbench.clone();
-            let key = key.clone();
-            let value = value.clone();
-            let notification = cx.entity().downgrade();
-            h_flex()
-                .pt(px(8.))
-                .gap(px(8.))
-                .justify_end()
-                .child(
-                    Button::new("settings-save-and-retry")
-                        .primary()
-                        .label("保存并重试")
-                        .on_click(move |_, window, cx| {
-                            if let Some(notification) = notification.upgrade() {
-                                notification.update(cx, |notification, cx| {
-                                    notification.dismiss(window, cx)
-                                });
-                            }
-                            let Some(workbench) = workbench.upgrade() else {
-                                return;
-                            };
-                            let saved = workbench.update(cx, |workbench, cx| {
-                                workbench.save_file(key.clone(), SaveOptions::default(), window, cx)
-                            });
-                            let value = value.clone();
-                            let workbench = workbench.downgrade();
-                            window
-                                .spawn(cx, async move |cx| {
-                                    if !saved.await {
-                                        return;
-                                    }
-                                    let retried = workbench.update_in(cx, |workbench, window, cx| {
-                                        workbench.write_setting(id, value, window, cx);
-                                    });
-                                    if let Err(error) = retried {
-                                        log::warn!("view released before a setting was written: {error:#}");
-                                    }
-                                })
-                                .detach();
-                        }),
-                )
-                .child(open(notice, window, cx))
-                .into_any_element()
-        });
+        let Some((key, buffer)) = self.unsaved_settings_file(cx) else {
+            if let Err(refusal) = self.try_write_setting(id, value, cx) {
+                self.tell_refusal(&refusal, window, cx);
+            }
+            return;
+        };
+        let text = buffer
+            .read(cx)
+            .editor()
+            .map(|editor| editor.read(cx).value().to_string())
+            .unwrap_or_default();
+        if !settings::parses(&text) {
+            self.tell_refusal(&WriteRefusal::Invalid, window, cx);
+            return;
+        }
+        let Some(saving) = self.save_buffer(&key, SaveOptions::default(), cx) else {
+            return;
+        };
+        cx.spawn_in(window, async move |this, cx| {
+            let saved = saving.await;
+            let written = this.update_in(cx, |this, window, cx| match saved {
+                Ok(()) => this.write_setting_from_page(id, value, window, cx),
+                // Written over what is on disk; the editor then shows it.
+                Err(SaveError::Conflict) => {
+                    let written = cx.update_global(|store: &mut SettingsStore, _| store.update(id, value));
+                    buffer.update(cx, |buffer, cx| buffer.revert(window, cx));
+                    if let Err(error) = written {
+                        this.tell_refusal(&WriteRefusal::from(error), window, cx);
+                    }
+                }
+                Err(error) => this.report_save_failure(key, &error, SaveOptions::default(), window, cx),
+            });
+            if let Err(error) = written {
+                log::warn!("view released before a setting was written: {error:#}");
+            }
+        })
+        .detach();
+    }
+
+    /// `settings.json`'s key and buffer, while it is open with unsaved edits.
+    fn unsaved_settings_file(&self, cx: &App) -> Option<(Arc<Path>, Entity<FileBuffer>)> {
+        let key = self.settings_file_key(cx)?;
+        let open = self.editors.buffers.get(&key)?;
+        open.buffer.read(cx).is_dirty(cx).then(|| (key, open.buffer.clone()))
+    }
+
+    /// The notice of a refused write: VS Code's `onInvalidConfigurationError`
+    /// with 「打开设置」, or the error alone.
+    fn tell_refusal(&mut self, refusal: &WriteRefusal, window: &mut Window, cx: &mut Context<Self>) {
+        let notice = match refusal {
+            WriteRefusal::Invalid => {
+                with_buttons(Notification::error(INVALID), cx.entity().downgrade(), vec![open_button()])
+            }
+            refusal => Notification::error(refusal.message()),
+        };
         window.push_notification(notice, cx);
     }
 
-    /// The 「打开设置」 button of a settings notice, which opens the file.
-    fn open_button(
-        &self,
-    ) -> impl Fn(&mut Notification, &mut Window, &mut Context<Notification>) -> AnyElement + 'static
-    {
-        |_, _, cx| {
-            let notification = cx.entity().downgrade();
-            h_flex()
-                .pt(px(8.))
-                .justify_end()
-                .child(
-                    Button::new("settings-open")
-                        .label("打开设置")
-                        .on_click(move |_, window, cx| {
-                            if let Some(notification) = notification.upgrade() {
-                                notification.update(cx, |notification, cx| {
-                                    notification.dismiss(window, cx)
-                                });
-                            }
-                            window.dispatch_action(Box::new(crate::OpenUserSettingsJson), cx);
-                        }),
-                )
-                .into_any_element()
-        }
+    /// VS Code's notice about the unsaved file (`onConfigurationFileDirtyError`):
+    /// 「保存并重试」 saves the open file, then writes the change again.
+    fn refuse_dirty(
+        &mut self,
+        id: &'static str,
+        value: Value,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // VS Code's retry is a write with `handleDirtyFile: "save"`.
+        let retry = NoticeButton::new("settings-save-and-retry", "保存并重试", move |this, window, cx| {
+            this.write_setting_from_page(id, value.clone(), window, cx)
+        });
+        let notice = with_buttons(
+            Notification::error(DIRTY),
+            cx.entity().downgrade(),
+            vec![retry, open_button()],
+        );
+        window.push_notification(notice, cx);
     }
 
     /// ⌘,: the settings page, in its own tab, with the keyboard in its
@@ -171,23 +176,61 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let editor = self.show_settings_editor(window, cx);
-        editor.update(cx, |editor, cx| editor.focus_search(window, cx));
+        self.open_settings_with(None, window, cx);
     }
 
-    /// The settings page with `query` in its search box, as VS Code's
-    /// `workbench.action.openSettings` with a query (the blame hover's gear).
-    pub(super) fn open_settings_with_query(
-        &mut self,
-        query: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    /// The settings page, with `query` in its search box when given, as
+    /// VS Code's `workbench.action.openSettings` with a query (the blame
+    /// hover's gear, a `whit://settings/` link); without one the search
+    /// stays as it was.
+    pub(super) fn open_settings_with(&mut self, query: Option<&str>, window: &mut Window, cx: &mut Context<Self>) {
         let editor = self.show_settings_editor(window, cx);
         editor.update(cx, |editor, cx| {
-            editor.set_query(query.to_owned(), window, cx);
+            if let Some(query) = query {
+                editor.set_query(query.to_owned(), window, cx);
+            }
             editor.focus_search(window, cx);
         });
+    }
+
+    /// Opens a `whit://settings/<id>` link, as VS Code's `handleURL` does
+    /// with `vscode://settings/<id>`: the settings page in the frontmost
+    /// window (a new one when there is none), searching for the setting
+    /// when it is one of Whit's.
+    pub fn open_url(url: &str, cx: &mut App) {
+        let Some(path) = url.strip_prefix("whit://settings") else {
+            log::warn!("not a link Whit opens: {url}");
+            return;
+        };
+        let id = path.trim_start_matches('/').split(['/', '?', '#']).next().unwrap_or_default();
+        let query = settings::item(id).map(|item| item.id);
+        let workbench_of = |handle: AnyWindowHandle, cx: &App| -> Option<(AnyWindowHandle, Entity<Self>)> {
+            let root = handle.downcast::<gpui_kit::base::Root>()?;
+            let view = root.read(cx).ok()?.view().clone().downcast::<Self>().ok()?;
+            Some((handle, view))
+        };
+        let frontmost = cx
+            .active_window()
+            .and_then(|handle| workbench_of(handle, cx))
+            .or_else(|| cx.windows().into_iter().rev().find_map(|handle| workbench_of(handle, cx)));
+        let (handle, view) = match frontmost {
+            Some(found) => found,
+            None => match Self::open_window(None, cx) {
+                Ok(opened) => opened,
+                Err(error) => {
+                    log::error!("failed to open a window: {error:#}");
+                    return;
+                }
+            },
+        };
+        let shown = handle.update(cx, |_, window, cx| {
+            window.activate_window();
+            view.update(cx, |this, cx| this.open_settings_with(query, window, cx));
+        });
+        if let Err(error) = shown {
+            log::warn!("window gone before a link was opened in it: {error:#}");
+        }
+        cx.activate(true);
     }
 
     pub(super) fn show_settings_editor(
@@ -204,7 +247,7 @@ impl Workbench {
                     window,
                     |this, _, event: &SettingsEditorEvent, window, cx| match event {
                         SettingsEditorEvent::Write { id, value } => {
-                            this.write_setting(id, value.clone(), window, cx);
+                            this.write_setting_from_page(id, value.clone(), window, cx);
                         }
                     },
                 );
@@ -250,13 +293,50 @@ impl Workbench {
         }
         self.settings_error_shown = error;
         if error {
-            let notice = Notification::error(UNREADABLE)
-                .id::<SettingsErrorNotice>()
-                .autohide(false)
-                .content(self.open_button());
+            let notice = with_buttons(
+                Notification::error(UNREADABLE).id::<SettingsErrorNotice>(),
+                cx.entity().downgrade(),
+                vec![open_button()],
+            );
             window.push_notification(notice, cx);
         } else {
             window.remove_notification::<SettingsErrorNotice>(cx);
+        }
+    }
+}
+
+/// 「打开设置」 of a settings notice, which opens the file.
+fn open_button() -> NoticeButton {
+    NoticeButton::new("settings-open", "打开设置", |_, window, cx| {
+        window.dispatch_action(Box::new(crate::OpenUserSettingsJson), cx)
+    })
+}
+
+/// Why a setting was not written, VS Code's `ConfigurationEditingError`s.
+#[derive(Debug)]
+pub(super) enum WriteRefusal {
+    /// The file is open with unsaved edits.
+    Dirty,
+    /// The file does not parse.
+    Invalid,
+    Io(String),
+}
+
+impl WriteRefusal {
+    pub(super) fn message(&self) -> String {
+        match self {
+            WriteRefusal::Dirty => DIRTY.to_owned(),
+            WriteRefusal::Invalid => INVALID.to_owned(),
+            WriteRefusal::Io(reason) => format!("无法写入用户设置：{reason}"),
+        }
+    }
+}
+
+impl From<WriteError> for WriteRefusal {
+    fn from(error: WriteError) -> Self {
+        match error {
+            WriteError::Invalid => WriteRefusal::Invalid,
+            WriteError::Io(reason) => WriteRefusal::Io(reason),
         }
     }
 }

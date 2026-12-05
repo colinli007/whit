@@ -82,6 +82,8 @@ out-dir = "target/packager"
 formats = ["app", "dmg"]
 category = "DeveloperTool"
 icons = ["assets/whit.icns"]
+# `whit://settings/<id>`, VS Code's 「将设置复制为 URL」 for Whit.
+deep-link-protocols = [{ schemes = ["whit"] }]
 
 [package.metadata.packager.macos]
 minimum-system-version = "12.0"

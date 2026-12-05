@@ -343,3 +343,13 @@ VS Code 的规则（`NotificationViewItem.get sticky()`）：
 ## Migration Plan
 
 没有数据迁移，`settings.json` 的格式和位置都不变。回滚就是还原代码。`Info.plist` 里多出的 URL scheme 会随旧版本的 `.app` 一起消失。
+
+## 实施中的调整
+
+- **通知按钮行**（第 6 条）：1.4 用隔离的 VS Code 1.117（Monokai Dimmed）复现同一条保存冲突通知，经 CDP 读出按钮行的盒子，和第 6 条原写的「间距 8 像素、沿用 `.content()` 的写法」不同，改为照实测：
+  - 按钮行在消息下方 10 像素：VS Code 的 `NotificationsListDelegate` 把按钮行按 42 像素计入通知高度，实际只占 32 像素（24 像素按钮加上下各 4 像素外边距）。
+  - 每个按钮高 24 像素、内边距 `4px 8px`、12 像素文字配 16 像素行高、外边距 `4px 5px`，相邻按钮间隔 10 像素。组件的 `.small()` 预设按 13 像素的 rem 算，偏小，改由通知组件按这些数值给按钮定样式（`Button::content_style`）。
+  - 第一个按钮是主按钮，其余是次要按钮（VS Code 的 `secondary` 类）。次要按钮的颜色取 VS Code 1.117 的 `button.secondaryBackground`：它默认等于 `list.hoverBackground`，在 Monokai Dimmed 下是 `#444444`，悬停色是它提亮 0.2 后的 `#525252`，文字是 `#CCCCCC`。这三个值写进主题的 `button.secondary.*`，不改通用的 `secondary.*`（组件库别处也用它）。
+  - 补丁 `patches/gpui-component-notification-actions.patch` 和 README 中英文两份随之更新。
+- **规格文字**：「修改与重置」的描述在本提案里加长到刚好超过 500 字，`--strict` 报过长。删掉几处多余的措辞（意思不变），回到 500 字以内；`--strict` 只剩「页面结构」一条，它的现行规格原文就超过 500 字。
+- **发现但未处理**：VS Code 1.117 源代码管理视图的「同步更改」按钮是主按钮（Monokai Dimmed 下 `#565656` 底、白字），Whit 的「发布分支」「同步更改」用的是次要按钮。这不属于本提案，留给后续处理。

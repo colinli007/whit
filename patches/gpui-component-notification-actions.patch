@@ -1,0 +1,141 @@
+diff --git a/src/notification.rs b/src/notification.rs
+--- a/src/notification.rs
++++ b/src/notification.rs
+@@ -21,9 +21,10 @@
+ };
+ 
+ use crate::{
+-    ActiveTheme as _, Edges, Icon, IconName, Sizable as _, StyledExt, TITLE_BAR_HEIGHT,
++    ActiveTheme as _, Edges, Icon, IconName, Sizable as _, Size, StyledExt, TITLE_BAR_HEIGHT,
+     animation::cubic_bezier,
+     button::{Button, ButtonVariants as _},
++    h_flex,
+     styled::toast_shadow,
+     v_flex,
+ };
+@@ -126,7 +127,9 @@
+     placement: Option<Anchor>,
+     delivery: Option<NotificationDelivery>,
+     autohide: bool,
+-    action_builder: Option<Rc<dyn Fn(&mut Self, &mut Window, &mut Context<Self>) -> Button>>,
++    /// The buttons, in a row below the message: VS Code's
++    /// `notification-list-item-buttons-container`.
++    actions: Vec<Rc<dyn Fn(&mut Self, &mut Window, &mut Context<Self>) -> Button>>,
+     content_builder: Option<Rc<dyn Fn(&mut Self, &mut Window, &mut Context<Self>) -> AnyElement>>,
+     on_click: Option<Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>>,
+     on_close: Option<Rc<dyn Fn(&mut Window, &mut App)>>,
+@@ -186,7 +189,7 @@
+             placement: None,
+             delivery: None,
+             autohide: true,
+-            action_builder: None,
++            actions: Vec::new(),
+             content_builder: None,
+             on_click: None,
+             on_close: None,
+@@ -342,18 +345,25 @@
+         self
+     }
+ 
+-    /// Set the action button of the notification.
++    /// Add a button to the notification; each call adds one more, in order.
+     ///
+-    /// When an action is set, the notification will not autohide.
++    /// An error with buttons does not autohide, as VS Code's notification
++    /// with actions is sticky only at the error level (`get sticky()`); any
++    /// other notification with buttons hides as it would without them.
+     pub fn action<F>(mut self, action: F) -> Self
+     where
+         F: Fn(&mut Self, &mut Window, &mut Context<Self>) -> Button + 'static,
+     {
+-        self.action_builder = Some(Rc::new(action));
+-        self.autohide = false;
++        self.actions.push(Rc::new(action));
+         self
+     }
+ 
++    /// Whether it hides by itself: VS Code's `!sticky`.
++    fn hides(&self) -> bool {
++        self.autohide
++            && !(matches!(self.type_, Some(NotificationType::Error)) && !self.actions.is_empty())
++    }
++
+     /// Dismiss the notification.
+     pub fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+         let _ = window;
+@@ -406,10 +416,27 @@
+             .content_builder
+             .clone()
+             .map(|builder| builder(self, window, cx));
+-        let action = self
+-            .action_builder
++        // VS Code's buttons row: right-aligned below the message, each
++        // button `margin: 4px 5px`, 24px high with `padding: 4px 8px` and
++        // 12px text on 16px lines; the first one primary, the others
++        // secondary.
++        let label_style = StyleRefinement::default()
++            .text_size(px(12.))
++            .line_height(px(16.));
++        let actions: Vec<AnyElement> = self
++            .actions
+             .clone()
+-            .map(|builder| builder(self, window, cx).small().mr_3p5());
++            .into_iter()
++            .enumerate()
++            .map(|(ix, builder)| {
++                let button = builder(self, window, cx)
++                    .h(px(24.))
++                    .px(px(8.))
++                    .content_style(label_style.clone(), Size::Small)
++                    .map(|this| if ix == 0 { this.primary() } else { this.secondary() });
++                div().mx(px(5.)).my(px(4.)).child(button).into_any_element()
++            })
++            .collect();
+ 
+         let transition_status = self.transition_status;
+         let closing = transition_status == ToastTransitionStatus::Ending;
+@@ -463,9 +490,14 @@
+                     .when_some(self.message.clone(), |this, message| {
+                         this.child(div().child(message))
+                     })
+-                    .when_some(content, |this, content| this.child(content)),
++                    .when_some(content, |this, content| this.child(content))
++                    // VS Code counts the row as 42px towards the toast's
++                    // height (`NotificationsListDelegate`) while it takes 32,
++                    // which leaves 10px above it.
++                    .when(!actions.is_empty(), |this| {
++                        this.child(h_flex().mt(px(10.)).justify_end().flex_wrap().children(actions))
++                    }),
+             )
+-            .when_some(action, |this, action| this.child(action))
+             .child(
+                 div()
+                     .absolute()
+@@ -850,7 +882,7 @@
+         }
+ 
+         let id = notification.id.clone();
+-        let autohide = notification.autohide;
++        let autohide = notification.hides();
+         let window_id = window.window_handle().window_id();
+ 
+         let notification = cx.new(|_| notification);
+@@ -1129,6 +1161,18 @@
+     }
+ 
+     #[test]
++    fn only_an_error_with_buttons_stays() {
++        let button = |_: &mut Notification, _: &mut Window, _: &mut Context<Notification>| {
++            Button::new("ok")
++        };
++        assert!(!Notification::error("e").action(button).hides());
++        assert!(Notification::error("e").hides());
++        assert!(Notification::warning("w").action(button).hides());
++        assert!(Notification::info("i").action(button).action(button).hides());
++        assert!(!Notification::info("i").autohide(false).hides());
++    }
++
++    #[test]
+     fn test_notification_builder() {
+         let note = Notification::new()
+             .title("title")

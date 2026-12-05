@@ -269,6 +269,11 @@ mod tests {
             assert_eq!(theme.tab_bar, rgb(0x282828).into());
             assert_eq!(theme.foreground, rgb(0xCCCCCC).into());
             assert_eq!(theme.primary, rgb(0x565656).into());
+            // `button.secondaryBackground`, which VS Code 1.117 takes from
+            // `list.hoverBackground`; its hover is that lightened by 0.2.
+            assert_eq!(theme.button_secondary, rgb(0x444444).into());
+            assert_eq!(theme.button_secondary_hover, rgb(0x525252).into());
+            assert_eq!(theme.button_secondary_foreground, rgb(0xCCCCCC).into());
             assert_eq!(theme.mono_font_family, "Fira Code");
             assert_eq!(theme.mono_font_size, gpui_kit::px(14.));
         });

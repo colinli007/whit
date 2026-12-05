@@ -418,6 +418,9 @@
   "将设置复制为 JSON 文本": {
     "core": "vs/workbench/contrib/preferences/browser/settingsTree#copySettingAsJSONLabel"
   },
+  "将设置复制为 URL": {
+    "core": "vs/workbench/contrib/preferences/browser/settingsTree#copySettingAsURLLabel"
+  },
   "尚未提交": {
     "git_message": "Not Committed Yet"
   },
@@ -843,6 +846,9 @@
   "清除最近打开的…": {
     "core": "vs/workbench/browser/parts/editor/editor.contribution#miClearRecentOpen"
   },
+  "清除筛选": {
+    "core": "vs/workbench/contrib/preferences/browser/settingsEditor2#clearSearchFilters"
+  },
   "源代码管理": {
     "core": "vs/workbench/contrib/scm/browser/scm.contribution#source control"
   },
@@ -945,6 +951,9 @@
   },
   "该文件夹不是 git 仓库": {
     "whit": "打开的文件夹不在 git 仓库里；VS Code 在源代码管理视图里放的是「初始化仓库」按钮，不弹提示"
+  },
+  "该设置已在当前作用域中配置。": {
+    "core": "vs/workbench/contrib/preferences/browser/settingsTree#modified"
   },
   "请提供新的分支名称": {
     "git_message": "Please provide a new branch name"

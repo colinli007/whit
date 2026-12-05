@@ -11,6 +11,7 @@ mod recent;
 mod scm_state;
 mod session;
 mod settings;
+mod settings_search;
 mod terminal;
 mod theme;
 mod watcher;
@@ -44,6 +45,8 @@ actions!(
         OpenUserSettingsJson,
         OpenSettings,
         FocusSettingsSearch,
+        FocusSettingsList,
+        ShowSettingMenu,
         ShowExplorer,
         ShowSourceControl,
         Commit,
@@ -242,6 +245,15 @@ pub fn init(cx: &mut App) {
             FocusSettingsSearch,
             Some(workbench::SETTINGS_EDITOR_CONTEXT),
         ),
+        // VS Code's `settings.action.focusSettingsFile` (↓ in the search box)
+        // and `settings.action.showContextMenu` (⇧F9). Registered after the
+        // text field's own bindings, so ↓ wins over moving the caret.
+        KeyBinding::new("down", FocusSettingsList, Some(workbench::SETTINGS_SEARCH_CONTEXT)),
+        KeyBinding::new(
+            "shift-f9",
+            ShowSettingMenu,
+            Some(workbench::SETTINGS_EDITOR_CONTEXT),
+        ),
         KeyBinding::new("cmd-shift-e", ShowExplorer, None),
         KeyBinding::new("ctrl-shift-g", ShowSourceControl, None),
         // Registered after the text field's own bindings, so in the commit
@@ -292,6 +304,11 @@ pub fn init(cx: &mut App) {
 /// (VS Code's `app.dock.setMenu`).
 pub fn install_app_handlers(cx: &mut App) {
     cx.set_dock_menu(vec![MenuItem::action("新建窗口", NewWindow)]);
+}
+
+/// Opens a `whit://` link handed to the app.
+pub fn open_url(url: &str, cx: &mut App) {
+    Workbench::open_url(url, cx);
 }
 
 /// The Dock icon clicked with no window shown: a welcome page, as VS Code's

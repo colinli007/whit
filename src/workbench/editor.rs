@@ -201,20 +201,22 @@ impl Workbench {
                             .overview_ruler(true)
                             .border_0(),
                     )
+                    // What covers the diff takes the pointer over it: the diff
+                    // below would take the keyboard on a press.
                     .when_some(file, |this, file| {
-                        this.child(div().absolute().inset_0().bg(background).child(file))
+                        this.child(div().absolute().inset_0().occlude().bg(background).child(file))
                     })
                     .when_some(image_diff, |this, images| {
-                        this.child(div().absolute().inset_0().bg(background).child(images))
+                        this.child(div().absolute().inset_0().occlude().bg(background).child(images))
                     })
                     .when_some(settings, |this, settings| {
-                        this.child(div().absolute().inset_0().bg(background).child(settings))
+                        this.child(div().absolute().inset_0().occlude().bg(background).child(settings))
                     })
                     .when_some(message, |this, (message, color)| {
                         this.child(centered_message("diff-message", message, color, background))
                     })
                     .when_some(welcome, |this, welcome| {
-                        this.child(div().absolute().inset_0().bg(background).child(welcome))
+                        this.child(div().absolute().inset_0().occlude().bg(background).child(welcome))
                     }),
             )
             .into_any_element()

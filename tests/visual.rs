@@ -881,7 +881,10 @@ fn settings_page() {
     // The first setting, the diff editor's under the text editor.
     visual.hover("setting-diffEditor.hideUnchangedRegions.enabled");
     visual.shot("36-settings");
-    // Further down, among the Git settings: the template boxes, 420px wide.
+    // The Git settings, 扩展 unfolded and picked: the template boxes are
+    // 420px wide.
+    visual.click("settings-toc-扩展");
+    assert!(visual.has("settings-toc-Git"), "unfolded");
     let template = visual.window(|window, cx| {
         let id = "setting-git.blame.editorDecoration.template-control";
         for _ in 0..40 {
@@ -903,10 +906,36 @@ fn settings_page() {
         )
     });
 
+    // The gear's menu: reset, a line, the three copies. The activity bar's
+    // location is in the file, so its title's tooltip says Modified.
+    visual.click("settings-toc-工作台");
+    visual.click("setting-workbench.activityBar.location-more");
+    visual.wait(Duration::from_millis(300));
+    visual.shot("37e-settings-gear-menu");
+    visual.press("escape");
+    visual.hover("setting-workbench.activityBar.location-title");
+    visual.wait(Duration::from_millis(1500));
+    visual.shot("37f-settings-title-tooltip");
+
+    visual.press("cmd-f");
     visual.type_text("@modified");
     visual.wait(Duration::from_millis(100));
     assert_eq!(visual.label("settings-count").as_deref(), Some("找到 1 个设置"));
     visual.shot("37-settings-modified");
+
+    // Searching, every entry unfolded with its count.
+    visual.press("cmd-a");
+    visual.type_text("git");
+    visual.wait(Duration::from_millis(100));
+    assert_eq!(visual.label("settings-toc-count-Git").as_deref(), Some("(9)"));
+    visual.shot("37c-settings-search-counts");
+
+    // Nothing found under `@modified`: 「清除筛选」.
+    visual.press("cmd-a");
+    visual.type_text("@modified zzz");
+    visual.wait(Duration::from_millis(100));
+    assert!(visual.has("settings-clear-filters"));
+    visual.shot("37d-settings-no-results");
 
     // Narrower than VS Code's 700px, the table of contents goes.
     let mut narrow = Visual::start_sized(None, size(px(650.), px(800.)));
@@ -1379,6 +1408,11 @@ fn editor_tabs() {
     visual.press("cmd-s");
     visual.wait(Duration::from_millis(400));
     assert!(visual.has("save-compare"), "the conflict offers to compare");
+    // An error with buttons stays past the 5 seconds others go after, as
+    // VS Code's sticky ones; the two buttons in a row below the message.
+    visual.cx.advance_clock(Duration::from_secs(10));
+    visual.settle();
+    assert!(visual.has("save-overwrite"), "the notice stays until answered");
     visual.shot("61-save-conflict");
     visual.click("save-compare");
     visual.wait(Duration::from_millis(400));

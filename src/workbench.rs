@@ -87,7 +87,7 @@ use crate::{
 
 pub use quick_input::{AcceptPick, CancelPick, NavigateNext, NavigatePrevious, QUICK_NAVIGATE_CONTEXT};
 pub use session::restore_or_open;
-pub use settings_editor::SETTINGS_EDITOR_CONTEXT;
+pub use settings_editor::{SETTINGS_EDITOR_CONTEXT, SETTINGS_SEARCH_CONTEXT};
 
 /// The key context of the window while it has no tab, VS Code's
 /// `!editorIsOpen`, where ⌘W closes the window.
@@ -1978,10 +1978,9 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Task<bool> {
-        let Some(buffer) = self.buffer_of(&path) else {
+        let Some(saving) = self.save_buffer(&path, options, cx) else {
             return Task::ready(false);
         };
-        let saving = buffer.update(cx, |buffer, cx| buffer.save(options, cx));
         cx.spawn_in(window, async move |this, cx| match saving.await {
             Ok(()) => true,
             Err(error) => {
@@ -1995,6 +1994,18 @@ impl Workbench {
                 false
             }
         })
+    }
+
+    /// Saves `path`'s file, handing back why it could not be saved rather
+    /// than telling the user; `None` when it is not open.
+    pub(super) fn save_buffer(
+        &self,
+        path: &Path,
+        options: SaveOptions,
+        cx: &mut Context<Self>,
+    ) -> Option<Task<Result<(), SaveError>>> {
+        let buffer = self.buffer_of(path)?;
+        Some(buffer.update(cx, |buffer, cx| buffer.save(options, cx)))
     }
 
     /// The buffer of `path`'s file, held by its tab or its 「解决保存冲突」 tab.
@@ -2449,10 +2460,16 @@ impl Workbench {
             let answer = answer.await;
             let started = this.update_in(cx, |this, window, cx| match answer {
                 Some(0) => this.start_sync(window, cx),
-                Some(_) => {
-                    this.write_setting("git.confirmSync", false.into(), window, cx);
-                    this.start_sync(window, cx)
-                }
+                // Not remembered, VS Code's `await update(...)` throws to
+                // the command's failure box and the sync does not run.
+                Some(_) => match this.try_write_setting("git.confirmSync", false.into(), cx) {
+                    Ok(()) => this.start_sync(window, cx),
+                    Err(refusal) => this.report_failure(
+                        GitError::Io(std::io::Error::other(refusal.message())),
+                        window,
+                        cx,
+                    ),
+                },
                 None => {}
             });
             if let Err(error) = started {
@@ -2726,7 +2743,7 @@ impl Render for Workbench {
             .on_action(cx.listener(Self::show_least_recent_tabs))
             .on_action(cx.listener(Self::show_open_tabs))
             .on_action(cx.listener(|this, _: &crate::ConfigureEditors, window, cx| {
-                this.open_settings_with_query("workbench.editor", window, cx)
+                this.open_settings_with(Some("workbench.editor"), window, cx)
             }))
             .on_action(cx.listener(Self::open_user_settings_json))
             .on_action(cx.listener(Self::open_settings))

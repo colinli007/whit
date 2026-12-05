@@ -166,9 +166,7 @@ impl Workbench {
                         })
                     })
                     .collect();
-                let warning = with_buttons(Notification::warning(notice.message), workbench, buttons)
-                    // A warning hides as warnings do, buttons or not.
-                    .autohide(true);
+                let warning = with_buttons(Notification::warning(notice.message), workbench, buttons);
                 window.push_notification(warning, cx);
             }
             FailureStyle::Modal => {

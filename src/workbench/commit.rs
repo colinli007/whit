@@ -355,15 +355,17 @@ async fn commit_flow(
                 0 => stage_everything = true,
                 1 => {
                     // Remembered or not, this commit goes ahead.
-                    this.update_in(cx, |this, window, cx| {
-                        this.write_setting("git.enableSmartCommit", true.into(), window, cx)
+                    // Not remembered, VS Code says nothing (an `update` not
+                    // awaited).
+                    this.update_in(cx, |this, _, cx| {
+                        let _ = this.try_write_setting("git.enableSmartCommit", true.into(), cx);
                     })
                     .ok()?;
                     stage_everything = true;
                 }
                 _ => {
-                    this.update_in(cx, |this, window, cx| {
-                        this.write_setting("git.suggestSmartCommit", false.into(), window, cx);
+                    this.update_in(cx, |this, _, cx| {
+                        let _ = this.try_write_setting("git.suggestSmartCommit", false.into(), cx);
                         // Unstaged changes no longer count: the button disables.
                         cx.notify();
                     })

@@ -108,6 +108,9 @@ async fn saving_settings_json_applies_it(cx: &mut TestAppContext) {
     assert!(!harness.shows_element("activity-manage", cx), "the activity bar is on top");
     harness.click(tab_id(&TabKey::Settings), cx);
     cx.run_until_parked();
+    // The page opens on its first group; the setting is under 工作台.
+    harness.click("settings-toc-工作台", cx);
+    cx.run_until_parked();
     let location = "setting-workbench.activityBar.location";
     assert!(harness.shows_element(format!("{location}-modified"), cx));
 }

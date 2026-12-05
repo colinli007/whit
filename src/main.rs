@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use whit::{
     AppAssets, RecentFolders, ScmState, SessionStore, SettingsStore, git_editor, init,
-    install_app_handlers, reopen, restore_or_open,
+    install_app_handlers, open_url, reopen, restore_or_open,
 };
 
 fn main() {
@@ -13,7 +13,24 @@ fn main() {
 
     let app = gpui_kit::application().with_assets(AppAssets);
     app.on_reopen(reopen);
+    // `whit://` links: macOS hands them over outside the app's context, so
+    // they go through a channel to a task that opens them, as Zed's
+    // `OpenListener` does (`crates/zed/src/zed/open_listener.rs`).
+    let (links, opened) = async_channel::unbounded::<String>();
+    app.on_open_urls(move |urls| {
+        for url in urls {
+            if links.try_send(url).is_err() {
+                log::warn!("a link came after the app stopped taking them");
+            }
+        }
+    });
     app.run(move |cx| {
+            cx.spawn(async move |cx| {
+                while let Ok(url) = opened.recv().await {
+                    cx.update(|cx| open_url(&url, cx));
+                }
+            })
+            .detach();
             init(cx);
             cx.set_global(SettingsStore::load());
             SettingsStore::watch(cx);

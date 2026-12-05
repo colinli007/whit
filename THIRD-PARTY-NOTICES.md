@@ -26,6 +26,9 @@ Parts of Whit follow the source of [Visual Studio Code](https://github.com/micro
   ported from `guidesTextModelPart.ts` and `indentGuides.ts`;
 - the diff overview ruler (`vendor/gpui-component/src/diff/overview.rs`), from
   `overviewRulerFeature.ts`, `overviewZoneManager.ts` and `scrollbarState.ts`;
+- the settings page's search (`src/settings_search.rs`), ported from
+  `LocalSearchProvider` and `SettingMatches` in `preferencesSearch.ts`, the
+  result ordering of `settingsTreeModels.ts` and `matchesWords` in `filters.ts`;
 - the quick pick's matching and ordering (`src/workbench/quick_input/filter.rs`),
   ported from `matchesFuzzy` and `matchesCamelCase` in `filters.ts` and from
   `compareEntries` and `compareAnything` (`quickInputTree.ts`, `comparers.ts`);

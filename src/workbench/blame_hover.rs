@@ -216,7 +216,7 @@ impl Render for BlameHover {
             .on_click(move |_, window, cx| {
                 workbench
                     .update(cx, |workbench, cx| {
-                        workbench.open_settings_with_query("git.blame", window, cx)
+                        workbench.open_settings_with(Some("git.blame"), window, cx)
                     })
                     .ok();
             });

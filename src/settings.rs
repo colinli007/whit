@@ -111,8 +111,40 @@ impl Default for Values {
     }
 }
 
-/// Where a setting is listed on the settings page.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+/// The first level of the settings page's table of contents, VS Code's
+/// `settingsLayout` (`tocData`): 文本编辑器, 工作台, 窗口, 聊天, 功能, 应用程序,
+/// 安全性, then 扩展. Only the ones holding a setting of Whit's are defined.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Group {
+    TextEditor,
+    Workbench,
+    Extensions,
+}
+
+impl Group {
+    /// In the order of VS Code's `tocData`.
+    pub const ALL: [Self; 3] = [Self::TextEditor, Self::Workbench, Self::Extensions];
+
+    /// VS Code's Chinese language pack wording.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::TextEditor => "文本编辑器",
+            Self::Workbench => "工作台",
+            Self::Extensions => "扩展",
+        }
+    }
+}
+
+/// Where a setting is listed on the settings page: the second level of the
+/// table of contents, under its [`Group`].
+///
+/// A setting of a category not here yet takes a variant, its group in
+/// [`Category::group`], the language pack's name for it (the `settingsLayout`
+/// entry in VS Code's `nls.messages.json`, translated in
+/// `main.i18n.json`) in [`Category::label`], and its place in [`Category::ALL`]:
+/// in a group, the order of `tocData.children`; under 扩展, by name, as VS Code
+/// sorts extensions with `localeCompare`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Category {
     /// 文本编辑器 > 差异编辑器
     DiffEditor,
@@ -125,7 +157,7 @@ pub enum Category {
 }
 
 impl Category {
-    /// In the order of VS Code's `settingsLayout`.
+    /// In the order of VS Code's `settingsLayout`, group by group.
     pub const ALL: [Self; 4] = [
         Self::DiffEditor,
         Self::Appearance,
@@ -133,16 +165,16 @@ impl Category {
         Self::Git,
     ];
 
-    /// The table of contents' entry above this one.
-    pub fn parent(self) -> &'static str {
+    pub fn group(self) -> Group {
         match self {
-            Self::DiffEditor => "文本编辑器",
-            Self::Appearance | Self::EditorManagement => "工作台",
-            Self::Git => "扩展",
+            Self::DiffEditor => Group::TextEditor,
+            Self::Appearance | Self::EditorManagement => Group::Workbench,
+            Self::Git => Group::Extensions,
         }
     }
 
-    pub fn name(self) -> &'static str {
+    /// VS Code's Chinese language pack wording.
+    pub fn label(self) -> &'static str {
         match self {
             Self::DiffEditor => "差异编辑器",
             Self::Appearance => "外观",
@@ -429,6 +461,12 @@ fn parse(text: &str) -> Result<Option<Map<String, Value>>, String> {
         .map_err(|error| error.to_string())
 }
 
+/// Whether `text` parses as a settings file, comments and trailing commas
+/// allowed.
+pub fn parses(text: &str) -> bool {
+    parse(text).is_ok()
+}
+
 /// The file's text, `None` when there is no file.
 pub fn read_text(file: &Path) -> io::Result<Option<String>> {
     match fs::read_to_string(file) {
@@ -655,6 +693,18 @@ mod tests {
 
     fn written(directory: &Path) -> String {
         fs::read_to_string(directory.join(FILE_NAME)).expect("read settings")
+    }
+
+    #[test]
+    fn the_table_of_contents_in_vs_code_s_order() {
+        let mut labels = Vec::new();
+        for group in Group::ALL {
+            labels.push(group.label());
+            labels.extend(Category::ALL.iter().filter(|category| category.group() == group).map(|category| category.label()));
+        }
+        assert_eq!(labels, ["文本编辑器", "差异编辑器", "工作台", "外观", "编辑管理", "扩展", "Git"]);
+        // Every category comes after the one before it in its group's order.
+        assert!(Category::ALL.windows(2).all(|pair| pair[0].group() <= pair[1].group()));
     }
 
     #[test]
