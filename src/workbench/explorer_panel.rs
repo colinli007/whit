@@ -16,11 +16,15 @@ use super::{
     Repository, SideView, Workbench,
     editor_group::TabKey,
     explorer::{self, Row},
+    markdown_links::is_markdown,
 };
 use crate::{
-    CopyPath, CopyRelativePath, RevealInFinder, codicons::Codicon, file_icons, git::StatusLetter,
+    CopyPath, CopyRelativePath, FindInFolder, OpenMarkdownPreview, RevealInFinder, codicons::Codicon, file_icons, git::StatusLetter,
     theme::colors,
 };
+
+/// The tree's keys beyond a list's.
+pub const EXPLORER_CONTEXT: &str = "Explorer";
 
 const ROW_HEIGHT: f32 = 22.;
 /// `workbench.tree.indent`'s default.
@@ -247,7 +251,9 @@ impl Workbench {
                     this.explorer_hovered = *hovered;
                     cx.notify();
                 }))
+                .key_context(EXPLORER_CONTEXT)
                 .on_key_down(cx.listener(Self::explorer_key_down))
+                .on_action(cx.listener(|this, _: &FindInFolder, window, cx| this.find_in_focused_folder(window, cx)))
                 .child(
                     uniform_list(
                         "explorer-rows",
@@ -530,6 +536,7 @@ impl Workbench {
     pub(super) fn show_side_view(&mut self, view: SideView, cx: &mut Context<Self>) {
         if let Some(repository) = self.repository.as_mut() {
             repository.side_view = view;
+            self.sync_search_visible(cx);
             cx.notify();
         }
     }
@@ -649,7 +656,7 @@ impl Workbench {
                 None => return,
             },
             // A stored version is no file in the tree, as a `git:` URI is not.
-            Some(TabKey::Revision { .. } | TabKey::Commit { .. } | TabKey::Settings | TabKey::Output(_))
+            Some(TabKey::Revision { .. } | TabKey::Commit { .. } | TabKey::Settings | TabKey::Output(_) | TabKey::ReplacePreview(_))
             | None => return,
         };
         if path.split('/').any(|part| AUTO_REVEAL_EXCLUDED.contains(&part)) {
@@ -792,7 +799,8 @@ impl Workbench {
 
 /// The context menu of the focused row (a chain's active segment), VS
 /// Code's `explorer/context` with the items Whit has, in its groups:
-/// `navigation`'s 「在 Finder 中显示」, `3_compare` for files, `6_copypath`.
+/// `navigation`'s 「在 Finder 中显示」, `3_compare` for files, `4_search` for
+/// folders, `6_copypath`.
 fn explorer_menu(menu: PopupMenu, this: &WeakEntity<Workbench>, cx: &App) -> PopupMenu {
     let Some(workbench) = this.upgrade() else {
         return menu;
@@ -809,6 +817,16 @@ fn explorer_menu(menu: PopupMenu, this: &WeakEntity<Workbench>, cx: &App) -> Pop
     let relative = target.to_owned();
     let absolute = repository.root.join(target);
     let menu = menu
+        // Without an `order`, before what has one in `navigation`.
+        .when(!is_dir && is_markdown(&absolute), |menu| {
+            let absolute: std::sync::Arc<std::path::Path> = absolute.as_path().into();
+            menu.item(
+                menu_item("打开预览", this, move |this, window, cx| {
+                    this.open_markdown_preview(absolute.clone(), None, window, cx)
+                })
+                .action(Box::new(OpenMarkdownPreview)),
+            )
+        })
         .item(
             menu_item("在 Finder 中显示", this, {
                 let absolute = absolute.clone();
@@ -818,7 +836,13 @@ fn explorer_menu(menu: PopupMenu, this: &WeakEntity<Workbench>, cx: &App) -> Pop
         )
         .separator();
     let menu = if is_dir {
-        menu
+        menu.item(
+            menu_item("在文件夹中查找...", this, move |this, window, cx| {
+                this.find_in_folder(&relative, window, cx)
+            })
+            .action(Box::new(FindInFolder)),
+        )
+        .separator()
     } else {
         menu.when(repository.compare_source.is_some(), |menu| {
             menu.item(menu_item("与已选项目进行比较", this, {

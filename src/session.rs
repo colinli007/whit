@@ -76,6 +76,9 @@ pub struct SavedTab {
     pub preview: bool,
     #[serde(default)]
     pub sticky: bool,
+    /// A Markdown file shown rendered, not its source.
+    #[serde(default)]
+    pub markdown_preview: bool,
     /// The words after a change's file opened by itself, 「(工作树)」 and so on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub suffix: Option<String>,
@@ -86,6 +89,7 @@ pub struct SavedTab {
 #[serde(rename_all = "camelCase")]
 pub enum SavedView {
     Explorer,
+    Search,
     SourceControl,
 }
 
@@ -99,6 +103,61 @@ pub struct SavedWorkspace {
     pub side_view: SavedView,
     /// VS Code's `sideBar.hidden`, turned over.
     pub side_bar_visible: bool,
+    /// The search view's fields; not what they found.
+    #[serde(default)]
+    pub search: SavedSearch,
+}
+
+/// The search view as it was left, VS Code's `searchView` memento and its
+/// search history.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SavedSearch {
+    pub pattern: String,
+    pub case_sensitive: bool,
+    pub whole_word: bool,
+    pub regex: bool,
+    pub replacement: String,
+    pub preserve_case: bool,
+    pub include: String,
+    pub exclude: String,
+    pub open_editors_only: bool,
+    pub use_excludes: bool,
+    pub replace_shown: bool,
+    pub details_shown: bool,
+    pub tree: bool,
+    pub history: SavedSearchHistory,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SavedSearchHistory {
+    pub search: Vec<String>,
+    pub replace: Vec<String>,
+    pub include: Vec<String>,
+    pub exclude: Vec<String>,
+}
+
+impl Default for SavedSearch {
+    /// VS Code's view in a folder it has not searched: the replace box shown.
+    fn default() -> Self {
+        Self {
+            pattern: String::new(),
+            case_sensitive: false,
+            whole_word: false,
+            regex: false,
+            replacement: String::new(),
+            preserve_case: false,
+            include: String::new(),
+            exclude: String::new(),
+            open_editors_only: false,
+            use_excludes: true,
+            replace_shown: true,
+            details_shown: false,
+            tree: false,
+            history: SavedSearchHistory::default(),
+        }
+    }
 }
 
 /// Leaves out the file tabs whose file is gone, keeping which is active
@@ -324,19 +383,22 @@ mod tests {
                     kind: SavedTabKind::File { path: "/a/b.txt".into() },
                     preview: false,
                     sticky: true,
+                    markdown_preview: true,
                     suffix: None,
                 },
                 SavedTab {
                     kind: SavedTabKind::Diff { group: ChangeGroup::Staged, path: "c.txt".into() },
                     preview: true,
                     sticky: false,
+                    markdown_preview: false,
                     suffix: None,
                 },
-                SavedTab { kind: SavedTabKind::Settings, preview: false, sticky: false, suffix: None },
+                SavedTab { kind: SavedTabKind::Settings, preview: false, sticky: false, markdown_preview: false, suffix: None },
             ],
             active: Some(1),
             side_view: SavedView::Explorer,
             side_bar_visible: false,
+            search: SavedSearch::default(),
         }
     }
 
@@ -391,7 +453,7 @@ mod tests {
         .unwrap();
         let store = SessionStore::load_from(Some(directory.path().into()));
         let tabs = &store.workspace(Path::new("/a")).unwrap().tabs;
-        assert_eq!(tabs, &[SavedTab { kind: SavedTabKind::Settings, preview: false, sticky: false, suffix: None }]);
+        assert_eq!(tabs, &[SavedTab { kind: SavedTabKind::Settings, preview: false, sticky: false, markdown_preview: false, suffix: None }]);
     }
 
     #[test]

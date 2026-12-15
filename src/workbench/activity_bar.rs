@@ -143,6 +143,7 @@ impl Workbench {
         let changes = repository.files().len();
         vec![
             self.activity_item(repository, SideView::Explorer, None, orientation, cx),
+            self.activity_item(repository, SideView::Search, None, orientation, cx),
             self.activity_item(
                 repository,
                 SideView::SourceControl,
@@ -166,6 +167,7 @@ impl Workbench {
             && (repository.side_bar_visible || orientation == Orientation::Across);
         let (id, icon, label, shortcut) = match view {
             SideView::Explorer => ("activity-explorer", Codicon::Files, "资源管理器", "⇧⌘E"),
+            SideView::Search => ("activity-search", Codicon::SearchLarge, "搜索", "⇧⌘F"),
             SideView::SourceControl => ("activity-scm", Codicon::SourceControl, "源代码管理", "⌃⇧G"),
         };
         // VS Code's activity tooltip: the view's name and its keybinding.

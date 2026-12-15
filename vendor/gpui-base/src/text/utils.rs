@@ -1,3 +1,4 @@
+// Modified by Whit; its patches/ folder holds the changes.
 use std::sync::Arc;
 
 use data_url::DataUrl;
@@ -46,7 +47,7 @@ pub(super) fn list_item_prefix(
 /// decode. Anything else (another scheme, a non-image body, malformed
 /// base64) yields `None`, and the caller keeps the URL URI-backed so GPUI's
 /// own loader reports the failure.
-pub(super) fn data_url_image(url: &str) -> Option<Arc<Image>> {
+pub fn data_url_image(url: &str) -> Option<Arc<Image>> {
     let data_url = DataUrl::process(url).ok()?;
     let mime = data_url.mime_type();
     let format = ImageFormat::from_mime_type(&format!("{}/{}", mime.type_, mime.subtype))?;

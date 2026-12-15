@@ -16,7 +16,7 @@ use super::{
 use crate::{
     codicons::Codicon, file_icons,
     CloseActiveTab, CloseAllTabs, CloseAllTabsInGroup, CloseOtherTabs, CloseSavedTabs, CopyPath,
-    CopyRelativePath, KeepTab, RevealInFinder, TogglePinTab,
+    CopyRelativePath, KeepTab, OpenMarkdownPreview, RevealInFinder, TogglePinTab,
 };
 
 /// What the path keys act on.
@@ -55,6 +55,7 @@ impl TabCommand {
             Self::CloseAll => Box::new(CloseAllTabsInGroup),
             Self::CopyPath => Box::new(CopyPath),
             Self::CopyRelativePath => Box::new(CopyRelativePath),
+            Self::OpenPreview => Box::new(OpenMarkdownPreview),
             Self::RevealInFinder => Box::new(RevealInFinder),
             Self::KeepOpen => Box::new(KeepTab),
             Self::Pin | Self::Unpin => Box::new(TogglePinTab),
@@ -114,6 +115,11 @@ impl Workbench {
             TabCommand::CloseAll => self.close_all(Ask::EachInTurn, window, cx),
             TabCommand::CopyPath => self.copy_path(target, false, cx),
             TabCommand::CopyRelativePath => self.copy_path(target, true, cx),
+            TabCommand::OpenPreview => {
+                if let Some(path) = self.disk_path(target) {
+                    self.open_markdown_preview(path.into(), None, window, cx);
+                }
+            }
             TabCommand::RevealInFinder => self.reveal_in_finder(target, cx),
             TabCommand::RevealInExplorer => self.reveal_tab_in_explorer(target, window, cx),
             TabCommand::KeepOpen => self.keep_tab(target, cx),
@@ -239,13 +245,14 @@ impl Workbench {
     }
 
     /// The file a tab shows on disk: a diff's right side, a version's file.
-    fn disk_path(&self, key: &TabKey) -> Option<PathBuf> {
+    pub(super) fn disk_path(&self, key: &TabKey) -> Option<PathBuf> {
         match key {
             TabKey::File(path) | TabKey::SaveConflict(path) => Some(path.to_path_buf()),
             TabKey::Diff { path, .. } | TabKey::Revision { path, .. } | TabKey::Compare { right: path, .. } => {
                 Some(self.repository.as_ref()?.root.join(path.as_ref()))
             }
-            TabKey::Commit { .. } | TabKey::Settings | TabKey::Output(_) => None,
+            // VS Code gives the preview a resource of its own, on no disk.
+            TabKey::Commit { .. } | TabKey::Settings | TabKey::Output(_) | TabKey::ReplacePreview(_) => None,
         }
     }
 
@@ -473,6 +480,8 @@ impl Workbench {
             TabKey::SaveConflict(path) => {
                 return self.compare_save_conflict(path.clone(), window, cx);
             }
+            // Its results went with the tab.
+            TabKey::ReplacePreview(_) => return self.reopen_closed_tab(&crate::ReopenClosedTab, window, cx),
             key => self.open_tab_with_suffix(key.clone(), OpenAs::Open, closed.suffix, window, cx),
         }
         self.editors.group.reopen(closed);

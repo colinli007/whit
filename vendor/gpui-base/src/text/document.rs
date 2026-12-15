@@ -1,5 +1,6 @@
+// Modified by Whit; its patches/ folder holds the changes.
 use gpui::{
-    App, IntoElement, ListState, ParentElement as _, SharedString, Styled as _, Window, div,
+    App, IntoElement, ListState, ParentElement as _, SharedString, Styled as _, Window, div, px,
 };
 
 use std::{
@@ -245,6 +246,13 @@ impl ParsedDocument {
         cx: &mut App,
     ) -> impl IntoElement {
         let Some(list_state) = list_state else {
+            if let Some(layout) = node_cx.style.document_layout() {
+                return div()
+                    .px(layout.padding_x)
+                    .children((0..self.blocks.len()).map(|ix| {
+                        layout.render_row(&self.blocks, ix, px(0.), node_cx, window, cx)
+                    }));
+            }
             let blocks_len = self.blocks.len();
             return div().children(self.blocks.iter().enumerate().map(move |(ix, node)| {
                 let is_last = ix + 1 == blocks_len;
@@ -273,12 +281,26 @@ impl ParsedDocument {
         if list_state.item_count() != blocks.len() {
             list_state.reset(blocks.len());
         }
+        let padding_x = node_cx
+            .style
+            .document_layout()
+            .map_or(px(0.), |layout| layout.padding_x);
 
         div().size_full().child(
             gpui::list(list_state, {
                 let node_cx = node_cx.clone();
                 let blocks = blocks.clone();
                 move |ix, window, cx| {
+                    if let Some(layout) = node_cx.style.document_layout() {
+                        return layout.render_row(
+                            &blocks,
+                            ix,
+                            node_cx.viewport_height,
+                            &node_cx,
+                            window,
+                            cx,
+                        );
+                    }
                     let is_last = ix + 1 == blocks.len();
                     let (is_first, prev) = flow_position(&blocks, ix);
                     blocks[ix]
@@ -297,6 +319,7 @@ impl ParsedDocument {
                         .into_any_element()
                 }
             })
+            .px(padding_x)
             .size_full(),
         )
     }

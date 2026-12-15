@@ -4,7 +4,7 @@
 use gpui_kit::*;
 
 use super::{SideView, Workbench};
-use crate::{FocusEditor, FocusSideBar, ShowExplorer, ShowSourceControl, ToggleSideBar, settings::ActivityBarLocation};
+use crate::{FocusEditor, FocusSideBar, ShowExplorer, ShowSearch, ShowSourceControl, ToggleSideBar, settings::ActivityBarLocation};
 
 impl Workbench {
     /// Whether this window shows a side bar: a repository's, not hidden.
@@ -35,6 +35,7 @@ impl Workbench {
             self.focus_active_tab(window, cx);
         }
         crate::app_menus::set_side_bar_visible(visible, cx);
+        self.sync_search_visible(cx);
         cx.notify();
     }
 
@@ -49,6 +50,7 @@ impl Workbench {
     pub(super) fn focus_side_bar(&mut self, _: &FocusSideBar, window: &mut Window, cx: &mut Context<Self>) {
         match self.repository.as_ref().map(|repository| repository.side_view) {
             Some(SideView::Explorer) => self.show_explorer(&ShowExplorer, window, cx),
+            Some(SideView::Search) => self.show_search(&ShowSearch, window, cx),
             Some(SideView::SourceControl) => self.show_source_control(&ShowSourceControl, window, cx),
             None => {}
         }
@@ -76,6 +78,8 @@ impl Workbench {
         let upright = Self::activity_bar_location(cx) == ActivityBarLocation::Default;
         if upright && repository.side_bar_visible && repository.side_view == view {
             self.set_side_bar_visible(false, window, cx);
+        } else if view == SideView::Search {
+            self.show_search(&ShowSearch, window, cx);
         } else {
             self.reveal_side_view(view, window, cx);
         }

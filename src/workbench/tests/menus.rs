@@ -75,11 +75,11 @@ async fn the_menus_follow_vs_code_s(cx: &mut TestAppContext) {
             "关闭窗口",
         ]
     );
-    assert_eq!(menu("编辑"), ["撤消", "恢复", "-", "剪切", "复制", "粘贴"]);
+    assert_eq!(menu("编辑"), ["撤消", "恢复", "-", "剪切", "复制", "粘贴", "-", "在文件中查找", "在文件中替换"]);
     assert_eq!(menu("选择"), ["全选"]);
     assert_eq!(
         menu("查看"),
-        ["外观 ▸ [\"主侧边栏\"]", "-", "资源管理器", "源代码管理"]
+        ["外观 ▸ [\"主侧边栏\"]", "-", "资源管理器", "搜索", "源代码管理"]
     );
     assert_eq!(menu("转到"), ["切换编辑器 ▸ [\"下一个编辑器\", \"上一个编辑器\"]"]);
     assert_eq!(menu("窗口"), ["最小化", "缩放", "-", "全部置于顶层"]);
@@ -94,6 +94,9 @@ async fn the_menus_follow_vs_code_s(cx: &mut TestAppContext) {
         (Box::new(crate::ToggleSideBar), "cmd-b"),
         (Box::new(crate::OpenRecent), "ctrl-r"),
         (Box::new(crate::OpenFileFolder), "cmd-o"),
+        (Box::new(crate::FindInFiles), "shift-cmd-f"),
+        (Box::new(crate::ReplaceInFiles), "shift-cmd-h"),
+        (Box::new(crate::ShowSearch), "shift-cmd-f"),
     ] {
         let key = cx.update(|cx| {
             key.split(' ')

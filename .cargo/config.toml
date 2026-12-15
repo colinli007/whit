@@ -1,0 +1,4 @@
+# The search's PCRE2 is built from the crate's source and linked in, never
+# taken from a Homebrew copy the user may not have.
+[env]
+PCRE2_SYS_STATIC = "1"

@@ -17,7 +17,7 @@ use super::{
     confirm::ask,
     editor_group::{Rev, TabKey},
     file_name, paths_of,
-    scm_selection::Row,
+    scm_panel::Row,
 };
 use crate::git::{self, ChangeGroup, ChangedFile, StatusLetter};
 

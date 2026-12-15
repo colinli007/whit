@@ -10,13 +10,16 @@ the 1.118 packs need VS Code ^1.118.1). VS Code shows a string as:
 - the git extension's commands: `package.nls.json` keys, translated by the
   pack's `package` section of `vscode.git.i18n.json`;
 - the git extension's messages: the English text of each `l10n.t(...)` call
-  is itself the key into that file's `bundle` section; English when missing.
+  is itself the key into that file's `bundle` section; English when missing;
+- the Markdown extension's commands: as the git extension's, from
+  `vscode.markdown-language-features.i18n.json`.
 
 `scripts/vscode_strings.json` records where each Whit literal comes from:
 
     {"core": "<module>#<key>"}          VS Code's own string
     {"git": "<package.nls key>"}        a git extension command title
     {"git_message": "<English>"}        a git extension message
+    {"markdown": "<package.nls key>"}   a Markdown extension command title
     {"hardcoded": "<where>"}            English VS Code writes without l10n
     {"whit": "<why>"}                   Whit's own text, no VS Code counterpart
 
@@ -102,6 +105,16 @@ def language_pack():
     return marker.parent
 
 
+def extension_package(pack, name):
+    """(English, shown) of each `package.nls.json` key of a built-in extension."""
+    translated = json.loads((pack / f"extensions/vscode.{name}.i18n.json").read_text())["contents"]["package"]
+    strings = {}
+    for key, text in json.loads((VSCODE_APP / f"extensions/{name}/package.nls.json").read_text()).items():
+        text = text if isinstance(text, str) else text.get("message", "")
+        strings[key] = (text, translated.get(key, text))
+    return strings
+
+
 class VsCode:
     """What VS Code shows for each source."""
 
@@ -110,12 +123,9 @@ class VsCode:
         keys = [(module, key) for module, ks in json.loads((VSCODE_APP / "out/nls.keys.json").read_text()) for key in ks]
         core = json.loads((pack / "main.i18n.json").read_text())["contents"]
         self.core = {f"{m}#{k}": (english[i], core.get(m, {}).get(k, english[i])) for i, (m, k) in enumerate(keys)}
+        self.git = extension_package(pack, "git")
+        self.markdown = extension_package(pack, "markdown-language-features")
         git = json.loads((pack / "extensions/vscode.git.i18n.json").read_text())["contents"]
-        package = json.loads((VSCODE_APP / "extensions/git/package.nls.json").read_text())
-        self.git = {}
-        for key, text in package.items():
-            text = text if isinstance(text, str) else text.get("message", "")
-            self.git[key] = (text, git["package"].get(key, text))
         self.git_source = (VSCODE_APP / "extensions/git/dist/main.js").read_text()
         self.git_messages = {}
         for quote, body in GIT_MESSAGE.findall(self.git_source):
@@ -132,6 +142,9 @@ class VsCode:
         if "git" in source:
             hit = self.git.get(source["git"])
             return hit or f"no git command title {source['git']}"
+        if "markdown" in source:
+            hit = self.markdown.get(source["markdown"])
+            return hit or f"no Markdown command title {source['markdown']}"
         if "git_message" in source:
             english = source["git_message"]
             if english not in self.git_messages:
@@ -148,6 +161,8 @@ class VsCode:
             yield {"core": key}, english, shown
         for key, (english, shown) in self.git.items():
             yield {"git": key}, english, shown
+        for key, (english, shown) in self.markdown.items():
+            yield {"markdown": key}, english, shown
         for english, shown in self.git_messages.items():
             yield {"git_message": english}, english, shown
 

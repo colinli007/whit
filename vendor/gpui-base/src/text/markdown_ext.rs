@@ -1,3 +1,4 @@
+// Modified by Whit; its patches/ folder holds the changes.
 use std::{
     any::Any,
     collections::HashMap,
@@ -249,6 +250,7 @@ impl PartialEq for MarkdownNode {
 pub struct MarkdownExtensions {
     enable_mdx: bool,
     enable_frontmatter: bool,
+    enable_line_breaks: bool,
     block_parsers: Vec<Arc<MarkdownBlockParserFn>>,
     block_renderers: HashMap<SharedString, Arc<MarkdownBlockRenderFn>>,
     inline_parsers: Vec<Arc<MarkdownInlineParserFn>>,
@@ -277,6 +279,18 @@ impl MarkdownExtensions {
         self.enable_frontmatter = true;
         self.bump_revision();
         self
+    }
+
+    /// Keeps the line breaks inside a paragraph, which CommonMark reflows as
+    /// spaces, as GitHub does in comments.
+    pub fn line_breaks(mut self) -> Self {
+        self.enable_line_breaks = true;
+        self.bump_revision();
+        self
+    }
+
+    pub(crate) fn keeps_line_breaks(&self) -> bool {
+        self.enable_line_breaks
     }
 
     /// Enable MDX JSX/expression constructs.
@@ -412,6 +426,7 @@ impl MarkdownExtensions {
         self.parser_revision == other.parser_revision
             && self.enable_mdx == other.enable_mdx
             && self.enable_frontmatter == other.enable_frontmatter
+            && self.enable_line_breaks == other.enable_line_breaks
             && self.block_parsers.len() == other.block_parsers.len()
             && self.block_renderers.len() == other.block_renderers.len()
             && self.inline_parsers.len() == other.inline_parsers.len()

@@ -38,6 +38,9 @@ pub(crate) enum TabKey {
     /// changed on disk: VS Code's 「解决保存冲突」 diff, by the file's
     /// absolute path; read-only.
     SaveConflict(Arc<Path>),
+    /// A file against what replacing its search results would make of it, VS
+    /// Code's replace preview, by its absolute path; read-only.
+    ReplacePreview(Arc<Path>),
     /// Two files of the open repository side by side, read-only: VS
     /// Code's 「与已选项目进行比较」, the one picked first on the left. The
     /// paths are relative to the root; swapping them is another tab.
@@ -408,6 +411,9 @@ mod tests {
                 TabKey::Compare { left, right } => format!("{left} <> {right}"),
                 TabKey::SaveConflict(path) => {
                     format!("{} (conflict)", display_path(path, Some(Path::new("/repo")), None))
+                }
+                TabKey::ReplacePreview(path) => {
+                    format!("{} (preview)", display_path(path, Some(Path::new("/repo")), None))
                 }
                 TabKey::Settings => "settings".to_owned(),
                 TabKey::Output(output) => output.title(),

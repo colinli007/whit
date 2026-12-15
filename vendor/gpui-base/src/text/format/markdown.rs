@@ -1,3 +1,4 @@
+// Modified by Whit; its patches/ folder holds the changes.
 use std::{collections::BTreeMap, ops::Range, sync::Arc};
 
 use gpui::SharedString;
@@ -219,6 +220,8 @@ fn inline_html_mark(name: &str, attrs: &str) -> Option<TextMark> {
         "em" | "i" => TextMark::default().italic(),
         "u" => TextMark::default().underline(),
         "s" | "del" | "strike" => TextMark::default().strikethrough(),
+        "code" => TextMark::default().code(),
+        "kbd" => TextMark::default().keyboard(),
         "mark" => {
             let color = super::html::mark_color_from_values(
                 inline_html_attr(attrs, "color"),
@@ -786,8 +789,32 @@ fn parse_paragraph(
             // so a CRLF document still carries its carriage return here. Take
             // the CR with the newline: dropping only the newline would strand
             // the CR in the middle of the reflowed line.
-            text = val.value.replace("\r\n", " ").replace(['\n', '\r'], " ");
-            paragraph.push(mapped_inline(source, text.clone(), node, cx))
+            let line_break = if cx.markdown_extensions.keeps_line_breaks() {
+                "\n"
+            } else {
+                " "
+            };
+            text = val
+                .value
+                .replace("\r\n", line_break)
+                .replace(['\n', '\r'], line_break);
+            // HTML collapses the spaces that start a line, here after `<br>`.
+            let starts_line = paragraph
+                .children
+                .last()
+                .is_some_and(|last| last.text.ends_with('\n'));
+            let indent = if starts_line {
+                text.len() - text.trim_start_matches(' ').len()
+            } else {
+                0
+            };
+            text.drain(..indent);
+            let span = node.position().map(|position| Span {
+                start: cx.offset + position.start.offset + indent,
+                end: cx.offset + position.end.offset,
+            });
+            let segments = source_segments(source, &text, span, cx.offset, true);
+            paragraph.push(InlineNode::new(text.clone()).source_segments(segments))
         }
         Node::Emphasis(val) => {
             text = merge_children_with_mark(
@@ -1166,10 +1193,22 @@ fn ast_to_node(source: &str, value: mdast::Node, cx: &mut NodeContext) -> BlockN
             }
         }
         Node::List(list) => {
+            // Looseness is the whole list's: one blank line between or within
+            // its items makes the text of every item a paragraph.
+            let loose = list.spread
+                || list
+                    .children
+                    .iter()
+                    .any(|item| matches!(item, Node::ListItem(item) if item.spread));
             let children = list
                 .children
                 .into_iter()
-                .map(|c| ast_to_node(source, c, cx))
+                .map(|mut item| {
+                    if let Node::ListItem(item) = &mut item {
+                        item.spread = loose;
+                    }
+                    ast_to_node(source, item, cx)
+                })
                 .collect();
             BlockNode::List {
                 ordered: list.ordered,
@@ -2640,7 +2679,7 @@ mod tests {
         let source = "a <strong>b *c* <em>d</em></strong> e <b>f</b> <i>g</i> <del>h</del> <br> <strong>unclosed";
         let mut cx = NodeContext::default();
         let document = parse(source, &mut cx).unwrap();
-        assert_eq!(document.text(), "a b c d e f g h \n unclosed\n");
+        assert_eq!(document.text(), "a b c d e f g h \nunclosed\n");
         let BlockNode::Paragraph(paragraph) = &document.blocks[0] else {
             panic!()
         };
@@ -2660,6 +2699,50 @@ mod tests {
         };
         assert_eq!(marked(|mark| mark.italic), ["c", "d", "g"]);
         assert_eq!(marked(|mark| mark.strikethrough), ["h"]);
+    }
+
+    #[test]
+    fn a_line_after_a_break_starts_without_its_spaces() {
+        let source = "one <br>  two\nthree";
+        let document = parse(source, &mut NodeContext::default()).unwrap();
+        assert_eq!(document.text(), "one \ntwo three\n");
+        let BlockNode::Paragraph(paragraph) = &document.blocks[0] else {
+            panic!()
+        };
+        // The text left still knows where it is in the source.
+        let last = paragraph.children.last().unwrap();
+        let start = last.source_segments.first().unwrap().source.start;
+        assert_eq!(&source[start..start + 3], "two");
+    }
+
+    #[test]
+    fn line_breaks_are_kept_when_asked_for() {
+        let text = |extensions: MarkdownExtensions| {
+            let mut cx = NodeContext {
+                markdown_extensions: extensions.into(),
+                ..Default::default()
+            };
+            parse("one\r\ntwo\n three", &mut cx).unwrap().text()
+        };
+        assert_eq!(text(MarkdownExtensions::default()), "one two three\n");
+        assert_eq!(
+            text(MarkdownExtensions::default().line_breaks()),
+            "one\ntwo\nthree\n"
+        );
+    }
+
+    #[test]
+    fn a_key_is_code_of_its_own_look() {
+        let document = parse("<kbd>K</kbd> `k`", &mut NodeContext::default()).unwrap();
+        let BlockNode::Paragraph(paragraph) = &document.blocks[0] else {
+            panic!()
+        };
+        let marks: Vec<(bool, bool)> = paragraph
+            .children
+            .iter()
+            .flat_map(|node| node.marks.iter().map(|(_, mark)| (mark.code, mark.keyboard)))
+            .collect();
+        assert_eq!(marks, [(true, true), (true, false)]);
     }
 
     fn highlight_runs(paragraph: &Paragraph) -> Vec<(String, gpui::Hsla)> {

@@ -1,0 +1,2960 @@
+diff --git a/src/text/document.rs b/src/text/document.rs
+index 0c06ffd..50c6450 100644
+--- a/src/text/document.rs
++++ b/src/text/document.rs
+@@ -1,5 +1,6 @@
++// Modified by Whit; its patches/ folder holds the changes.
+ use gpui::{
+-    App, IntoElement, ListState, ParentElement as _, SharedString, Styled as _, Window, div,
++    App, IntoElement, ListState, ParentElement as _, SharedString, Styled as _, Window, div, px,
+ };
+ 
+ use std::{
+@@ -245,6 +246,13 @@ impl ParsedDocument {
+         cx: &mut App,
+     ) -> impl IntoElement {
+         let Some(list_state) = list_state else {
++            if let Some(layout) = node_cx.style.document_layout() {
++                return div()
++                    .px(layout.padding_x)
++                    .children((0..self.blocks.len()).map(|ix| {
++                        layout.render_row(&self.blocks, ix, px(0.), node_cx, window, cx)
++                    }));
++            }
+             let blocks_len = self.blocks.len();
+             return div().children(self.blocks.iter().enumerate().map(move |(ix, node)| {
+                 let is_last = ix + 1 == blocks_len;
+@@ -273,12 +281,26 @@ impl ParsedDocument {
+         if list_state.item_count() != blocks.len() {
+             list_state.reset(blocks.len());
+         }
++        let padding_x = node_cx
++            .style
++            .document_layout()
++            .map_or(px(0.), |layout| layout.padding_x);
+ 
+         div().size_full().child(
+             gpui::list(list_state, {
+                 let node_cx = node_cx.clone();
+                 let blocks = blocks.clone();
+                 move |ix, window, cx| {
++                    if let Some(layout) = node_cx.style.document_layout() {
++                        return layout.render_row(
++                            &blocks,
++                            ix,
++                            node_cx.viewport_height,
++                            &node_cx,
++                            window,
++                            cx,
++                        );
++                    }
+                     let is_last = ix + 1 == blocks.len();
+                     let (is_first, prev) = flow_position(&blocks, ix);
+                     blocks[ix]
+@@ -297,6 +319,7 @@ impl ParsedDocument {
+                         .into_any_element()
+                 }
+             })
++            .px(padding_x)
+             .size_full(),
+         )
+     }
+diff --git a/src/text/document_layout.rs b/src/text/document_layout.rs
+new file mode 100644
+index 0000000..ef1b10c
+--- /dev/null
++++ b/src/text/document_layout.rs
+@@ -0,0 +1,525 @@
++//! Lays a text view's blocks out the way a browser lays out an HTML page:
++//! adjacent vertical margins collapse, list markers hang in the indent, and a
++//! table is as wide as its content.
++//!
++//! The default layout spaces blocks by a gap that depends on what they are
++//! next to, with sizes proportional to the body text. A view that has to look
++//! like a page drawn from a style sheet sets [`DocumentLayout`] instead, with
++//! the lengths of that style sheet.
++
++use gpui::{
++    AnyElement, App, Div, FontWeight, InteractiveElement as _, IntoElement as _, ParentElement as _,
++    Pixels, StatefulInteractiveElement as _, Styled as _, Window, div,
++    prelude::FluentBuilder as _, px, relative,
++};
++
++use super::{
++    TaskToggleEvent,
++    document::NodeRenderOptions,
++    node::{BlockNode, NodeContext, task_checkbox},
++    stream_fade::TextLeafKey,
++    utils::ordered_list_ordinal,
++};
++use crate::StyledExt as _;
++
++/// The lengths of a page's style sheet, set with
++/// [`TextViewStyle::with_document_layout`](super::TextViewStyle::with_document_layout).
++///
++/// Margins are vertical and collapse as in CSS: between two blocks there is
++/// the larger of the lower margin of the first and the upper margin of the
++/// second, and a container without padding of its own hands its first and
++/// last child's margin on to the blocks around it.
++#[derive(Clone, Debug, Default, PartialEq)]
++pub struct DocumentLayout {
++    /// Room above the first block.
++    pub padding_top: Pixels,
++    /// Room on either side of the blocks. It scrolls with them and takes the
++    /// wheel, unlike a padding of the view.
++    pub padding_x: Pixels,
++    /// Lets a scrollable view scroll on until only this much of the
++    /// document's end is left in it.
++    pub scroll_beyond_end: Option<Pixels>,
++    /// The margins above and below headings of level 1 to 6.
++    pub heading_margins: [(Pixels, Pixels); 6],
++    /// The margin below a paragraph.
++    pub paragraph_margin: Pixels,
++    /// The margin below a list. In a list's items, paragraphs and further lists
++    /// have none.
++    pub list_margin: Pixels,
++    /// How far a list's text is set in. The markers hang in this room.
++    pub list_indent: Pixels,
++    /// The margin below a block quote.
++    pub blockquote_margin: Pixels,
++    /// The margins above and below a table.
++    pub table_margins: (Pixels, Pixels),
++    /// Draws lines between a table's columns, not only between its rows.
++    pub table_column_lines: bool,
++    /// The margin below a code block.
++    pub code_block_margin: Pixels,
++    /// The margin above and below a horizontal rule.
++    pub rule_margin: Pixels,
++    /// How thick a horizontal rule is.
++    pub rule_height: Pixels,
++}
++
++/// A block's margins, its children's collapsed into them.
++#[derive(Clone, Copy, Default)]
++struct Margins {
++    top: Pixels,
++    bottom: Pixels,
++}
++
++impl DocumentLayout {
++    /// The room between the top-level block at `ix` and the one before it.
++    pub(super) fn gap_above(&self, blocks: &[BlockNode], ix: usize) -> Pixels {
++        self.gap(blocks, ix, false)
++    }
++
++    /// The room above `siblings[ix]`, which are in a list's item or not.
++    fn gap(&self, siblings: &[BlockNode], ix: usize, in_list: bool) -> Pixels {
++        if siblings[ix].draws_nothing() {
++            return px(0.);
++        }
++        let top = self.margins(&siblings[ix], in_list).top;
++        (0..ix)
++            .rev()
++            .find(|ix| !siblings[*ix].draws_nothing())
++            .map_or(top, |prev| {
++                top.max(self.margins(&siblings[prev], in_list).bottom)
++            })
++    }
++
++    fn margins(&self, block: &BlockNode, in_list: bool) -> Margins {
++        let below = |bottom| Margins {
++            top: px(0.),
++            bottom,
++        };
++        match block {
++            BlockNode::Heading { level, .. } => {
++                let (top, bottom) = self.heading_margins[(*level as usize).clamp(1, 6) - 1];
++                Margins { top, bottom }
++            }
++            BlockNode::Paragraph(_) if in_list => Margins::default(),
++            BlockNode::Paragraph(_) => below(self.paragraph_margin),
++            BlockNode::List { children, .. } => {
++                let inner = self.collapsed(children, false);
++                Margins {
++                    top: inner.top,
++                    bottom: if in_list {
++                        inner.bottom
++                    } else {
++                        inner.bottom.max(self.list_margin)
++                    },
++                }
++            }
++            BlockNode::ListItem { children, .. } => self.collapsed(children, true),
++            BlockNode::Root { children, .. } | BlockNode::Surface { children, .. } => {
++                self.collapsed(children, false)
++            }
++            BlockNode::Blockquote { .. } => below(self.blockquote_margin),
++            BlockNode::CodeBlock(_) => below(self.code_block_margin),
++            BlockNode::Table(_) => Margins {
++                top: self.table_margins.0,
++                bottom: self.table_margins.1,
++            },
++            BlockNode::HorizontalRule { .. } => Margins {
++                top: self.rule_margin,
++                bottom: self.rule_margin,
++            },
++            BlockNode::Custom { .. }
++            | BlockNode::Break { .. }
++            | BlockNode::Definition { .. }
++            | BlockNode::Unknown => Margins::default(),
++        }
++    }
++
++    /// The margins a container takes over from its first and last child.
++    fn collapsed(&self, children: &[BlockNode], in_list: bool) -> Margins {
++        let visible = |ix: &usize| !children[*ix].draws_nothing();
++        Margins {
++            top: (0..children.len())
++                .find(visible)
++                .map_or(px(0.), |ix| self.margins(&children[ix], in_list).top),
++            bottom: (0..children.len())
++                .rev()
++                .find(visible)
++                .map_or(px(0.), |ix| self.margins(&children[ix], in_list).bottom),
++        }
++    }
++
++    /// Renders the top-level block at `ix`, its row reaching up to the block
++    /// before it. `viewport_height` is the height it scrolls in.
++    pub(super) fn render_row(
++        &self,
++        blocks: &[BlockNode],
++        ix: usize,
++        viewport_height: Pixels,
++        node_cx: &NodeContext,
++        window: &mut Window,
++        cx: &mut App,
++    ) -> AnyElement {
++        div()
++            .w_full()
++            .min_w_0()
++            .pt(self.room_above(blocks, ix))
++            .pb(self.room_below(blocks, ix, viewport_height))
++            .child(self.render_block(&blocks[ix], ix, 0, node_cx, window, cx))
++            .into_any_element()
++    }
++
++    /// The part of the row of `blocks[ix]` above the block itself.
++    pub(super) fn room_above(&self, blocks: &[BlockNode], ix: usize) -> Pixels {
++        let padding = if ix == 0 { self.padding_top } else { px(0.) };
++        padding + self.gap_above(blocks, ix)
++    }
++
++    /// The part of the row of `blocks[ix]` below the block itself.
++    pub(super) fn room_below(
++        &self,
++        blocks: &[BlockNode],
++        ix: usize,
++        viewport_height: Pixels,
++    ) -> Pixels {
++        if ix + 1 < blocks.len() {
++            return px(0.);
++        }
++        self.scroll_beyond_end
++            .map_or(px(0.), |rest| viewport_height - rest)
++            .max(self.margins(&blocks[ix], false).bottom)
++    }
++
++    /// Renders blocks below each other, their margins collapsed.
++    fn render_flow(
++        &self,
++        blocks: &[BlockNode],
++        in_list: bool,
++        depth: usize,
++        node_cx: &NodeContext,
++        window: &mut Window,
++        cx: &mut App,
++    ) -> Vec<Div> {
++        let first = blocks.iter().position(|block| !block.draws_nothing());
++        (first.unwrap_or(blocks.len())..blocks.len())
++            .filter(|ix| !blocks[*ix].draws_nothing())
++            .map(|ix| {
++                let gap = if Some(ix) == first {
++                    // Handed on to the container.
++                    px(0.)
++                } else {
++                    self.gap(blocks, ix, in_list)
++                };
++                div()
++                    .w_full()
++                    .min_w_0()
++                    .pt(gap)
++                    .child(self.render_block(&blocks[ix], ix, depth, node_cx, window, cx))
++            })
++            .collect()
++    }
++
++    /// Renders a block without its margins. `depth` is how many lists it is in.
++    fn render_block(
++        &self,
++        block: &BlockNode,
++        ix: usize,
++        depth: usize,
++        node_cx: &NodeContext,
++        window: &mut Window,
++        cx: &mut App,
++    ) -> AnyElement {
++        let style = &node_cx.style;
++        match block {
++            BlockNode::Root { children, .. } | BlockNode::Surface { children, .. } => div()
++                .w_full()
++                .min_w_0()
++                .children(self.render_flow(children, false, depth, node_cx, window, cx))
++                .into_any_element(),
++            BlockNode::Heading {
++                level,
++                children,
++                span,
++            } => div()
++                .w_full()
++                .min_w_0()
++                .whitespace_normal()
++                .font_weight(FontWeight::SEMIBOLD)
++                .refine_style(&style.heading(*level))
++                .child(children.render(
++                    span.map(|span| TextLeafKey::block(span.start)),
++                    node_cx,
++                    window,
++                    cx,
++                ))
++                .into_any_element(),
++            BlockNode::Blockquote { children, .. } => {
++                // A table measures its text while rendering, before the quote
++                // applies its text style.
++                let text = style.blockquote_style().text.clone();
++                let children = window.with_text_style(Some(text), |window| {
++                    self.render_flow(children, false, depth, node_cx, window, cx)
++                });
++                div()
++                    .w_full()
++                    .min_w_0()
++                    .refine_style(style.blockquote_style())
++                    .children(children)
++                    .into_any_element()
++            }
++            BlockNode::List {
++                children,
++                ordered,
++                start,
++                ..
++            } => {
++                let mut items = Vec::with_capacity(children.len());
++                let mut ordinal = 0;
++                for (ix, item) in children.iter().enumerate() {
++                    if !item.is_list_item() {
++                        continue;
++                    }
++                    let marker = if *ordered {
++                        Marker::Ordinal(ordered_list_ordinal(*start, ordinal))
++                    } else {
++                        Marker::Bullet(depth)
++                    };
++                    ordinal += 1;
++                    let gap = if ordinal == 1 {
++                        px(0.)
++                    } else {
++                        self.gap(children, ix, false)
++                    };
++                    items.push(div().w_full().min_w_0().pt(gap).child(
++                        self.render_list_item(item, marker, depth + 1, node_cx, window, cx),
++                    ));
++                }
++                div()
++                    .w_full()
++                    .min_w_0()
++                    .pl(self.list_indent)
++                    .children(items)
++                    .into_any_element()
++            }
++            BlockNode::HorizontalRule { .. } => div()
++                .w_full()
++                .h(self.rule_height)
++                .bg(style.border())
++                .into_any_element(),
++            block => block.render_block(
++                NodeRenderOptions {
++                    ix,
++                    // Its margin is drawn by the flow.
++                    is_last: true,
++                    is_first: true,
++                    ..Default::default()
++                },
++                node_cx,
++                window,
++                cx,
++            ),
++        }
++    }
++
++    fn render_list_item(
++        &self,
++        item: &BlockNode,
++        marker: Marker,
++        depth: usize,
++        node_cx: &NodeContext,
++        window: &mut Window,
++        cx: &mut App,
++    ) -> Div {
++        let BlockNode::ListItem {
++            children,
++            checked,
++            task_marker,
++            span,
++            ..
++        } = item
++        else {
++            return div();
++        };
++        let marker = match checked {
++            Some(checked) => {
++                let checkbox = task_checkbox(*checked, &node_cx.style);
++                let toggle = node_cx
++                    .task_toggle_handler
++                    .clone()
++                    .zip(*span)
++                    .zip(*task_marker);
++                div()
++                    .h(window.line_height())
++                    .flex()
++                    .items_center()
++                    .pr(px(7.))
++                    .child(match toggle {
++                        Some(((handler, item), marker)) => {
++                            let event = TaskToggleEvent::new(
++                                !checked,
++                                item.start..item.end,
++                                marker.start..marker.end,
++                            );
++                            checkbox
++                                .id(("task-toggle", item.start))
++                                .on_click(move |_, window, cx| {
++                                    crate::TextSelection::end(window, cx);
++                                    cx.stop_propagation();
++                                    handler(&event, window, cx);
++                                })
++                                .into_any_element()
++                        }
++                        None => checkbox.into_any_element(),
++                    })
++            }
++            None => marker.render(window),
++        };
++
++        div()
++            .relative()
++            .w_full()
++            .min_w_0()
++            // An item without content is as high as its marker.
++            .min_h(window.line_height())
++            .child(
++                div()
++                    .absolute()
++                    .top_0()
++                    .right(relative(1.))
++                    .refine_style(node_cx.style.list_style())
++                    .child(marker),
++            )
++            .children(self.render_flow(
++                children,
++                true,
++                depth,
++                node_cx,
++                window,
++                cx,
++            ))
++    }
++}
++
++/// What hangs in the indent beside a list item.
++enum Marker {
++    Ordinal(u32),
++    /// The bullet of a list in this many others.
++    Bullet(usize),
++}
++
++impl Marker {
++    /// Drawn as Chromium draws `list-style-position: outside`: the number
++    /// ends with its own space before the text, the bullet is a shape whose
++    /// size and distance follow the font's ascent.
++    fn render(&self, window: &Window) -> Div {
++        let line_height = window.line_height();
++        let text_style = window.text_style();
++        let font_size = text_style.font_size.to_pixels(window.rem_size());
++        match self {
++            Self::Ordinal(ordinal) => div()
++                .whitespace_nowrap()
++                .pr(font_size * 0.28)
++                .child(format!("{ordinal}.")),
++            Self::Bullet(depth) => {
++                let font = window.text_system().resolve_font(&text_style.font());
++                let ascent = window.text_system().ascent(font, font_size).round();
++                let descent = window.text_system().descent(font, font_size).abs().round();
++                // `ListMarker::RelativeSymbolMarkerRect`.
++                let offset = (ascent * (2. / 3.)).floor();
++                let size = ((offset + px(1.)) / 2.).floor();
++                let top = ((ascent - offset) * 1.5).floor();
++                let half_leading = (line_height - ascent - descent) / 2.;
++                div()
++                    .pt((half_leading + top).round())
++                    .pr(px(8.))
++                    .child(
++                        div()
++                            .flex_none()
++                            .size(size)
++                            .map(|bullet| match depth {
++                                0 => bullet.rounded_full().bg(text_style.color),
++                                1 => bullet
++                                    .rounded_full()
++                                    .border_1()
++                                    .border_color(text_style.color),
++                                _ => bullet.bg(text_style.color),
++                            }),
++                    )
++            }
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::text::format::markdown;
++
++    fn layout() -> DocumentLayout {
++        DocumentLayout {
++            padding_top: px(14.),
++            scroll_beyond_end: Some(px(22.)),
++            heading_margins: [(px(24.), px(16.)); 6],
++            paragraph_margin: px(16.),
++            list_margin: px(10.),
++            list_indent: px(40.),
++            blockquote_margin: px(16.),
++            table_margins: (px(10.), px(15.)),
++            code_block_margin: px(14.),
++            rule_margin: px(7.),
++            ..Default::default()
++        }
++    }
++
++    fn gaps(source: &str) -> Vec<f32> {
++        let document = markdown::parse(source, &mut NodeContext::default()).unwrap();
++        (0..document.blocks.len())
++            .map(|ix| f32::from(layout().gap_above(&document.blocks, ix)))
++            .collect()
++    }
++
++    #[test]
++    fn the_larger_of_two_adjacent_margins_is_the_gap() {
++        assert_eq!(
++            gaps("text\n\n## A\n\n### B\n\ntext\n\n---\n\ntext"),
++            [0., 24., 24., 16., 16., 7.]
++        );
++        assert_eq!(gaps("- a\n- b\n\ntext\n\n```\ncode\n```\n\n| a |\n| - |\n\nend")[1..], [
++            10., 16., 14., 15.
++        ]);
++    }
++
++    #[test]
++    fn a_container_hands_on_its_childrens_margins() {
++        assert_eq!(gaps("text\n\n- ## listed heading\n\ntext"), [0., 24., 16.]);
++        // Except a quote, which has room of its own around it.
++        assert_eq!(gaps("text\n\n> ## quoted heading\n\ntext"), [0., 16., 16.]);
++    }
++
++    #[test]
++    fn blocks_that_draw_nothing_take_no_room() {
++        assert_eq!(
++            gaps("text\n\n[ref]: https://example.com\n\ntext"),
++            [0., 0., 16.]
++        );
++    }
++
++    #[test]
++    fn the_items_of_a_list_follow_each_other() {
++        for source in ["- a\n  - b\n- c", "- a\n\n- b", "- a\n\n  - b\n\n- c"] {
++            let document = markdown::parse(source, &mut NodeContext::default()).unwrap();
++            let BlockNode::List { children, .. } = &document.blocks[0] else {
++                panic!("a list");
++            };
++            assert_eq!(layout().gap(children, 1, false), px(0.), "{source:?}");
++        }
++    }
++
++    #[test]
++    fn the_last_row_has_the_room_to_scroll_beyond_it() {
++        let document = markdown::parse("one\n\ntwo", &mut NodeContext::default()).unwrap();
++        let layout = layout();
++        assert_eq!(layout.room_below(&document.blocks, 0, px(500.)), px(0.));
++        assert_eq!(layout.room_below(&document.blocks, 1, px(500.)), px(478.));
++        assert_eq!(layout.room_below(&document.blocks, 1, px(0.)), px(16.));
++        assert_eq!(layout.room_above(&document.blocks, 0), px(14.));
++    }
++}
+diff --git a/src/text/format/markdown.rs b/src/text/format/markdown.rs
+index 88a0381..5ff29d9 100644
+--- a/src/text/format/markdown.rs
++++ b/src/text/format/markdown.rs
+@@ -1,3 +1,4 @@
++// Modified by Whit; its patches/ folder holds the changes.
+ use std::{collections::BTreeMap, ops::Range, sync::Arc};
+ 
+ use gpui::SharedString;
+@@ -219,6 +220,8 @@ fn inline_html_mark(name: &str, attrs: &str) -> Option<TextMark> {
+         "em" | "i" => TextMark::default().italic(),
+         "u" => TextMark::default().underline(),
+         "s" | "del" | "strike" => TextMark::default().strikethrough(),
++        "code" => TextMark::default().code(),
++        "kbd" => TextMark::default().keyboard(),
+         "mark" => {
+             let color = super::html::mark_color_from_values(
+                 inline_html_attr(attrs, "color"),
+@@ -786,8 +789,32 @@ fn parse_paragraph(
+             // so a CRLF document still carries its carriage return here. Take
+             // the CR with the newline: dropping only the newline would strand
+             // the CR in the middle of the reflowed line.
+-            text = val.value.replace("\r\n", " ").replace(['\n', '\r'], " ");
+-            paragraph.push(mapped_inline(source, text.clone(), node, cx))
++            let line_break = if cx.markdown_extensions.keeps_line_breaks() {
++                "\n"
++            } else {
++                " "
++            };
++            text = val
++                .value
++                .replace("\r\n", line_break)
++                .replace(['\n', '\r'], line_break);
++            // HTML collapses the spaces that start a line, here after `<br>`.
++            let starts_line = paragraph
++                .children
++                .last()
++                .is_some_and(|last| last.text.ends_with('\n'));
++            let indent = if starts_line {
++                text.len() - text.trim_start_matches(' ').len()
++            } else {
++                0
++            };
++            text.drain(..indent);
++            let span = node.position().map(|position| Span {
++                start: cx.offset + position.start.offset + indent,
++                end: cx.offset + position.end.offset,
++            });
++            let segments = source_segments(source, &text, span, cx.offset, true);
++            paragraph.push(InlineNode::new(text.clone()).source_segments(segments))
+         }
+         Node::Emphasis(val) => {
+             text = merge_children_with_mark(
+@@ -1166,10 +1193,22 @@ fn ast_to_node(source: &str, value: mdast::Node, cx: &mut NodeContext) -> BlockN
+             }
+         }
+         Node::List(list) => {
++            // Looseness is the whole list's: one blank line between or within
++            // its items makes the text of every item a paragraph.
++            let loose = list.spread
++                || list
++                    .children
++                    .iter()
++                    .any(|item| matches!(item, Node::ListItem(item) if item.spread));
+             let children = list
+                 .children
+                 .into_iter()
+-                .map(|c| ast_to_node(source, c, cx))
++                .map(|mut item| {
++                    if let Node::ListItem(item) = &mut item {
++                        item.spread = loose;
++                    }
++                    ast_to_node(source, item, cx)
++                })
+                 .collect();
+             BlockNode::List {
+                 ordered: list.ordered,
+@@ -2640,7 +2679,7 @@ mod tests {
+         let source = "a <strong>b *c* <em>d</em></strong> e <b>f</b> <i>g</i> <del>h</del> <br> <strong>unclosed";
+         let mut cx = NodeContext::default();
+         let document = parse(source, &mut cx).unwrap();
+-        assert_eq!(document.text(), "a b c d e f g h \n unclosed\n");
++        assert_eq!(document.text(), "a b c d e f g h \nunclosed\n");
+         let BlockNode::Paragraph(paragraph) = &document.blocks[0] else {
+             panic!()
+         };
+@@ -2662,6 +2701,50 @@ mod tests {
+         assert_eq!(marked(|mark| mark.strikethrough), ["h"]);
+     }
+ 
++    #[test]
++    fn a_line_after_a_break_starts_without_its_spaces() {
++        let source = "one <br>  two\nthree";
++        let document = parse(source, &mut NodeContext::default()).unwrap();
++        assert_eq!(document.text(), "one \ntwo three\n");
++        let BlockNode::Paragraph(paragraph) = &document.blocks[0] else {
++            panic!()
++        };
++        // The text left still knows where it is in the source.
++        let last = paragraph.children.last().unwrap();
++        let start = last.source_segments.first().unwrap().source.start;
++        assert_eq!(&source[start..start + 3], "two");
++    }
++
++    #[test]
++    fn line_breaks_are_kept_when_asked_for() {
++        let text = |extensions: MarkdownExtensions| {
++            let mut cx = NodeContext {
++                markdown_extensions: extensions.into(),
++                ..Default::default()
++            };
++            parse("one\r\ntwo\n three", &mut cx).unwrap().text()
++        };
++        assert_eq!(text(MarkdownExtensions::default()), "one two three\n");
++        assert_eq!(
++            text(MarkdownExtensions::default().line_breaks()),
++            "one\ntwo\nthree\n"
++        );
++    }
++
++    #[test]
++    fn a_key_is_code_of_its_own_look() {
++        let document = parse("<kbd>K</kbd> `k`", &mut NodeContext::default()).unwrap();
++        let BlockNode::Paragraph(paragraph) = &document.blocks[0] else {
++            panic!()
++        };
++        let marks: Vec<(bool, bool)> = paragraph
++            .children
++            .iter()
++            .flat_map(|node| node.marks.iter().map(|(_, mark)| (mark.code, mark.keyboard)))
++            .collect();
++        assert_eq!(marks, [(true, true), (true, false)]);
++    }
++
+     fn highlight_runs(paragraph: &Paragraph) -> Vec<(String, gpui::Hsla)> {
+         paragraph
+             .children
+diff --git a/src/text/inline.rs b/src/text/inline.rs
+index 67b5fe9..47e2a88 100644
+--- a/src/text/inline.rs
++++ b/src/text/inline.rs
+@@ -1,3 +1,4 @@
++// Modified by Whit; its patches/ folder holds the changes.
+ mod selection_paint;
+ 
+ #[cfg(target_family = "wasm")]
+@@ -29,7 +30,7 @@ use crate::{
+     GlobalState, TextSelection,
+     async_util::Sender,
+     input::Selection,
+-    text::TextViewMultiClickKind,
++    text::{LinkUnderline, TextViewMultiClickKind},
+     text::node::LinkMark,
+     text::range_highlight::RevealAt,
+     text::selection::word_range_at,
+@@ -1122,6 +1123,37 @@ impl Inline {
+         ))
+     }
+ 
++    /// Draw a line below the baseline of `link`, as a browser does.
++    fn paint_link_underline(
++        text_layout: &TextLayout,
++        link: Range<usize>,
++        color: Hsla,
++        window: &mut Window,
++    ) {
++        let Some(line) = text_layout.line_layout_for_index(link.start) else {
++            return;
++        };
++        let glyphs = glyph_boxes(
++            text_layout,
++            window.text_style().text_align,
++            text_layout.bounds().size.width,
++        );
++        let origin = text_layout.bounds().origin;
++        let line_height = text_layout.line_height();
++        let (ascent, descent) = (line.ascent(), line.descent());
++        let baseline = (line_height - ascent - descent) / 2. + ascent;
++        for (row, left, right) in range_boxes(&glyphs, link) {
++            let top = origin.y + line_height * row as f32 + baseline + px(1.);
++            window.paint_quad(gpui::fill(
++                Bounds::from_corners(
++                    point(origin.x + left, top),
++                    point(origin.x + right, top + px(1.)),
++                ),
++                color,
++            ));
++        }
++    }
++
+     /// Paint each range highlight behind the text of its range.
+     fn paint_range_highlights(&self, text_layout: &TextLayout, window: &mut Window) {
+         let glyphs = glyph_boxes(
+@@ -1357,6 +1389,15 @@ impl Element for Inline {
+ 
+         _ = text_layout.paint_foreground(window, cx);
+ 
++        if let Some(link) = &hovered_link
++            && let Some(view) = GlobalState::global(cx).text_view_state()
++        {
++            let style = &view.read(cx).text_view_style;
++            if style.link_underline() == LinkUnderline::Hover {
++                Self::paint_link_underline(&text_layout, link.clone(), style.link(), window);
++            }
++        }
++
+         if is_selectable {
+             if let Some(text_view_state) = GlobalState::global(cx).text_view_state() {
+                 let copy_layout = PaintedSelectionLayout::new(&text_layout);
+diff --git a/src/text/inline_flow.rs b/src/text/inline_flow.rs
+index 8081fa0..01b9005 100644
+--- a/src/text/inline_flow.rs
++++ b/src/text/inline_flow.rs
+@@ -1,3 +1,4 @@
++// Modified by Whit; its patches/ folder holds the changes.
+ use std::{
+     cell::RefCell,
+     ops::Range,
+@@ -20,7 +21,7 @@ use crate::text::text_view::{LinkClickHandlerFn, handle_link_click};
+ use super::{
+     inline::{Inline, InlineHighlight, InlineState, code_insets, text_runs, text_size_ranges},
+     inline_object::{InlineObject, MeasuredInlineObject},
+-    node::LinkMark,
++    node::{LinkMark, image_fallback},
+     range_highlight::RevealAt,
+ };
+ 
+@@ -68,7 +69,8 @@ pub(super) enum InlineFlowItem {
+     Image {
+         source: ImageSource,
+         link: Option<LinkMark>,
+-        title: String,
++        /// Shown in place of an image that fails to load.
++        alt: SharedString,
+         width: Option<DefiniteLength>,
+         height: Option<DefiniteLength>,
+     },
+@@ -224,6 +226,7 @@ enum MeasureItem {
+     },
+     Image {
+         source: ImageSource,
++        alt: SharedString,
+         width: Option<DefiniteLength>,
+         height: Option<DefiniteLength>,
+     },
+@@ -299,13 +302,19 @@ impl InlineFlow {
+         ix: usize,
+         source: &ImageSource,
+         link: &Option<LinkMark>,
+-        _title: &str,
++        alt: &SharedString,
+         size: Size<Pixels>,
+         link_click_handler: Option<Arc<LinkClickHandlerFn>>,
++        cx: &App,
+     ) -> AnyElement {
++        let link_color = link
++            .as_ref()
++            .and_then(|_| crate::GlobalState::global(cx).text_view_state())
++            .map(|view| view.read(cx).text_view_style.link());
+         img(source.clone())
+             .id(ix)
+             .object_fit(ObjectFit::Contain)
++            .with_fallback(image_fallback(alt.clone(), link_color))
+             .max_w(relative(1.))
+             .w(size.width)
+             .h(size.height)
+@@ -386,11 +395,13 @@ impl Element for InlineFlow {
+             .map(|(ix, item)| match item {
+                 MeasureItem::Image {
+                     source,
++                    alt,
+                     width,
+                     height,
+                 } => Some(measure_image_size(
+                     ix,
+                     source,
++                    alt,
+                     *width,
+                     *height,
+                     typography.line_height,
+@@ -732,7 +743,7 @@ impl Element for InlineFlow {
+                     let InlineFlowItem::Image {
+                         source,
+                         link,
+-                        title,
++                        alt,
+                         ..
+                     } = &self.items[*item_ix]
+                     else {
+@@ -745,19 +756,26 @@ impl Element for InlineFlow {
+                         elements.len(),
+                         source,
+                         link,
+-                        title.as_str(),
++                        alt,
+                         fragment_size,
+                         self.link_click_handler.clone(),
+-                    );
+-                    element.prepaint_as_root(
+-                        bounds.origin + origin,
+-                        size(
+-                            AvailableSpace::Definite(fragment_size.width),
+-                            AvailableSpace::Definite(fragment_size.height),
+-                        ),
+-                        window,
+                         cx,
+                     );
++                    // Its alternative text measured with the flow's style.
++                    window.with_text_style(
++                        Some(text_style.subtract(&Default::default())),
++                        |window| {
++                            element.prepaint_as_root(
++                                bounds.origin + origin,
++                                size(
++                                    AvailableSpace::Definite(fragment_size.width),
++                                    AvailableSpace::Definite(fragment_size.height),
++                                ),
++                                window,
++                                cx,
++                            );
++                        },
++                    );
+                     elements.push(FlowPaintItem {
+                         element,
+                         background: None,
+@@ -850,11 +868,13 @@ impl From<&InlineFlowItem> for MeasureItem {
+             },
+             InlineFlowItem::Image {
+                 source,
++                alt,
+                 width,
+                 height,
+                 ..
+             } => MeasureItem::Image {
+                 source: source.clone(),
++                alt: alt.clone(),
+                 width: *width,
+                 height: *height,
+             },
+@@ -914,11 +934,13 @@ pub(super) fn intrinsic_width(
+         .map(|(ix, item)| match item {
+             MeasureItem::Image {
+                 source,
++                alt,
+                 width,
+                 height,
+             } => Some(measure_image_size(
+                 ix,
+                 source,
++                alt,
+                 *width,
+                 *height,
+                 line_height,
+@@ -1113,7 +1135,10 @@ fn layout_measured_flow(
+                             shape_line(subtext.clone(), segment_font_size, &runs, window);
+                         let is_code = highlights.iter().any(|(_, h)| h.font_size_scale.is_some());
+                         let insets = code_insets(&highlights, segment_font_size, window.rem_size());
+-                        let width = shaped_line.width() + insets.left + insets.right;
++                        let width = shaped_line.width()
++                            + trimmed_space(&shaped_line, segment_font_size, &runs, window)
++                            + insets.left
++                            + insets.right;
+                         // Measure the run by its glyph box. The body strut already
+                         // carries the line's leading, so a run only has to fit its
+                         // glyphs: leading of its own would make a smaller or
+@@ -1521,6 +1546,8 @@ enum ShapedSpan {
+         range: Range<usize>,
+         line: Box<ShapedLine>,
+         padding: Pixels,
++        /// Added at the end of the text, see [`trimmed_space`].
++        trimmed: Pixels,
+     },
+     Fixed {
+         range: Range<usize>,
+@@ -1566,12 +1593,14 @@ fn shaped_spans(
+                             &runs,
+                             window,
+                         ));
++                        let trimmed = trimmed_space(&line, font_size * scale, &runs, window);
+                         let insets = code_insets(&highlights, font_size * scale, window.rem_size());
+                         let padding = insets.left + insets.right;
+                         spans.push(ShapedSpan::Text {
+                             range: item_start + start..item_start + end,
+                             line,
+                             padding,
++                            trimmed,
+                         });
+                     }
+                 }
+@@ -1604,6 +1633,7 @@ fn spans_width(spans: &[ShapedSpan], range: Range<usize>) -> Pixels {
+                 range: span_range,
+                 line,
+                 padding,
++                trimmed,
+             } => {
+                 let start = range.start.max(span_range.start);
+                 let end = range.end.min(span_range.end);
+@@ -1613,6 +1643,11 @@ fn spans_width(spans: &[ShapedSpan], range: Range<usize>) -> Pixels {
+                 line.x_for_index(end - span_range.start)
+                     - line.x_for_index(start - span_range.start)
+                     + *padding
++                    + if end == span_range.end {
++                        *trimmed
++                    } else {
++                        Pixels::ZERO
++                    }
+             }
+             ShapedSpan::Fixed {
+                 range: span_range,
+@@ -1701,6 +1736,7 @@ fn push_text_wrap_fragments<'a>(
+ fn measure_image_size(
+     ix: usize,
+     source: &ImageSource,
++    alt: &SharedString,
+     width: Option<DefiniteLength>,
+     height: Option<DefiniteLength>,
+     line_height: Pixels,
+@@ -1711,7 +1747,7 @@ fn measure_image_size(
+     let intrinsic_size = if width.is_some() && height.is_some() {
+         None
+     } else {
+-        intrinsic_image_size(ix, source, width, height, window, cx)
++        intrinsic_image_size(ix, source, alt, width, height, window, cx)
+     };
+     image_size(width, height, intrinsic_size, line_height, rem_size)
+ }
+@@ -1719,6 +1755,7 @@ fn measure_image_size(
+ fn intrinsic_image_size(
+     ix: usize,
+     source: &ImageSource,
++    alt: &SharedString,
+     width: Option<DefiniteLength>,
+     height: Option<DefiniteLength>,
+     window: &mut Window,
+@@ -1727,6 +1764,7 @@ fn intrinsic_image_size(
+     let mut element = img(source.clone())
+         .id(ix)
+         .object_fit(ObjectFit::Contain)
++        .with_fallback(image_fallback(alt.clone(), None))
+         .max_w(relative(1.))
+         .when_some(width, |this, width| this.w(width))
+         .when_some(height, |this, height| this.h(height))
+@@ -1797,6 +1835,40 @@ fn shape_line(
+ /// The line height GPUI's text layout gives a plain line in `text_style`.
+ /// Unlike `Window::line_height`, it is not first rounded to a whole logical
+ /// pixel, which would make a flow line taller than a plain one.
++/// The space a full-width mark loses at the end of `line`. Core Text trims the
++/// empty half of `、` or `。` that ends a line, but here the line goes on with
++/// the next fragment.
++fn trimmed_space(
++    line: &ShapedLine,
++    font_size: Pixels,
++    runs: &[TextRun],
++    window: &mut Window,
++) -> Pixels {
++    /// Ends the text without drawing anything or taking room.
++    const JOINER: char = '\u{200D}';
++    let ends_with_mark = line.text.ends_with(|c| {
++        matches!(
++            c,
++            '\u{3001}'..='\u{301F}' | '\u{FF01}'..='\u{FF60}' | '\u{2018}'..='\u{201D}'
++        )
++    });
++    let Some((last, before)) = runs.split_last().filter(|_| ends_with_mark) else {
++        return Pixels::ZERO;
++    };
++    let mut runs = before.to_vec();
++    runs.push(TextRun {
++        len: last.len + JOINER.len_utf8(),
++        ..last.clone()
++    });
++    let joined = shape_line(
++        format!("{}{JOINER}", line.text).into(),
++        font_size,
++        &runs,
++        window,
++    );
++    (joined.width() - line.width()).max(Pixels::ZERO)
++}
++
+ fn plain_line_height(text_style: &TextStyle, rem_size: Pixels, window: &Window) -> Pixels {
+     window.pixel_snap(
+         text_style
+@@ -2029,6 +2101,7 @@ mod tests {
+         };
+         let items = vec![MeasureItem::Image {
+             source: SharedUri::from("https://example.com/photo.png").into(),
++            alt: SharedString::default(),
+             width: None,
+             height: None,
+         }];
+@@ -2091,6 +2164,7 @@ mod tests {
+             },
+             MeasureItem::Image {
+                 source: SharedUri::from("https://example.com/badge.png").into(),
++                alt: SharedString::default(),
+                 width: None,
+                 height: None,
+             },
+@@ -2183,6 +2257,7 @@ mod tests {
+             let items = vec![
+                 MeasureItem::Image {
+                     source: SharedUri::from("https://example.com/icon.png").into(),
++                    alt: SharedString::default(),
+                     width: None,
+                     height: None,
+                 },
+diff --git a/src/text/markdown_ext.rs b/src/text/markdown_ext.rs
+index 0666b5d..fb1c31c 100644
+--- a/src/text/markdown_ext.rs
++++ b/src/text/markdown_ext.rs
+@@ -1,3 +1,4 @@
++// Modified by Whit; its patches/ folder holds the changes.
+ use std::{
+     any::Any,
+     collections::HashMap,
+@@ -249,6 +250,7 @@ impl PartialEq for MarkdownNode {
+ pub struct MarkdownExtensions {
+     enable_mdx: bool,
+     enable_frontmatter: bool,
++    enable_line_breaks: bool,
+     block_parsers: Vec<Arc<MarkdownBlockParserFn>>,
+     block_renderers: HashMap<SharedString, Arc<MarkdownBlockRenderFn>>,
+     inline_parsers: Vec<Arc<MarkdownInlineParserFn>>,
+@@ -279,6 +281,18 @@ impl MarkdownExtensions {
+         self
+     }
+ 
++    /// Keeps the line breaks inside a paragraph, which CommonMark reflows as
++    /// spaces, as GitHub does in comments.
++    pub fn line_breaks(mut self) -> Self {
++        self.enable_line_breaks = true;
++        self.bump_revision();
++        self
++    }
++
++    pub(crate) fn keeps_line_breaks(&self) -> bool {
++        self.enable_line_breaks
++    }
++
+     /// Enable MDX JSX/expression constructs.
+     ///
+     /// This disables raw HTML constructs because `markdown-rs` gives HTML
+@@ -412,6 +426,7 @@ impl MarkdownExtensions {
+         self.parser_revision == other.parser_revision
+             && self.enable_mdx == other.enable_mdx
+             && self.enable_frontmatter == other.enable_frontmatter
++            && self.enable_line_breaks == other.enable_line_breaks
+             && self.block_parsers.len() == other.block_parsers.len()
+             && self.block_renderers.len() == other.block_renderers.len()
+             && self.inline_parsers.len() == other.inline_parsers.len()
+diff --git a/src/text/mod.rs b/src/text/mod.rs
+index 1681ce0..9f1d433 100644
+--- a/src/text/mod.rs
++++ b/src/text/mod.rs
+@@ -1,6 +1,8 @@
++// Modified by Whit; its patches/ folder holds the changes.
+ #[cfg(test)]
+ mod block_surface_tests;
+ mod document;
++mod document_layout;
+ pub mod editor_host;
+ mod editor_seam;
+ mod format;
+@@ -15,6 +17,7 @@ mod node;
+ mod range_highlight;
+ pub(crate) mod selection;
+ mod selection_adapter;
++mod source_position;
+ mod state;
+ mod stream_fade;
+ mod style;
+@@ -22,6 +25,7 @@ mod text_view;
+ mod utils;
+ 
+ use gpui::{App, ElementId, IntoElement, RenderOnce, SharedString, Window};
++pub use document_layout::DocumentLayout;
+ pub use inline_element::*;
+ pub use markdown_ext::*;
+ pub use node::{CodeBlock, TableData};
+@@ -30,6 +34,7 @@ pub use state::*;
+ pub use stream_fade::TextViewMotion;
+ pub use style::*;
+ pub use text_view::*;
++pub use utils::data_url_image;
+ 
+ pub(crate) fn init(cx: &mut App) {
+     inline::init(cx);
+diff --git a/src/text/node.rs b/src/text/node.rs
+index d460ee5..29d656f 100644
+--- a/src/text/node.rs
++++ b/src/text/node.rs
+@@ -1,3 +1,4 @@
++// Modified by Whit; its patches/ folder holds the changes.
+ use std::{
+     borrow::Cow,
+     collections::HashMap,
+@@ -35,7 +36,7 @@ use crate::{
+ };
+ 
+ use super::{
+-    SelectionFormat, TextViewStyle,
++    LinkUnderline, SelectionFormat, TextViewStyle,
+     utils::{data_url_image, list_item_prefix, ordered_list_ordinal},
+ };
+ 
+@@ -457,7 +458,7 @@ impl BlockNode {
+     }
+ 
+     /// Whether this block shows nothing: a link definition, a comment, a `<br>`.
+-    fn draws_nothing(&self) -> bool {
++    pub(super) fn draws_nothing(&self) -> bool {
+         match self {
+             Self::Definition { .. } | Self::Break { .. } | Self::Unknown => true,
+             Self::Root { children, .. } => children.iter().all(Self::draws_nothing),
+@@ -839,6 +840,8 @@ pub struct TextMark {
+     pub strikethrough: bool,
+     pub underline: bool,
+     pub code: bool,
++    /// Code that names a key (`<kbd>`), in a box of its own look.
++    pub keyboard: bool,
+     /// Highlight (`<mark>`) the text with this background color.
+     ///
+     /// `None` means the text is not highlighted.
+@@ -872,6 +875,13 @@ impl TextMark {
+         self
+     }
+ 
++    /// Mark the text as a key to press (`<kbd>`), shown in a box as code is.
++    pub fn keyboard(mut self) -> Self {
++        self.code = true;
++        self.keyboard = true;
++        self
++    }
++
+     /// Mark the text as highlighted (`<mark>`) with the given background color.
+     pub fn highlight(mut self, color: Hsla) -> Self {
+         self.highlight = Some(color);
+@@ -889,6 +899,7 @@ impl TextMark {
+         self.strikethrough |= other.strikethrough;
+         self.underline |= other.underline;
+         self.code |= other.code;
++        self.keyboard |= other.keyboard;
+         if other.highlight.is_some() {
+             self.highlight = other.highlight;
+         }
+@@ -1733,7 +1744,7 @@ impl Paragraph {
+                 let mut highlight = mark_highlight(style, node_cx, cx);
+                 if let Some(link_mark) = style.link.clone() {
+                     highlight.style.color = Some(node_cx.style.link());
+-                    highlight.style.underline = Some(link_underline(&node_cx.style));
++                    highlight.style.underline = link_underline(&node_cx.style);
+                     links.push((inner_range.clone(), link_mark));
+                 }
+                 node_highlights.push((inner_range, highlight));
+@@ -2120,6 +2131,9 @@ struct TableColumnWidths {
+     inline_code: HighlightStyle,
+     /// Maxima from ordinary text only. Custom cells may shrink after an update.
+     widths: Vec<f32>,
++    /// The widest text of each column that does not wrap.
++    min_widths: Vec<f32>,
++    document: bool,
+     custom_cells: Vec<(usize, usize)>,
+ }
+ 
+@@ -2631,7 +2645,11 @@ impl CodeBlock {
+         // the scrolled content so it holds its corner.
+         let lang_label = self
+             .lang()
+-            .filter(|lang| !lang.is_empty() && node_cx.code_block_actions.is_none())
++            .filter(|lang| {
++                !lang.is_empty()
++                    && node_cx.code_block_actions.is_none()
++                    && style.document_layout().is_none()
++            })
+             .map(|lang| {
+                 div()
+                     .absolute()
+@@ -2695,7 +2713,31 @@ impl CodeBlock {
+         // The id scopes the caller's action ids per code block, so plain ids
+         // like `"copy"` don't collide across blocks.
+         let id = block_element_id("codeblock", self.span, options.ix);
+-        let block = if matches!(style.code_block().overflow.y, Some(Overflow::Scroll)) {
++        let block = if matches!(style.code_block().overflow.x, Some(Overflow::Scroll)) {
++            let scroll_handle = window
++                .use_keyed_state(
++                    block_element_id("codeblock-scroll", self.span, options.ix),
++                    cx,
++                    |_, _| ScrollHandle::default(),
++                )
++                .read(cx)
++                .clone();
++            // Long lines go on past the edge, and the block scrolls to them.
++            let frame = StyleRefinement::default().flex();
++            let area = horizontal_scroll_area(
++                id,
++                &scroll_handle,
++                &frame,
++                block.flex_none().w_auto().min_w_full().whitespace_nowrap(),
++            );
++            div()
++                .w_full()
++                .relative()
++                .child(area)
++                .children(actions)
++                .children(lang_label)
++                .into_any_element()
++        } else if matches!(style.code_block().overflow.y, Some(Overflow::Scroll)) {
+             let scroll_handle = window
+                 .use_keyed_state(
+                     block_element_id("codeblock-scroll", self.span, options.ix),
+@@ -2771,6 +2813,9 @@ pub(crate) struct NodeContext {
+     /// The font size the text view inherits this frame, or zero when not
+     /// resolved; read it through `body_font_size`.
+     pub(crate) body_font_size: Pixels,
++    /// The height a scrollable view shows its blocks in, zero before the
++    /// first layout.
++    pub(crate) viewport_height: Pixels,
+ }
+ 
+ impl NodeContext {
+@@ -2786,6 +2831,15 @@ impl NodeContext {
+         }
+     }
+ 
++    /// The text that stands in for `image` when it cannot be loaded. Only a
++    /// document layout shows it, as a browser does.
++    fn alt_text(&self, image: &ImageNode) -> SharedString {
++        self.style
++            .document_layout()
++            .and_then(|_| image.alt.clone())
++            .unwrap_or_default()
++    }
++
+     pub(super) fn add_ref(&mut self, identifier: SharedString, link: LinkMark) {
+         self.link_refs.insert(identifier, link);
+     }
+@@ -2849,6 +2903,7 @@ fn mark_highlight(mark: &TextMark, node_cx: &NodeContext, cx: &App) -> InlineHig
+     let mut highlight = HighlightStyle::default();
+     if mark.bold {
+         highlight.font_weight = Some(FontWeight::BOLD);
++        highlight.color = node_cx.style.strong();
+     }
+     if mark.italic {
+         highlight.font_style = Some(FontStyle::Italic);
+@@ -2866,9 +2921,14 @@ fn mark_highlight(mark: &TextMark, node_cx: &NodeContext, cx: &App) -> InlineHig
+         });
+     }
+     let mut font_family = None;
++    let code_style = if mark.keyboard {
++        node_cx.style.keyboard_style()
++    } else {
++        node_cx.style.inline_code_style()
++    };
+     if mark.code {
+         highlight = highlight.highlight(node_cx.style.inline_code_highlight());
+-        let style = node_cx.style.inline_code_style();
++        let style = code_style;
+         highlight = highlight.highlight(HighlightStyle {
+             color: style.text.color,
+             font_weight: style.text.font_weight,
+@@ -2900,7 +2960,7 @@ fn mark_highlight(mark: &TextMark, node_cx: &NodeContext, cx: &App) -> InlineHig
+         style: highlight,
+         font_family,
+         font_size_scale: mark.code.then_some(0.875),
+-        code_style: mark.code.then(|| node_cx.style.inline_code_style().clone()),
++        code_style: mark.code.then(|| code_style.clone()),
+     }
+ }
+ 
+@@ -2952,7 +3012,7 @@ impl Paragraph {
+     /// `fade_key` names this paragraph's text for the streamed fade-in and
+     /// for range highlights; the owning block supplies it because a heading
+     /// or table cell paragraph carries no span of its own.
+-    fn render(
++    pub(super) fn render(
+         &self,
+         fade_key: Option<TextLeafKey>,
+         node_cx: &NodeContext,
+@@ -3050,6 +3110,10 @@ impl Paragraph {
+                     img(node_cx.image_source(image))
+                         .id(ix)
+                         .object_fit(ObjectFit::Contain)
++                        .with_fallback(image_fallback(
++                            node_cx.alt_text(image),
++                            image.link.as_ref().map(|_| node_cx.style.link()),
++                        ))
+                         .max_w(relative(1.))
+                         .when_some(image.width, |this, width| this.w(width))
+                         .when_some(image.link.clone(), |this, link| {
+@@ -3096,7 +3160,7 @@ impl Paragraph {
+ 
+                     if let Some(mut link_mark) = style.link.clone() {
+                         highlight.style.color = Some(node_cx.style.link());
+-                        highlight.style.underline = Some(link_underline(&node_cx.style));
++                        highlight.style.underline = link_underline(&node_cx.style);
+ 
+                         // convert link references, replace link
+                         if let Some(identifier) = link_mark.identifier.as_ref() {
+@@ -3240,7 +3304,7 @@ impl Paragraph {
+                                 .clone(),
+                         );
+                         object_style.color = Some(node_cx.style.link());
+-                        object_style.underline = Some(link_underline(&node_cx.style));
++                        object_style.underline = link_underline(&node_cx.style);
+                     }
+                 }
+                 let rendered_node = node.clone();
+@@ -3288,7 +3352,7 @@ impl Paragraph {
+                 items.push(InlineFlowItem::Image {
+                     source: node_cx.image_source(image),
+                     link: image.link.clone(),
+-                    title: image.title(),
++                    alt: node_cx.alt_text(image),
+                     width: image.width,
+                     height: image.height,
+                 });
+@@ -3306,7 +3370,7 @@ impl Paragraph {
+ 
+                     if let Some(mut link_mark) = style.link.clone() {
+                         highlight.style.color = Some(node_cx.style.link());
+-                        highlight.style.underline = Some(link_underline(&node_cx.style));
++                        highlight.style.underline = link_underline(&node_cx.style);
+ 
+                         if let Some(identifier) = link_mark.identifier.as_ref()
+                             && let Some(mark) = node_cx.link_refs.get(identifier)
+@@ -3380,6 +3444,51 @@ impl Paragraph {
+     }
+ }
+ 
++/// What stands in for an image that fails to load: its alternative text.
++pub(super) fn image_fallback(
++    alt: SharedString,
++    link_color: Option<Hsla>,
++) -> impl Fn() -> AnyElement + 'static {
++    move || {
++        div()
++            .when_some(link_color, |this, color| this.text_color(color))
++            .when(!alt.is_empty(), |this| this.child(alt.clone()))
++            .into_any_element()
++    }
++}
++
++/// The checkbox of a task list item.
++pub(super) fn task_checkbox(checked: bool, style: &TextViewStyle) -> Div {
++    let check_svg = if style.is_dark() {
++        CHECK_SVG_DARK
++    } else {
++        CHECK_SVG_LIGHT
++    };
++    div()
++        .flex()
++        .size(rems(0.9375))
++        .items_center()
++        .justify_center()
++        .rounded(px(4.))
++        .border(px(1.5))
++        .border_color(
++            style
++                .list_style()
++                .text
++                .color
++                .unwrap_or(style.muted_foreground()),
++        )
++        .when(checked, |this| {
++            this.bg(style.link()).border_color(style.link()).child(
++                img(Arc::new(Image::from_bytes(
++                    ImageFormat::Svg,
++                    check_svg.to_vec(),
++                )))
++                .size(rems(0.75)),
++            )
++        })
++}
++
+ /// The element id of a block that needs one, from `kind` and the block's
+ /// source start, which is unique across a parsed Markdown document. The HTML
+ /// parser records no spans, so its blocks fall back to their index among
+@@ -3390,12 +3499,15 @@ fn block_element_id(kind: &'static str, span: Option<Span>, ix: usize) -> Elemen
+ 
+ /// A link's underline: a hairline in a translucent link color, so a run of
+ /// links reads as text first and as links second.
+-fn link_underline(style: &TextViewStyle) -> gpui::UnderlineStyle {
+-    gpui::UnderlineStyle {
++///
++/// `None` when the text draws it under the pointer instead, see
++/// [`LinkUnderline::Hover`].
++fn link_underline(style: &TextViewStyle) -> Option<gpui::UnderlineStyle> {
++    (style.link_underline() == LinkUnderline::Always).then(|| gpui::UnderlineStyle {
+         thickness: px(1.),
+         color: Some(style.link().opacity(0.4)),
+         ..Default::default()
+-    }
++    })
+ }
+ 
+ /// The font size the blocks inherit, which heading sizes and the spacing of
+@@ -3506,17 +3618,33 @@ const CELL_PAD_PX: f32 = 24.0; // px_3 horizontal padding
+ const CELL_MIN_PX: f32 = 48.0;
+ const CELL_BORDER_PX: f32 = 1.0; // border_r_1 drawn by every column but the last
+ 
++/// [`measure_table_column_ranges`] without the minimums.
++#[cfg(test)]
++fn measure_table_columns(
++    table: &Table,
++    col_count: usize,
++    node_cx: &NodeContext,
++    window: &mut Window,
++    cx: &mut App,
++) -> Vec<f32> {
++    measure_table_column_ranges(table, col_count, node_cx, window, cx).0
++}
++
+ /// The max-content width of every table column: the widest cell line,
+ /// shaped with the runs the cell renders with, plus the cell's padding and
+ /// border. Never capped: a cap would clip overflowing text *and* leave it
+ /// outside the scrollable width, making it unreachable.
+-fn measure_table_columns(
++///
++/// With them come the widths of the widest words, which a document layout
++/// does not shrink a column below.
++fn measure_table_column_ranges(
+     table: &Table,
+     col_count: usize,
+     node_cx: &NodeContext,
+     window: &mut Window,
+     cx: &mut App,
+-) -> Vec<f32> {
++) -> (Vec<f32>, Vec<f32>) {
++    let document = node_cx.style.document_layout().is_some();
+     let text_styles = TableTextStyles::new(&node_cx.style, window);
+     let rem_size = window.rem_size();
+     let mono_family = cx.theme().tokens.typography.mono.clone();
+@@ -3526,6 +3654,7 @@ fn measure_table_columns(
+             .as_ref()
+             .filter(|cached| {
+                 cached.widths.len() == col_count
++                    && cached.document == document
+                     && cached.text_styles == text_styles
+                     && cached.rem_size == rem_size
+                     && cached.mono_family == mono_family
+@@ -3535,7 +3664,7 @@ fn measure_table_columns(
+             .cloned()
+     });
+     let measured = cached.unwrap_or_else(|| {
+-        let (widths, custom_cells) =
++        let (widths, min_widths, custom_cells) =
+             measure_table_text_columns(table, col_count, &text_styles, node_cx, window, cx);
+         let measured = Arc::new(TableColumnWidths {
+             text_system: text_system_id(window),
+@@ -3544,6 +3673,8 @@ fn measure_table_columns(
+             mono_family,
+             inline_code,
+             widths,
++            min_widths,
++            document,
+             custom_cells,
+         });
+         if let Ok(mut cache) = table.column_widths_cache.0.lock() {
+@@ -3563,14 +3694,14 @@ fn measure_table_columns(
+         let width = window.with_text_style(Some(style), |window| {
+             super::inline_flow::intrinsic_width(&items, window, cx)
+         });
+-        let border = if ix + 1 < col_count {
++        let border = if ix + 1 < col_count && draws_column_lines(&node_cx.style) {
+             CELL_BORDER_PX
+         } else {
+             0.
+         };
+         col_w[ix] = col_w[ix].max(f32::from(width) + CELL_PAD_PX + border);
+     }
+-    col_w
++    (col_w, measured.min_widths.clone())
+ }
+ 
+ // The first measurement still visits all ordinary cells. This cache avoids
+@@ -3582,8 +3713,10 @@ fn measure_table_text_columns(
+     node_cx: &NodeContext,
+     window: &mut Window,
+     cx: &mut App,
+-) -> (Vec<f32>, Vec<(usize, usize)>) {
+-    let mut col_w = vec![CELL_MIN_PX; col_count];
++) -> (Vec<f32>, Vec<f32>, Vec<(usize, usize)>) {
++    let document = node_cx.style.document_layout().is_some();
++    let mut col_w = vec![if document { 0. } else { CELL_MIN_PX }; col_count];
++    let mut col_min = vec![0_f32; col_count];
+     let mut custom_cells = Vec::new();
+     for (row_ix, row) in table.children.iter().enumerate() {
+         let text_style = text_styles.row(row_ix);
+@@ -3614,41 +3747,24 @@ fn measure_table_text_columns(
+                     continue;
+                 }
+                 let end = start + line.len();
+-                let line_highlights = highlights
+-                    .iter()
+-                    .filter_map(|(range, highlight)| {
+-                        let clipped = range.start.max(start)..range.end.min(end);
+-                        (clipped.start < clipped.end).then(|| {
+-                            (
+-                                clipped.start - start..clipped.end - start,
+-                                highlight.clone(),
+-                            )
+-                        })
+-                    })
+-                    .collect::<Vec<_>>();
+-                let mut line_w = gpui::Pixels::ZERO;
+-                for (range, scale) in
+-                    text_size_ranges(line.len(), &line_highlights, font_size, window.rem_size())
+-                {
+-                    let highlights = slice_ranges(
+-                        &line_highlights,
+-                        range.start,
+-                        range.end,
+-                        |range, highlight| (range, highlight.clone()),
+-                    );
+-                    let insets = code_insets(&highlights, font_size * scale, window.rem_size());
+-                    line_w += insets.left + insets.right;
+-                    let runs = text_runs(range.len(), text_style, &highlights);
+-                    line_w += window
+-                        .text_system()
+-                        .layout_line(&line[range], font_size * scale, &runs, None)
+-                        .width;
++                w = w.max(line_width(
++                    &text,
++                    start..end,
++                    &highlights,
++                    text_style,
++                    font_size,
++                    window,
++                ));
++                if document && let Some(word) = longest_word(line) {
++                    let word = start + word.start..start + word.end;
++                    let width =
++                        line_width(&text, word, &highlights, text_style, font_size, window);
++                    col_min[ix] = col_min[ix].max(width + CELL_PAD_PX);
+                 }
+-                w = w.max(f32::from(line_w));
+             }
+             // Border-box widths, so the padding and border the cell draws
+             // must leave the measured text its full width.
+-            let border = if ix + 1 < col_count {
++            let border = if ix + 1 < col_count && draws_column_lines(&node_cx.style) {
+                 CELL_BORDER_PX
+             } else {
+                 0.
+@@ -3656,7 +3772,92 @@ fn measure_table_text_columns(
+             *slot = slot.max(w + CELL_PAD_PX + border);
+         }
+     }
+-    (col_w, custom_cells)
++    (col_w, col_min, custom_cells)
++}
++
++/// Whether a line is drawn between a table's columns.
++fn draws_column_lines(style: &TextViewStyle) -> bool {
++    style
++        .document_layout()
++        .is_none_or(|layout| layout.table_column_lines)
++}
++
++/// The width of `text[range]` on one line.
++fn line_width(
++    text: &str,
++    range: Range<usize>,
++    highlights: &[(Range<usize>, InlineHighlight)],
++    text_style: &gpui::TextStyle,
++    font_size: Pixels,
++    window: &Window,
++) -> f32 {
++    let line = &text[range.clone()];
++    let line_highlights = highlights
++        .iter()
++        .filter_map(|(highlighted, highlight)| {
++            let clipped = highlighted.start.max(range.start)..highlighted.end.min(range.end);
++            (clipped.start < clipped.end).then(|| {
++                (
++                    clipped.start - range.start..clipped.end - range.start,
++                    highlight.clone(),
++                )
++            })
++        })
++        .collect::<Vec<_>>();
++    let mut width = Pixels::ZERO;
++    for (range, scale) in
++        text_size_ranges(line.len(), &line_highlights, font_size, window.rem_size())
++    {
++        let highlights = slice_ranges(
++            &line_highlights,
++            range.start,
++            range.end,
++            |range, highlight| (range, highlight.clone()),
++        );
++        let insets = code_insets(&highlights, font_size * scale, window.rem_size());
++        width += insets.left + insets.right;
++        let runs = text_runs(range.len(), text_style, &highlights);
++        width += window
++            .text_system()
++            .layout_line(&line[range], font_size * scale, &runs, None)
++            .width;
++    }
++    f32::from(width)
++}
++
++/// The word of `line` that takes the most room, as far as the number of its
++/// characters tells. In scripts written without spaces only punctuation ends
++/// one, as `word-break: keep-all` has it, which tables are commonly set to.
++fn longest_word(line: &str) -> Option<Range<usize>> {
++    let mut longest: Option<(usize, Range<usize>)> = None;
++    let mut push = |width: usize, word: Range<usize>| {
++        if !word.is_empty() && longest.as_ref().is_none_or(|(widest, _)| width > *widest) {
++            longest = Some((width, word));
++        }
++    };
++    let mut start = 0;
++    let mut width = 0;
++    for (ix, c) in line.char_indices() {
++        let end = ix + c.len_utf8();
++        if c.is_whitespace() {
++            push(width, start..ix);
++            (start, width) = (end, 0);
++        } else if matches!(c, '\u{3001}'..='\u{303F}' | '\u{FF01}'..='\u{FF0F}' | '\u{FF1A}'..='\u{FF1F}')
++        {
++            push(width + 2, start..end);
++            (start, width) = (end, 0);
++        } else if c >= '\u{2E80}' {
++            width += 2;
++        } else {
++            width += 1;
++            if c == '-' {
++                push(width, start..end);
++                (start, width) = (end, 0);
++            }
++        }
++    }
++    push(width, start..line.len());
++    longest.map(|(_, word)| word)
+ }
+ 
+ impl Paragraph {
+@@ -3880,11 +4081,6 @@ impl BlockNode {
+             })
+             .when_some(checked, |this, checked| {
+                 // Todo list checkbox
+-                let check_svg = if style.is_dark() {
+-                    CHECK_SVG_DARK
+-                } else {
+-                    CHECK_SVG_LIGHT
+-                };
+                 this.child(
+                     div()
+                         .flex()
+@@ -3893,31 +4089,7 @@ impl BlockNode {
+                         .flex_none()
+                         .items_center()
+                         .justify_center()
+-                        .child(
+-                            div()
+-                                .flex()
+-                                .size(rems(0.9375))
+-                                .items_center()
+-                                .justify_center()
+-                                .rounded(px(4.))
+-                                .border(px(1.5))
+-                                .border_color(
+-                                    style
+-                                        .list_style()
+-                                        .text
+-                                        .color
+-                                        .unwrap_or(style.muted_foreground()),
+-                                )
+-                                .when(checked, |this| {
+-                                    this.bg(style.link()).border_color(style.link()).child(
+-                                        img(Arc::new(Image::from_bytes(
+-                                            ImageFormat::Svg,
+-                                            check_svg.to_vec(),
+-                                        )))
+-                                        .size(rems(0.75)),
+-                                    )
+-                                }),
+-                        )
++                        .child(task_checkbox(checked, style))
+                         .map(|checkbox| match task_toggle {
+                             Some((handler, event)) => checkbox
+                                 .id(("task-toggle", event.item_range().start))
+@@ -4157,7 +4329,10 @@ impl BlockNode {
+             .map(|row| row.children.len())
+             .max()
+             .unwrap_or(0);
+-        let col_w = measure_table_columns(table, col_count, node_cx, window, cx);
++        let (col_w, col_min) =
++            measure_table_column_ranges(table, col_count, node_cx, window, cx);
++        let document = style.document_layout().is_some();
++        let column_lines = draws_column_lines(style);
+         let scroll = matches!(style.table().overflow.x, Some(Overflow::Scroll));
+         let nowrap = style.table_cell().text.white_space == Some(WhiteSpace::Nowrap);
+         let rem_size = window.rem_size();
+@@ -4174,7 +4349,14 @@ impl BlockNode {
+             .enumerate()
+             .map(|(ix, &w)| {
+                 let w = w + padding_delta;
+-                let floor = if scroll && nowrap {
++                let divider = if ix + 1 < col_count && column_lines {
++                    CELL_BORDER_PX
++                } else {
++                    0.
++                };
++                let floor = if document {
++                    if nowrap { w } else { (col_min[ix] + padding_delta + divider).min(w) }
++                } else if scroll && nowrap {
+                     w
+                 } else if scroll {
+                     (w / CELL_WRAP_MAX_LINES)
+@@ -4183,11 +4365,6 @@ impl BlockNode {
+                 } else {
+                     w.min(wrap_min_px)
+                 };
+-                let divider = if ix + 1 < col_count {
+-                    CELL_BORDER_PX
+-                } else {
+-                    0.
+-                };
+                 let max = device_ceil(w - divider);
+                 TableColumn {
+                     min: device_ceil(floor - divider).min(max),
+@@ -4198,7 +4375,22 @@ impl BlockNode {
+             .collect();
+ 
+         let rows = Self::render_table_rows(table, &columns, node_cx, window, cx);
+-        let frame = StyleRefinement::default()
++        let border = match style.document_layout() {
++            Some(_) => style.table().border_widths.left.map_or(0., |width| {
++                2. * f32::from(width.to_pixels(rem_size))
++            }),
++            None => TABLE_BORDER_PX,
++        };
++        let mut frame = StyleRefinement::default();
++        if document {
++            let width = columns
++                .iter()
++                .map(|column| column.max + column.divider)
++                .sum::<f32>()
++                + border;
++            frame = frame.w(px(width)).max_w_full();
++        }
++        let frame = frame
+             .text_size(text_size)
+             .bg(style
+                 .table_background()
+@@ -4219,7 +4411,7 @@ impl BlockNode {
+                 .iter()
+                 .map(|column| column.min + column.divider)
+                 .sum::<f32>()
+-                + TABLE_BORDER_PX;
++                + border;
+             // Scroll viewport owns the visible frame, including any
+             // caller-provided radius. Keeping the border here makes the
+             // rounded frame stable while the wider row track moves below it.
+@@ -4326,6 +4518,7 @@ impl BlockNode {
+         const SLACK_GROW: f32 = 1.0;
+ 
+         let style = &node_cx.style;
++        let document = style.document_layout().is_some();
+         let col_count = columns.len();
+         let total_w = columns.iter().map(|column| column.max).sum::<f32>().max(1.);
+         // The slack is part of the column, so it carries the cell's fill and
+@@ -4362,6 +4555,8 @@ impl BlockNode {
+ 
+                 let grow = SLACK_GROW * column.max / total_w;
+                 let (lead, trail) = match align {
++                    // The table is as wide as its content.
++                    _ if document => (0., 0.),
+                     ColumnumnAlign::None | ColumnumnAlign::Left => (0., grow),
+                     ColumnumnAlign::Center => (grow / 2., grow / 2.),
+                     ColumnumnAlign::Right => (grow, 0.),
+@@ -4372,10 +4567,25 @@ impl BlockNode {
+                 cells.push(
+                     TableCellElement(
+                         div()
+-                            .flex_basis(px(0.))
+-                            .flex_grow(CELL_GROW)
+-                            .min_w(px(column.min))
+-                            .max_w(px(column.max))
++                            .map(|this| {
++                                if document {
++                                    // Columns give way in proportion to
++                                    // their content, as in a page's table.
++                                    // The line after one is part of its cell,
++                                    // as high as the row.
++                                    this.flex_basis(px(column.max + column.divider))
++                                        .flex_shrink(1.)
++                                        .flex()
++                                        .flex_col()
++                                        .justify_center()
++                                        .when(column.divider > 0., |this| this.border_r_1())
++                                        .border_color(style.border())
++                                } else {
++                                    this.flex_basis(px(0.)).flex_grow(CELL_GROW)
++                                }
++                            })
++                            .min_w(px(column.min + if document { column.divider } else { 0. }))
++                            .max_w(px(column.max + if document { column.divider } else { 0. }))
+                             .overflow_hidden()
+                             // Align the content box, not its text: GPUI
+                             // paints `text_align` with an offset that
+@@ -4396,7 +4606,7 @@ impl BlockNode {
+                     )
+                     .into_any_element(),
+                 );
+-                if trail > 0. || !is_last_col {
++                if trail > 0. || (!is_last_col && !document) {
+                     cells.push(
+                         slack(trail)
+                             .when(!is_last_col, |this| this.border_r_1())
+@@ -4672,7 +4882,11 @@ impl BlockNode {
+                 // columns are measured while rendering, so they are measured
+                 // at the same size the cells are laid out with; the actions
+                 // row below keeps the body size.
+-                let text_size = body_font_size(node_cx, window) * (14. / 15.);
++                let text_size = if node_cx.style.document_layout().is_some() {
++                    body_font_size(node_cx, window)
++                } else {
++                    body_font_size(node_cx, window) * (14. / 15.)
++                };
+                 window.with_text_style(
+                     Some(TextStyleRefinement {
+                         font_size: Some(text_size.into()),
+@@ -4726,6 +4940,16 @@ impl BlockNode {
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn a_word_without_spaces_ends_at_punctuation() {
++        let longest = |line: &str| longest_word(line).map(|word| line[word].to_owned());
++        assert_eq!(longest("one longer no").as_deref(), Some("longer"));
++        assert_eq!(longest("a long-winded b").as_deref(), Some("winded"));
++        assert_eq!(longest("必填").as_deref(), Some("必填"));
++        assert_eq!(longest("目标页面，取值见下").as_deref(), Some("目标页面，"));
++        assert_eq!(longest(" "), None);
++    }
++
+     #[test]
+     fn paragraph_highlights_preserve_overlaps_and_utf8_boundaries() {
+         let mut app = gpui::TestApp::new();
+diff --git a/src/text/source_position.rs b/src/text/source_position.rs
+new file mode 100644
+index 0000000..c81d090
+--- /dev/null
++++ b/src/text/source_position.rs
+@@ -0,0 +1,625 @@
++//! Where a scrollable text view is in its source: which source text is at the
++//! top or under the pointer, and scrolling to a place given in the source.
++//!
++//! A position is a byte offset into the source. Inside a block it is found by
++//! its line, as if the block's lines were equally high, so it is exact at the
++//! start of a block and an estimate within a long one.
++
++use std::ops::Range;
++
++use gpui::{Context, ListOffset, Pixels, Point, Window, px};
++
++use super::{
++    TextViewState,
++    document::ParsedDocument,
++    node::{BlockNode, Span},
++};
++
++/// A place to scroll to, in the text of `revision` or later.
++struct Request {
++    revision: usize,
++    target: Target,
++}
++
++#[derive(Clone, Copy)]
++enum Target {
++    /// The very start, with the room above the first block.
++    Start,
++    /// The line of this source offset.
++    Line(usize),
++    /// This far below the top of the block at this source offset.
++    Within(usize, Pixels),
++}
++
++/// Maps an offset in the source before an update to the source after it.
++type MapOffset = Box<dyn Fn(usize) -> usize>;
++
++/// The scrolling by source position of a [`TextViewState`].
++#[derive(Default)]
++pub(super) struct SourceScroll {
++    request: Option<Request>,
++    /// The offset maps of the updates that are not committed yet, with the
++    /// revision of each.
++    maps: Vec<(usize, MapOffset)>,
++    /// A request was carried out and the list is laid out with it next.
++    landing: bool,
++    /// Where the last request left the list, until something else scrolls it.
++    landed: Option<(usize, Pixels)>,
++}
++
++impl TextViewState {
++    /// Replaces the text like [`Self::set_text`], keeping what is at the top
++    /// of a scrollable view where it is: the block there is found again by
++    /// its place in the source, which `map` carries over to the new text.
++    pub fn update_text(
++        &mut self,
++        text: &str,
++        map: impl Fn(usize) -> usize + 'static,
++        cx: &mut Context<Self>,
++    ) {
++        let revision = self.revision;
++        // Before the update: a short text is committed within `set_text`.
++        self.source_scroll.maps.push((revision + 1, Box::new(map)));
++        self.set_text(text, cx);
++        if self.revision == revision {
++            self.source_scroll.maps.pop();
++        }
++    }
++
++    /// Scrolls the line of the source offset `offset` to the top of a
++    /// scrollable view. While a text set before is still being parsed, this
++    /// waits for it.
++    pub fn scroll_to_source(&mut self, offset: usize, cx: &mut Context<Self>) {
++        self.source_scroll.request = Some(Request {
++            revision: self.revision,
++            target: Target::Line(offset),
++        });
++        cx.notify();
++    }
++
++    /// Whether the text last set is still being parsed, so that the view shows
++    /// the one before it.
++    pub fn is_parsing(&self) -> bool {
++        self.committed_revision < self.revision
++    }
++
++    /// Whether the view has been scrolled away from where the last
++    /// [`Self::scroll_to_source`] left it.
++    pub fn scrolled_from_source(&self) -> bool {
++        let top = self.list_state.logical_scroll_top();
++        self.source_scroll.request.is_none()
++            && !self.source_scroll.landing
++            && self.source_scroll.landed != Some((top.item_ix, top.offset_in_item))
++    }
++
++    /// The source offset of the line at the top of a scrollable view, `None`
++    /// when there is nothing in it.
++    pub fn source_offset_at_top(&self) -> Option<usize> {
++        let top = self.list_state.logical_scroll_top();
++        self.source_offset_within(top.item_ix, top.offset_in_item)
++    }
++
++    /// The source offset of the line at `position`, in window coordinates.
++    pub fn source_offset_at(&self, position: Point<Pixels>) -> Option<usize> {
++        let count = self.parsed_content.document.blocks.len();
++        let mut ix = self.list_state.logical_scroll_top().item_ix;
++        while ix < count {
++            let Some(bounds) = self.list_state.bounds_for_item(ix) else {
++                break;
++            };
++            if position.y < bounds.bottom() || ix + 1 == count {
++                return self.source_offset_within(ix, position.y - bounds.top());
++            }
++            ix += 1;
++        }
++        None
++    }
++
++    /// The headings in the order they are in the document, each with its
++    /// rendered text, images by their alternative text, and its range in the
++    /// source.
++    pub fn headings(&self) -> Vec<(String, Range<usize>)> {
++        fn collect(blocks: &[BlockNode], headings: &mut Vec<(String, Range<usize>)>) {
++            for block in blocks {
++                match block {
++                    BlockNode::Heading {
++                        children,
++                        span: Some(span),
++                        ..
++                    } => headings.push((
++                        children
++                            .children()
++                            .iter()
++                            .map(|inline| match inline.image.as_ref() {
++                                Some(image) => image.alt.as_deref().unwrap_or_default(),
++                                None => inline.text(),
++                            })
++                            .collect(),
++                        span.start..span.end,
++                    )),
++                    BlockNode::Root { children, .. }
++                    | BlockNode::Blockquote { children, .. }
++                    | BlockNode::Surface { children, .. }
++                    | BlockNode::List { children, .. }
++                    | BlockNode::ListItem { children, .. } => collect(children, headings),
++                    _ => {}
++                }
++            }
++        }
++        let mut headings = Vec::new();
++        collect(&self.parsed_content.document.blocks, &mut headings);
++        headings
++    }
++
++    /// The document of `revision` is about to replace the current one: notes
++    /// where to scroll in it when updates are to keep the position.
++    pub(super) fn carry_source_scroll(&mut self, revision: usize) {
++        let taken = self
++            .source_scroll
++            .maps
++            .iter()
++            .take_while(|(at, _)| *at <= revision)
++            .count();
++        if taken == 0 {
++            return;
++        }
++        let scrolled = self.scrolled_from_source();
++        let (since, target) = match &self.source_scroll.request {
++            Some(request) => (request.revision, request.target),
++            None => (0, self.top_target()),
++        };
++        let target = self
++            .source_scroll
++            .maps
++            .drain(..taken)
++            // A request made after an update is already in its text.
++            .filter(|(at, _)| *at > since)
++            .fold(target, |target, (_, map)| match target {
++                Target::Start => Target::Start,
++                Target::Line(offset) => Target::Line(map(offset)),
++                Target::Within(offset, distance) => Target::Within(map(offset), distance),
++            });
++        self.source_scroll.request = Some(Request {
++            revision: revision.max(since),
++            target,
++        });
++        if scrolled {
++            self.source_scroll.landed = None;
++        }
++    }
++
++    /// What is at the top now, to find again in another text.
++    fn top_target(&self) -> Target {
++        let top = self.list_state.logical_scroll_top();
++        let document = &self.parsed_content.document;
++        match document.blocks.get(top.item_ix).and_then(BlockNode::span) {
++            Some(span) if (top.item_ix, top.offset_in_item) != (0, px(0.)) => {
++                Target::Within(span.start, top.offset_in_item - self.room_above(top.item_ix))
++            }
++            _ => Target::Start,
++        }
++    }
++
++    /// Carries out the request, once the text it is for is there. Called
++    /// after the list was told about the current blocks.
++    pub(super) fn apply_source_scroll(&mut self, window: &mut Window) {
++        let Some(request) = &self.source_scroll.request else {
++            return;
++        };
++        if request.revision > self.committed_revision {
++            return;
++        }
++        let keep_landed = self.source_scroll.landed.is_some()
++            || matches!(request.target, Target::Line(_));
++        let document = &self.parsed_content.document;
++        let scroll_to = |item_ix, offset_in_item| {
++            self.list_state.scroll_to(ListOffset {
++                item_ix,
++                offset_in_item,
++            });
++        };
++        // The room to scroll beyond the end follows from the height of the
++        // viewport. Until the first layout there is none, and the list would
++        // stop short of a place near the end.
++        let unmeasured = self.laid_out_height <= px(0.);
++        let (ix, offset) = match request.target {
++            _ if document.blocks.is_empty() => (0, px(0.)),
++            Target::Start => (0, px(0.)),
++            Target::Within(offset, distance) => {
++                let ix = block_at(document, offset);
++                (ix, (self.room_above(ix) + distance).max(px(0.)))
++            }
++            Target::Line(offset) => {
++                let ix = block_at(document, offset);
++                let fraction = document.blocks[ix]
++                    .span()
++                    .map_or(0., |span| line_fraction(&document.source, span, offset));
++                if fraction == 0. {
++                    // The first line of the document brings the room above it.
++                    let room = if ix == 0 { px(0.) } else { self.room_above(ix) };
++                    (ix, room)
++                } else {
++                    let room = self.room_above(ix);
++                    scroll_to(ix, room);
++                    let Some(bounds) = self.list_state.bounds_for_item(ix) else {
++                        // Its height is known once it is laid out.
++                        window.request_animation_frame();
++                        return;
++                    };
++                    let height = bounds.size.height - room - self.room_below(ix);
++                    (ix, room + height * fraction)
++                }
++            }
++        };
++        scroll_to(ix, offset);
++        if unmeasured {
++            window.request_animation_frame();
++            return;
++        }
++        self.source_scroll.request = None;
++        self.source_scroll.landing = keep_landed;
++    }
++
++    /// The list was laid out.
++    pub(super) fn land_source_scroll(&mut self) {
++        if std::mem::take(&mut self.source_scroll.landing) {
++            let top = self.list_state.logical_scroll_top();
++            self.source_scroll.landed = Some((top.item_ix, top.offset_in_item));
++        }
++    }
++
++    fn source_offset_within(&self, ix: usize, offset_in_item: Pixels) -> Option<usize> {
++        let document = &self.parsed_content.document;
++        let span = document.blocks.get(ix)?.span()?;
++        let room = self.room_above(ix);
++        let height = self
++            .list_state
++            .bounds_for_item(ix)
++            .map_or(px(0.), |bounds| {
++                bounds.size.height - room - self.room_below(ix)
++            });
++        // Half a pixel makes up for the rounding to device pixels.
++        let distance = offset_in_item - room + px(0.5);
++        let fraction = if height > px(0.) && distance > px(0.) {
++            distance / height
++        } else {
++            0.
++        };
++        Some(offset_at_fraction(&document.source, span, fraction))
++    }
++
++    /// The part of a block's row above and below the block.
++    fn room_above(&self, ix: usize) -> Pixels {
++        self.text_view_style
++            .document_layout()
++            .map_or(px(0.), |layout| {
++                layout.room_above(&self.parsed_content.document.blocks, ix)
++            })
++    }
++
++    fn room_below(&self, ix: usize) -> Pixels {
++        self.text_view_style
++            .document_layout()
++            .map_or(px(0.), |layout| {
++                layout.room_below(
++                    &self.parsed_content.document.blocks,
++                    ix,
++                    self.laid_out_height,
++                )
++            })
++    }
++}
++
++/// The block `offset` is in. Between two blocks it is the next one.
++fn block_at(document: &ParsedDocument, offset: usize) -> usize {
++    let blocks = &document.blocks;
++    let starts = blocks
++        .iter()
++        .enumerate()
++        .filter_map(|(ix, block)| Some((ix, block.span()?)));
++    let mut found = 0;
++    for (ix, span) in starts {
++        if span.start > offset {
++            return if offset >= blocks[found].span().map_or(0, |span| span.end) {
++                ix
++            } else {
++                found
++            };
++        }
++        found = ix;
++    }
++    found
++}
++
++fn block_source(source: &str, span: Span) -> &str {
++    source
++        .get(span.start..span.end)
++        .unwrap_or_default()
++        .trim_end_matches('\n')
++}
++
++/// How far down the block the line of `offset` starts, from 0 to 1.
++fn line_fraction(source: &str, span: Span, offset: usize) -> f32 {
++    let block = block_source(source, span).as_bytes();
++    let newlines = |bytes: &[u8]| bytes.iter().filter(|byte| **byte == b'\n').count();
++    let before = offset.saturating_sub(span.start).min(block.len());
++    newlines(&block[..before]) as f32 / (newlines(block) + 1) as f32
++}
++
++/// The start of the line `fraction` of the way down the block.
++fn offset_at_fraction(source: &str, span: Span, fraction: f32) -> usize {
++    let block = block_source(source, span);
++    let lines = block.split('\n').count();
++    let line = ((fraction * lines as f32) as usize).min(lines - 1);
++    let before: usize = block
++        .split('\n')
++        .take(line)
++        .map(|line| line.len() + 1)
++        .sum();
++    span.start + before
++}
++
++#[cfg(test)]
++mod tests {
++    use std::sync::Arc;
++
++    use gpui::{
++        AppContext as _, Entity, IntoElement, ParentElement as _, Render, Styled as _,
++        TestAppContext, VisualTestContext, div, point,
++    };
++
++    use super::*;
++    use crate::text::{DocumentLayout, TextView, TextViewStyle};
++
++    struct Root {
++        state: Entity<TextViewState>,
++    }
++
++    impl Render for Root {
++        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
++            div().w(px(400.)).h(px(200.)).line_height(px(20.)).child(
++                TextView::new(&self.state)
++                    .scrollable(true)
++                    .image_source(|_| {
++                        gpui::ImageSource::Custom(Arc::new(|_, _| {
++                            Some(Err(gpui::ImageCacheError::Asset("no image".into())))
++                        }))
++                    })
++                    .style(TextViewStyle::default().with_document_layout(DocumentLayout {
++                        padding_top: px(14.),
++                        scroll_beyond_end: Some(px(20.)),
++                        heading_margins: [(px(24.), px(16.)); 6],
++                        paragraph_margin: px(16.),
++                        code_block_margin: px(14.),
++                        ..Default::default()
++                    })),
++            )
++        }
++    }
++
++    fn window<'a>(
++        markdown: &str,
++        lazy: bool,
++        cx: &'a mut TestAppContext,
++    ) -> (Entity<TextViewState>, &'a mut VisualTestContext) {
++        cx.update(crate::init);
++        let (root, cx) = cx.add_window_view(|_, cx| Root {
++            state: cx.new(|cx| {
++                let state = TextViewState::markdown(markdown, cx);
++                if lazy { state.lazily_measured() } else { state }
++            }),
++        });
++        cx.run_until_parked();
++        let state = root.read_with(cx, |root, _| root.state.clone());
++        draw(cx);
++        (state, cx)
++    }
++
++    fn draw(cx: &mut VisualTestContext) {
++        for _ in 0..4 {
++            cx.run_until_parked();
++            cx.update(|window, cx| {
++                window.simulate_next_frame(cx);
++                window.draw(cx).clear(cx)
++            });
++        }
++    }
++
++    fn sections(count: usize) -> String {
++        (0..count)
++            .map(|ix| format!("## Section {ix}\n\nText of section {ix}.\n\n"))
++            .collect()
++    }
++
++    fn scroll_to(state: &Entity<TextViewState>, offset: usize, cx: &mut VisualTestContext) {
++        state.update(cx, |state, cx| state.scroll_to_source(offset, cx));
++        draw(cx);
++    }
++
++    fn at_top(state: &Entity<TextViewState>, cx: &mut VisualTestContext) -> usize {
++        state.read_with(cx, |state, _| state.source_offset_at_top().unwrap())
++    }
++
++    fn top(state: &Entity<TextViewState>, cx: &mut VisualTestContext) -> (usize, Pixels) {
++        state.read_with(cx, |state, _| {
++            let top = state.list_state.logical_scroll_top();
++            (top.item_ix, top.offset_in_item)
++        })
++    }
++
++    #[gpui::test]
++    fn a_block_start_is_scrolled_to_the_top(cx: &mut TestAppContext) {
++        for lazy in [false, true] {
++            let text = sections(100);
++            let (state, cx) = window(&text, lazy, cx);
++            for needle in ["## Section 50", "Text of section 7.", "## Section 99"] {
++                let offset = text.find(needle).unwrap();
++                scroll_to(&state, offset, cx);
++                assert_eq!(at_top(&state, cx), offset, "{needle}, lazy: {lazy}");
++                state.read_with(cx, |state, _| {
++                    assert!(!state.scrolled_from_source());
++                    // Not the margin above it.
++                    let ix = state.list_state.logical_scroll_top().item_ix;
++                    let row = state.list_state.bounds_for_item(ix).unwrap();
++                    assert_eq!(row.top() + state.room_above(ix), state.bounds().top());
++                });
++            }
++            // A blank line belongs to the block after it.
++            let blank = text.find("\n\nText of section 20.").unwrap() + 1;
++            scroll_to(&state, blank, cx);
++            assert_eq!(at_top(&state, cx), blank + 1);
++        }
++    }
++
++    #[gpui::test]
++    fn a_line_within_a_long_block_is_found_by_its_share(cx: &mut TestAppContext) {
++        let code: String = (0..60).map(|ix| format!("line {ix}\n")).collect();
++        let text = format!("intro\n\n```\n{code}```\n\nend\n");
++        for lazy in [false, true] {
++            let (state, cx) = window(&text, lazy, cx);
++            for line in ["line 30\n", "line 59\n", "```\nline 0\n"] {
++                let offset = text.find(line).unwrap();
++                scroll_to(&state, offset, cx);
++                assert_eq!(at_top(&state, cx), offset, "{line:?}, lazy: {lazy}");
++            }
++        }
++    }
++
++    #[gpui::test]
++    fn offsets_outside_the_text_stay_in_it(cx: &mut TestAppContext) {
++        let (state, view) = window("", false, cx);
++        scroll_to(&state, 0, view);
++        state.read_with(view, |state, _| {
++            assert_eq!(state.source_offset_at_top(), None);
++            assert_eq!(state.source_offset_at(point(px(5.), px(5.))), None);
++        });
++
++        let text = sections(30);
++        let (state, view) = window(&text, false, cx);
++        scroll_to(&state, text.len() + 100, view);
++        assert_eq!(at_top(&state, view), text.find("Text of section 29.").unwrap());
++        // The first line brings the room above the document.
++        scroll_to(&state, 0, view);
++        assert_eq!(top(&state, view), (0, px(0.)));
++    }
++
++    #[gpui::test]
++    fn the_place_under_a_point_is_its_block(cx: &mut TestAppContext) {
++        let text = "# Title\n\none\ntwo\n\n```\na\nb\n```\n";
++        let (state, cx) = window(text, false, cx);
++        let at = |ix: usize, share: f32, cx: &mut VisualTestContext| {
++            state.read_with(cx, |state, _| {
++                let row = state.list_state.bounds_for_item(ix).unwrap();
++                let top = row.top() + state.room_above(ix);
++                let height = row.bottom() - state.room_below(ix) - top;
++                state.source_offset_at(point(px(20.), top + height * share))
++            })
++        };
++        assert_eq!(at(0, 0.5, cx), Some(0));
++        assert_eq!(at(1, 0.2, cx), text.find("one"));
++        assert_eq!(at(1, 0.8, cx), text.find("two"));
++        assert_eq!(at(2, 0.9, cx), text.rfind("```"));
++        // In the empty room below the document.
++        assert_eq!(at(2, 1.5, cx), text.rfind("```"));
++    }
++
++    #[gpui::test]
++    fn a_request_waits_for_the_text_being_parsed(cx: &mut TestAppContext) {
++        let (state, cx) = window("short", false, cx);
++        let text = sections(1000);
++        let offset = text.find("## Section 700").unwrap();
++        state.update(cx, |state, cx| {
++            state.set_text(&text, cx);
++            assert!(state.committed_revision < state.revision);
++            state.scroll_to_source(offset, cx);
++        });
++        draw(cx);
++        assert_eq!(at_top(&state, cx), offset);
++    }
++
++    #[gpui::test]
++    fn an_update_keeps_what_is_at_the_top(cx: &mut TestAppContext) {
++        // Short texts are parsed at once, long ones in the background.
++        for count in [40, 1000] {
++            let text = sections(count);
++            let (state, cx) = window(&text, false, cx);
++            scroll_to(&state, text.find("## Section 20").unwrap(), cx);
++            state.read_with(cx, |state, _| state.list_state.scroll_by(px(7.)));
++            draw(cx);
++            let (ix, offset) = top(&state, cx);
++
++            // Appended: nothing above moves.
++            let appended = format!("{text}## More\n\nmore\n");
++            state.update(cx, |state, cx| state.update_text(&appended, |at| at, cx));
++            draw(cx);
++            assert_eq!(top(&state, cx), (ix, offset));
++
++            // Inserted above: the same block, two further down.
++            let added = "## New\n\nnew\n\n";
++            let inserted = format!("{added}{appended}");
++            state.update(cx, |state, cx| {
++                state.update_text(&inserted, |at| at + added.len(), cx)
++            });
++            draw(cx);
++            assert_eq!(top(&state, cx), (ix + 2, offset));
++            state.read_with(cx, |state, _| assert!(state.scrolled_from_source()));
++        }
++    }
++
++    #[gpui::test]
++    fn an_update_keeps_a_view_that_was_not_scrolled_unscrolled(cx: &mut TestAppContext) {
++        let text = sections(40);
++        let (state, cx) = window(&text, false, cx);
++        scroll_to(&state, 0, cx);
++        state.update(cx, |state, cx| {
++            state.update_text(&format!("new\n\n{text}"), |at| at + 5, cx)
++        });
++        draw(cx);
++        // The start stays the start.
++        assert_eq!(top(&state, cx), (0, px(0.)));
++        state.read_with(cx, |state, _| assert!(!state.scrolled_from_source()));
++
++        state.read_with(cx, |state, _| state.list_state.scroll_by(px(100.)));
++        draw(cx);
++        state.read_with(cx, |state, _| assert!(state.scrolled_from_source()));
++    }
++
++    #[gpui::test]
++    fn a_lazily_measured_view_lays_out_only_what_is_near(cx: &mut TestAppContext) {
++        let text = sections(2000);
++        let (state, cx) = window(&text, true, cx);
++        state.read_with(cx, |state, _| {
++            assert!(state.list_state.bounds_for_item(1).is_some());
++            assert!(state.list_state.bounds_for_item(1000).is_none());
++            // The scrollbar still covers the whole document.
++            assert!(state.list_state.max_offset_for_scrollbar().y > px(20_000.));
++        });
++    }
++
++    #[gpui::test]
++    fn headings_are_listed_with_their_text_and_place(cx: &mut TestAppContext) {
++        let text = "# The `code` [link](x) ![image](y)\n\n> ## Quoted\n\n- # Listed\n\nplain\n";
++        let (state, cx) = window(text, false, cx);
++        let headings = state.read_with(cx, |state, _| state.headings());
++        let names: Vec<_> = headings.iter().map(|(name, _)| name.as_str()).collect();
++        assert_eq!(names, ["The code link image", "Quoted", "Listed"]);
++        assert_eq!(headings[1].1.start, text.find("## Quoted").unwrap());
++    }
++
++    /// An image that cannot be loaded takes the room of its alternative text.
++    #[gpui::test]
++    fn a_failed_image_is_its_alternative_text(cx: &mut TestAppContext) {
++        let height = |markdown: &str, cx: &mut TestAppContext| {
++            let (state, cx) = window(markdown, false, cx);
++            state.read_with(cx, |state, _| {
++                let row = state.list_state.bounds_for_item(0).unwrap();
++                row.size.height - state.room_above(0) - state.room_below(0)
++            })
++        };
++        assert_eq!(height("![alt text](a.png)", cx), px(20.));
++        assert_eq!(height("![](a.png)", cx), px(0.));
++        // Long enough to wrap, so it is measured as text.
++        let long = "word ".repeat(60);
++        assert!(height(&format!("![{long}](a.png)"), cx) > px(20.));
++    }
++}
+diff --git a/src/text/state.rs b/src/text/state.rs
+index 395d368..ad60ca0 100644
+--- a/src/text/state.rs
++++ b/src/text/state.rs
+@@ -1,3 +1,4 @@
++// Modified by Whit; its patches/ folder holds the changes.
+ use futures::Stream as _;
+ #[cfg(not(target_family = "wasm"))]
+ use std::time::Instant;
+@@ -32,6 +33,7 @@ use crate::{
+             LeafRemap, PendingReveal, RangeHighlightFrame, RenderedIndex, RevealRequest,
+         },
+         selection_adapter::TextViewSelectionAdapter,
++        source_position::SourceScroll,
+         stream_fade::{StreamFadeTracker, TextViewMotion},
+     },
+     touch_selection::caret_line_box,
+@@ -157,9 +159,9 @@ pub struct TextViewState {
+     /// The text a `TextView` element last handed over, to recognize the same
+     /// string next frame without comparing its bytes.
+     element_text: Option<SharedString>,
+-    revision: usize,
++    pub(super) revision: usize,
+     /// The revision of the update `parsed_content` was committed from.
+-    committed_revision: usize,
++    pub(super) committed_revision: usize,
+     /// The revision of the last update that replaced the text rather than
+     /// appending to it.
+     full_update_revision: usize,
+@@ -167,6 +169,17 @@ pub struct TextViewState {
+     rendered_index: Arc<OnceLock<RenderedIndex>>,
+     range_highlights: Option<Arc<RangeHighlightFrame>>,
+     pub(super) pending_reveal: Option<PendingReveal>,
++    pub(super) source_scroll: SourceScroll,
++    /// The viewport height the blocks were last rendered for.
++    pub(super) laid_out_height: Pixels,
++    /// Whether the blocks were painted with a selection since theirs was last
++    /// cleared. Each keeps its own part; visiting all of a large document on
++    /// every press, with nothing selected, would hold up the window.
++    blocks_selected: bool,
++    /// See [`Self::lazily_measured`].
++    lazily_measured: bool,
++    /// The number and width of the blocks whose heights were last estimated.
++    estimated: Option<(usize, Pixels)>,
+     pub(super) selection_revision: usize,
+     compatible_layout_update: bool,
+     layout_text_style: Option<(gpui::TextStyle, Pixels)>,
+@@ -264,6 +277,11 @@ impl TextViewState {
+             rendered_index: Arc::default(),
+             range_highlights: None,
+             pending_reveal: None,
++            source_scroll: SourceScroll::default(),
++            laid_out_height: px(0.),
++            blocks_selected: false,
++            lazily_measured: false,
++            estimated: None,
+             selection_revision: 0,
+             compatible_layout_update: false,
+             layout_text_style: None,
+@@ -308,6 +326,37 @@ impl TextViewState {
+         cx.notify();
+     }
+ 
++    /// Measures only the blocks in and around the viewport of a scrollable
++    /// view, default false: every block is measured on the first layout and
++    /// after each change of the width, which a long document cannot afford.
++    /// The heights of the others are estimated, so the scrollbar and the
++    /// place of a selection in blocks above them are too.
++    pub fn lazily_measured(mut self) -> Self {
++        self.lazily_measured = true;
++        self.list_state = ListState::new(
++            self.list_state.item_count(),
++            gpui::ListAlignment::Top,
++            px(1000.),
++        );
++        self
++    }
++
++    /// Gives the blocks that were not measured yet a height, after a layout
++    /// that dropped the heights of all of them.
++    fn estimate_heights(&mut self, line_height: Pixels, window: &mut Window) {
++        let key = (self.list_state.item_count(), self.bounds.size.width);
++        if !self.lazily_measured || self.estimated == Some(key) || key.0 == 0 {
++            return;
++        }
++        self.estimated = Some(key);
++        let source = &self.parsed_content.document.source;
++        let lines = source.bytes().filter(|byte| *byte == b'\n').count() + 1;
++        let height = line_height * (lines as f32 / key.0 as f32);
++        _ = self.list_state.clone().with_uniform_item_height(height);
++        // It also forgets which heights were measured.
++        window.request_animation_frame();
++    }
++
+     /// Set whether the text view scrolls internally, default false.
+     pub fn scrollable(mut self, scrollable: bool) -> Self {
+         self.scrollable = scrollable;
+@@ -394,7 +443,10 @@ impl TextViewState {
+         self.stream_fade.set_motion(motion);
+     }
+ 
+-    pub(crate) fn set_markdown_extensions(
++    /// Sets what the parser takes besides Markdown, parsing the text again when
++    /// that changed. A `TextView` hands its own over with every frame; set them
++    /// first to parse a long text only once.
++    pub fn set_markdown_extensions(
+         &mut self,
+         markdown_extensions: Arc<MarkdownExtensions>,
+         cx: &mut Context<Self>,
+@@ -536,7 +588,7 @@ impl TextViewState {
+             // Old native layouts must not project a still-active gesture back
+             // into replaced content, including while a large parse is pending.
+             self.selection_adapter.clear_copy_projections(cx);
+-            self.parsed_content.document.clear_selection();
++            self.clear_selected_blocks();
+         }
+         let parse_synchronously = !append && text.len() <= MAX_SYNC_FULL_REPLACE_BYTES;
+         let update_options = UpdateOptions {
+@@ -565,6 +617,7 @@ impl TextViewState {
+                         &content.document,
+                         Instant::now(),
+                     );
++                    self.carry_source_scroll(self.revision);
+                     self.parsed_content = content;
+                     self.parsed_error = None;
+                     self.invalidate_measured_heights();
+@@ -632,6 +685,7 @@ impl TextViewState {
+                 if parsed_update.revision < self.revision {
+                     self.stream_fade.note_extend(content.document.source.len());
+                 }
++                self.carry_source_scroll(parsed_update.revision);
+                 self.parsed_content = content;
+                 self.parsed_error = None;
+                 self.compatible_layout_update = parsed_update.selection_compatible;
+@@ -870,17 +924,23 @@ impl TextViewState {
+         self.auto_scroll.stop();
+     }
+ 
++    fn clear_selected_blocks(&mut self) {
++        if std::mem::take(&mut self.blocks_selected) || self.has_view_selection() {
++            self.parsed_content.document.clear_selection();
++        }
++    }
++
+     pub(super) fn reset_selection(&mut self) {
++        // Clear the inline selection state synchronously, so offscreen
++        // (virtualized) views that won't repaint don't leak stale selection
++        // text into a new cross-view copy.
++        self.clear_selected_blocks();
+         self.preserve_inline_selection = false;
+         self.multi_click_selection = None;
+         self.selected_text_override = None;
+         self.select_all = false;
+         self.is_selecting = false;
+         self.auto_scroll.stop();
+-        // Clear the inline selection state synchronously, so offscreen
+-        // (virtualized) views that won't repaint don't leak stale selection
+-        // text into a new cross-view copy.
+-        self.parsed_content.document.clear_selection();
+     }
+ 
+     fn reset_selection_and_adapter(&mut self, cx: &mut App) {
+@@ -1152,8 +1212,24 @@ impl Render for TextViewState {
+             foregrounds: Default::default(),
+             reveal,
+             body_font_size,
++            viewport_height: self.bounds.size.height,
+         };
+ 
++        if self.laid_out_height != self.bounds.size.height {
++            self.laid_out_height = self.bounds.size.height;
++            let has_room_below = self
++                .text_view_style
++                .document_layout()
++                .is_some_and(|layout| layout.scroll_beyond_end.is_some());
++            // The last block's row includes the room to scroll beyond it.
++            if let Some(last) = self.list_state.item_count().checked_sub(1)
++                && has_room_below
++            {
++                self.list_state.remeasure_items(last..last + 1);
++            }
++        }
++        let line_height = window.line_height();
++
+         let content = v_flex()
+             .w_full()
+             // Clamped content must keep its natural height: stretching it to
+@@ -1205,6 +1281,7 @@ impl Render for TextViewState {
+                     )
+                 };
+                 let mut revision_changed = false;
++                let height_changed = state.read(cx).bounds().size.height != bounds.size.height;
+                 state.update(cx, |state, cx| {
+                     revision_changed = state
+                         .selection_adapter
+@@ -1214,9 +1291,15 @@ impl Render for TextViewState {
+                         // retention before inline paint without invalidating rows again.
+                         state.preserve_inline_selection = true;
+                     }
++                    state.blocks_selected |= has_selection_snapshot || state.has_selection(cx);
+                     state.update_bounds(bounds, cx);
+                     state.compatible_layout_update = false;
++                    state.estimate_heights(line_height, window);
++                    state.land_source_scroll();
+                 });
++                if height_changed && state.read(cx).text_view_style.document_layout().is_some() {
++                    window.request_animation_frame();
++                }
+                 if !is_selecting
+                     && ((size_changed && selection_involves_view && !compatible_layout_update)
+                         || (revision_changed && has_selection_snapshot))
+@@ -1229,6 +1312,7 @@ impl Render for TextViewState {
+         if let Some(block_ix) = reveal_block {
+             self.list_state.scroll_to_reveal_item(block_ix);
+         }
++        self.apply_source_scroll(window);
+         content
+     }
+ }
+diff --git a/src/text/style.rs b/src/text/style.rs
+index 5954227..df2d542 100644
+--- a/src/text/style.rs
++++ b/src/text/style.rs
+@@ -1,9 +1,23 @@
++// Modified by Whit; its patches/ folder holds the changes.
+ use std::sync::Arc;
+ 
+ use gpui::{HighlightStyle, Hsla, Rems, StyleRefinement, rems};
+ 
++use super::DocumentLayout;
+ use crate::ColorTokens;
+ 
++/// When links are underlined.
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub enum LinkUnderline {
++    /// Never; links show by their color alone.
++    Never,
++    /// A hairline in a translucent link color, under every link.
++    #[default]
++    Always,
++    /// A line in the link color, under the link the pointer is on.
++    Hover,
++}
++
+ /// TextViewStyle used to customize the style for [`super::TextView`].
+ ///
+ /// The fields are private because this type crosses the `gpui-base` seam:
+@@ -27,6 +41,10 @@ pub struct TextViewStyle {
+     inline_code: HighlightStyle,
+     /// Explicit inline code refinements, applied after theme and surface colors.
+     inline_code_style: StyleRefinement,
++    /// The refinements of `<kbd>`, or those of inline code when `None`.
++    keyboard_style: Option<StyleRefinement>,
++    /// The color of bold text, when it has one of its own.
++    strong: Option<Hsla>,
+     /// Explicit list marker refinements, applied after theme and surface colors.
+     list_style: StyleRefinement,
+     /// Explicit blockquote refinements, applied after theme and surface colors.
+@@ -39,6 +57,8 @@ pub struct TextViewStyle {
+     /// when `None`.
+     table_row_hover: Option<Hsla>,
+     is_dark: bool,
++    link_underline: LinkUnderline,
++    document_layout: Option<Arc<DocumentLayout>>,
+ }
+ 
+ impl PartialEq for TextViewStyle {
+@@ -58,11 +78,15 @@ impl PartialEq for TextViewStyle {
+             && self.table_cell == other.table_cell
+             && self.inline_code == other.inline_code
+             && self.inline_code_style == other.inline_code_style
++            && self.keyboard_style == other.keyboard_style
++            && self.strong == other.strong
+             && self.list_style == other.list_style
+             && self.blockquote_style == other.blockquote_style
+             && self.table_background == other.table_background
+             && self.table_row_hover == other.table_row_hover
+             && self.is_dark == other.is_dark
++            && self.link_underline == other.link_underline
++            && self.document_layout == other.document_layout
+     }
+ }
+ 
+@@ -105,11 +129,15 @@ impl TextViewStyle {
+                 ..Default::default()
+             },
+             inline_code_style: StyleRefinement::default(),
++            keyboard_style: None,
++            strong: None,
+             list_style: StyleRefinement::default(),
+             blockquote_style: StyleRefinement::default(),
+             table_background: None,
+             table_row_hover: None,
+             is_dark,
++            link_underline: LinkUnderline::Always,
++            document_layout: None,
+         }
+     }
+ 
+@@ -202,6 +230,20 @@ impl TextViewStyle {
+         self
+     }
+ 
++    /// Gives bold text a color of its own, as many style sheets do.
++    pub fn with_strong(mut self, color: Hsla) -> Self {
++        self.strong = Some(color);
++        self
++    }
++
++    /// Gives keys (`<kbd>`) a look of their own, in what
++    /// [`Self::with_inline_code_style`] supports. They show as inline code
++    /// otherwise.
++    pub fn with_keyboard_style(mut self, style: StyleRefinement) -> Self {
++        self.keyboard_style = Some(normalize_inline_code_style(style));
++        self
++    }
++
+     /// Refines the marker of a bullet or numbered list item.
+     ///
+     /// Applied to the marker column after its defaults: the muted text color,
+@@ -274,6 +316,36 @@ impl TextViewStyle {
+         self
+     }
+ 
++    /// Sets when links are underlined. Defaults to always.
++    pub fn with_link_underline(mut self, underline: LinkUnderline) -> Self {
++        self.link_underline = underline;
++        self
++    }
++
++    /// Lays the blocks out as a browser does, with the lengths of a style
++    /// sheet, instead of by [`Self::with_paragraph_gap`] and the gaps
++    /// proportional to the text.
++    ///
++    /// Headings, quotes and list markers take their look from their
++    /// refinements alone, a code block shows no language, and a table is as
++    /// wide as its content, with no lines between its columns and its cells
++    /// centered in their row. An image that cannot be loaded shows its
++    /// alternative text.
++    pub fn with_document_layout(mut self, layout: DocumentLayout) -> Self {
++        self.document_layout = Some(Arc::new(layout));
++        self
++    }
++
++    /// When links are underlined.
++    pub fn link_underline(&self) -> LinkUnderline {
++        self.link_underline
++    }
++
++    /// The document layout, if the blocks are laid out as a browser does.
++    pub fn document_layout(&self) -> Option<&DocumentLayout> {
++        self.document_layout.as_deref()
++    }
++
+     /// The default body-text color.
+     pub fn foreground(&self) -> Hsla {
+         self.foreground
+@@ -350,6 +422,18 @@ impl TextViewStyle {
+         &self.inline_code_style
+     }
+ 
++    /// The color of bold text, when it has one of its own.
++    pub fn strong(&self) -> Option<Hsla> {
++        self.strong
++    }
++
++    /// The refinements of keys (`<kbd>`).
++    pub fn keyboard_style(&self) -> &StyleRefinement {
++        self.keyboard_style
++            .as_ref()
++            .unwrap_or(&self.inline_code_style)
++    }
++
+     /// Explicit list marker refinements.
+     pub fn list_style(&self) -> &StyleRefinement {
+         &self.list_style
+diff --git a/src/text/utils.rs b/src/text/utils.rs
+index 72ca848..e7a1f0e 100644
+--- a/src/text/utils.rs
++++ b/src/text/utils.rs
+@@ -1,3 +1,4 @@
++// Modified by Whit; its patches/ folder holds the changes.
+ use std::sync::Arc;
+ 
+ use data_url::DataUrl;
+@@ -46,7 +47,7 @@ pub(super) fn list_item_prefix(
+ /// decode. Anything else (another scheme, a non-image body, malformed
+ /// base64) yields `None`, and the caller keeps the URL URI-backed so GPUI's
+ /// own loader reports the failure.
+-pub(super) fn data_url_image(url: &str) -> Option<Arc<Image>> {
++pub fn data_url_image(url: &str) -> Option<Arc<Image>> {
+     let data_url = DataUrl::process(url).ok()?;
+     let mime = data_url.mime_type();
+     let format = ImageFormat::from_mime_type(&format!("{}/{}", mime.type_, mime.subtype))?;

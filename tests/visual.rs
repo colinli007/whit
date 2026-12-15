@@ -60,6 +60,8 @@ fn main() {
         ("explorer_menu_and_compare", explorer_menu_and_compare),
         ("status_bar", status_bar),
         ("quick_pick_hover", quick_pick_hover),
+        ("search_view", search_view),
+        ("markdown_preview", markdown_preview),
     ];
     for (name, scenario) in scenarios {
         println!("visual: {name}");
@@ -165,7 +167,10 @@ impl Visual {
             std::thread::sleep(frame);
             self.cx.advance_clock(frame);
             self.cx.run_until_parked();
-            self.window(|window, cx| window.render_frame(cx));
+            self.window(|window, cx| {
+                window.simulate_next_frame(cx);
+                window.render_frame(cx)
+            });
             waited += frame;
         }
     }
@@ -1665,4 +1670,90 @@ fn quick_pick_hover() {
     assert_eq!(selected(&mut visual, IndexPath::new(0)), Some(true));
     assert_ne!(selected(&mut visual, third), Some(true));
     visual.shot("76-quick-pick-hover");
+}
+
+/// The search view as VS Code draws it (`search`): empty, with its file
+/// patterns, its results as a list and as a tree, a match opened, replacing
+/// with its preview, and the activity bar on top.
+fn search_view() {
+    let repository = tempfile::tempdir().expect("temporary directory");
+    let path = repository.path();
+    git(path, &["init", "--quiet", "--initial-branch=main"]);
+    git(path, &["config", "user.name", "Test"]);
+    git(path, &["config", "user.email", "test@example.com"]);
+    git(path, &["config", "commit.gpgsign", "false"]);
+    let write = |name: &str, content: &str| {
+        let file = path.join(name);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, content).unwrap();
+    };
+    let long = format!("{}foo at the end of a long line\n", "word ".repeat(40));
+    write("README.md", "# foo\n\nfoo bar foo\n");
+    write("a/b/c.rs", &format!("fn foo() {{}}\n{long}"));
+    write("src/git/read.rs", &format!("{}    let foo = read();\n{}", "// read\n".repeat(80), "\n".repeat(80)));
+    write("src/main.rs", "fn main() {\n    foo();\n}\n");
+    git(path, &["add", "--all"]);
+    git(path, &["commit", "--quiet", "--message", "first"]);
+    write("src/main.rs", "fn main() {\n    foo(foo);\n}\n");
+
+    let mut visual = Visual::open(path);
+    visual.click("activity-search");
+    visual.shot("50-search-empty");
+    visual.type_text("foo");
+    visual.press("enter");
+    visual.wait_until("the results", |visual| visual.has("search-message"));
+    visual.hover("search-file-README.md");
+    visual.shot("51-search-results");
+
+    visual.click("search-match-src/git/read.rs:81:9");
+    visual.wait(Duration::from_millis(100));
+    visual.shot("52-search-opened");
+    visual.click("search-view-mode");
+    visual.click("search-more");
+    visual.shot("53-search-tree-details");
+    visual.click("search-more");
+    visual.click("search-view-mode");
+
+    visual.press("cmd-down");
+    visual.type_text("bar");
+    visual.wait(Duration::from_millis(300));
+    visual.hover("search-match-src/main.rs:2:5");
+    visual.shot("54-search-replace");
+    visual.click("search-match-src/main.rs:2:9");
+    visual.wait(Duration::from_millis(100));
+    visual.shot("55-search-preview");
+
+    let settings = visual._recent.path().join("settings.json");
+    std::fs::write(settings, "{ \"workbench.activityBar.location\": \"top\" }").unwrap();
+    visual.wait_until("the activity bar on top", |visual| !visual.has("side-bar-title-搜索"));
+    visual.shot("56-search-activity-top");
+}
+
+/// A Markdown file rendered in its tab: every way of writing the preview knows,
+/// at the width Markdown Preview Enhanced was measured at, 792px.
+fn markdown_preview() {
+    let repository = tempfile::tempdir().expect("temporary directory");
+    let path = repository.path();
+    git(path, &["init", "--quiet", "--initial-branch=main"]);
+    std::fs::create_dir(path.join("images")).unwrap();
+    std::fs::write(path.join("images/flow.svg"), svg(240, 80, "#3655b5")).unwrap();
+    std::fs::write(path.join("preview.md"), include_str!("fixtures/preview.md")).unwrap();
+
+    let mut visual = Visual::start_sized(Some(path.to_path_buf()), size(px(1140.), px(888.)));
+    visual.click("scm-file-changes-preview.md");
+    visual.hover("open-preview");
+    visual.wait(Duration::from_millis(600));
+    visual.shot("57-markdown-source");
+    visual.click("open-preview");
+    visual.wait(Duration::from_millis(100));
+    assert!(visual.has("markdown-preview") && visual.has("show-source"));
+    visual.shot("58-markdown-preview");
+    visual.press("space");
+    visual.wait(Duration::from_millis(100));
+    visual.shot("59-markdown-preview-page-2");
+    visual.press("cmd-down");
+    visual.wait(Duration::from_millis(100));
+    visual.press("pageup");
+    visual.wait(Duration::from_millis(100));
+    visual.shot("60-markdown-preview-images");
 }

@@ -32,6 +32,9 @@ Parts of Whit follow the source of [Visual Studio Code](https://github.com/micro
 - the quick pick's matching and ordering (`src/workbench/quick_input/filter.rs`),
   ported from `matchesFuzzy` and `matchesCamelCase` in `filters.ts` and from
   `compareEntries` and `compareAnything` (`quickInputTree.ts`, `comparers.ts`);
+- searching and replacing across files (`src/search/`, `src/workbench/search_*.rs`),
+  following `ripgrepTextSearchEngine.ts`, `queryBuilder.ts`, `replace.ts` and
+  the search view of `contrib/search`;
 - the Monokai Dimmed colors (`assets/themes/monokai-dimmed.json`) and the default
   colors in `src/theme.rs`, from `extensions/theme-monokai-dimmed` and VS Code's
   color registry.
@@ -85,3 +88,46 @@ The icons in `assets/codicons/icons` come from
 font, Copyright (c) Microsoft Corporation. The icons are licensed under
 [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) (`assets/codicons/LICENSE-codicons.txt`)
 and are used unmodified.
+
+## ripgrep
+
+Searching across files uses the libraries [ripgrep](https://github.com/BurntSushi/ripgrep)
+is made of (`ignore`, `grep-searcher`, `grep-matcher`, `grep-regex`, `grep-pcre2`,
+with `pcre2` and `pcre2-sys`), Copyright (c) 2015 Andrew Gallant, under the MIT
+license: the same terms as the license above, with that copyright line.
+
+## PCRE2
+
+The executable contains [PCRE2](https://github.com/PCRE2Project/pcre2) 10.46, linked
+statically through `pcre2-sys`. Original API code Copyright (c) 1997-2012 University
+of Cambridge, new API code Copyright (c) 2016-2024 University of Cambridge; its
+just-in-time compiler, sljit, Copyright Zoltan Herczeg (hzmester@freemail.hu), under
+the first two of these conditions and the same disclaimer:
+
+```
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+    * Redistributions of source code must retain the above copyright notice,
+      this list of conditions and the following disclaimer.
+
+    * Redistributions in binary form must reproduce the above copyright
+      notice, this list of conditions and the following disclaimer in the
+      documentation and/or other materials provided with the distribution.
+
+    * Neither the name of the University of Cambridge nor the names of its
+      contributors may be used to endorse or promote products derived from
+      this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE
+LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+POSSIBILITY OF SUCH DAMAGE.
+```

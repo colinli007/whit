@@ -1,3 +1,4 @@
+// Modified by Whit; its patches/ folder holds the changes.
 mod selection_paint;
 
 #[cfg(target_family = "wasm")]
@@ -29,7 +30,7 @@ use crate::{
     GlobalState, TextSelection,
     async_util::Sender,
     input::Selection,
-    text::TextViewMultiClickKind,
+    text::{LinkUnderline, TextViewMultiClickKind},
     text::node::LinkMark,
     text::range_highlight::RevealAt,
     text::selection::word_range_at,
@@ -1122,6 +1123,37 @@ impl Inline {
         ))
     }
 
+    /// Draw a line below the baseline of `link`, as a browser does.
+    fn paint_link_underline(
+        text_layout: &TextLayout,
+        link: Range<usize>,
+        color: Hsla,
+        window: &mut Window,
+    ) {
+        let Some(line) = text_layout.line_layout_for_index(link.start) else {
+            return;
+        };
+        let glyphs = glyph_boxes(
+            text_layout,
+            window.text_style().text_align,
+            text_layout.bounds().size.width,
+        );
+        let origin = text_layout.bounds().origin;
+        let line_height = text_layout.line_height();
+        let (ascent, descent) = (line.ascent(), line.descent());
+        let baseline = (line_height - ascent - descent) / 2. + ascent;
+        for (row, left, right) in range_boxes(&glyphs, link) {
+            let top = origin.y + line_height * row as f32 + baseline + px(1.);
+            window.paint_quad(gpui::fill(
+                Bounds::from_corners(
+                    point(origin.x + left, top),
+                    point(origin.x + right, top + px(1.)),
+                ),
+                color,
+            ));
+        }
+    }
+
     /// Paint each range highlight behind the text of its range.
     fn paint_range_highlights(&self, text_layout: &TextLayout, window: &mut Window) {
         let glyphs = glyph_boxes(
@@ -1356,6 +1388,15 @@ impl Element for Inline {
         }
 
         _ = text_layout.paint_foreground(window, cx);
+
+        if let Some(link) = &hovered_link
+            && let Some(view) = GlobalState::global(cx).text_view_state()
+        {
+            let style = &view.read(cx).text_view_style;
+            if style.link_underline() == LinkUnderline::Hover {
+                Self::paint_link_underline(&text_layout, link.clone(), style.link(), window);
+            }
+        }
 
         if is_selectable {
             if let Some(text_view_state) = GlobalState::global(cx).text_view_state() {

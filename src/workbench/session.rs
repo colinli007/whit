@@ -19,6 +19,7 @@ impl From<SideView> for SavedView {
     fn from(view: SideView) -> Self {
         match view {
             SideView::Explorer => Self::Explorer,
+            SideView::Search => Self::Search,
             SideView::SourceControl => Self::SourceControl,
         }
     }
@@ -28,13 +29,14 @@ impl From<SavedView> for SideView {
     fn from(view: SavedView) -> Self {
         match view {
             SavedView::Explorer => Self::Explorer,
+            SavedView::Search => Self::Search,
             SavedView::SourceControl => Self::SourceControl,
         }
     }
 }
 
-/// What a tab is saved as; a save conflict's diff is not, as VS Code does
-/// not restore it.
+/// What a tab is saved as; a save conflict's diff and a replace preview are
+/// not, as VS Code does not restore them.
 pub(super) fn saved_kind(key: &TabKey) -> Option<SavedTabKind> {
     Some(match key {
         TabKey::File(path) => SavedTabKind::File { path: path.to_path_buf() },
@@ -50,7 +52,7 @@ pub(super) fn saved_kind(key: &TabKey) -> Option<SavedTabKind> {
         },
         TabKey::Settings => SavedTabKind::Settings,
         // Git's output lives as long as the window, as VS Code's does.
-        TabKey::SaveConflict(_) | TabKey::Output(_) => return None,
+        TabKey::SaveConflict(_) | TabKey::ReplacePreview(_) | TabKey::Output(_) => return None,
     })
 }
 
@@ -206,6 +208,11 @@ impl Workbench {
             if tab.sticky {
                 self.editors.group.stick(key);
             }
+            if tab.markdown_preview
+                && let TabKey::File(path) = key
+            {
+                self.show_preview_of(path, None, window, cx);
+            }
         }
         if let Some(active) = active.filter(|key| self.editors.group.tabs().contains(key)) {
             self.activate_tab(&active, window, cx);
@@ -214,7 +221,7 @@ impl Workbench {
 
     /// The tabs in order with their preview and sticky marks, and which is
     /// active.
-    fn saved_tabs(&self) -> (Vec<SavedTab>, Option<usize>) {
+    fn saved_tabs(&self, cx: &App) -> (Vec<SavedTab>, Option<usize>) {
         let group = &self.editors.group;
         let mut active = None;
         let mut tabs = Vec::new();
@@ -229,6 +236,14 @@ impl Workbench {
                 kind,
                 preview: group.is_preview(key),
                 sticky: group.is_sticky(key),
+                markdown_preview: match key {
+                    TabKey::File(path) => self
+                        .editors
+                        .buffers
+                        .get(path)
+                        .is_some_and(|open| open.buffer.read(cx).previews()),
+                    _ => false,
+                },
                 suffix: group.suffix(key).map(str::to_owned),
             });
         }
@@ -236,9 +251,9 @@ impl Workbench {
     }
 
     /// The open repository's state, by its root.
-    pub(super) fn workspace_snapshot(&self) -> Option<(PathBuf, SavedWorkspace)> {
+    pub(super) fn workspace_snapshot(&self, cx: &App) -> Option<(PathBuf, SavedWorkspace)> {
         let repository = self.repository.as_ref()?;
-        let (tabs, active) = self.saved_tabs();
+        let (tabs, active) = self.saved_tabs(cx);
         Some((
             repository.root.clone(),
             SavedWorkspace {
@@ -246,6 +261,7 @@ impl Workbench {
                 active,
                 side_view: repository.side_view.into(),
                 side_bar_visible: repository.side_bar_visible,
+                search: repository.search.read(cx).saved(cx),
             },
         ))
     }
@@ -254,7 +270,7 @@ impl Workbench {
     /// no folder its tabs.
     pub(super) fn window_snapshot(&self, window: &Window, cx: &App) -> SavedWindow {
         let folder = self.repository.as_ref().map(|repository| repository.root.clone());
-        let (tabs, active) = if folder.is_none() { self.saved_tabs() } else { (Vec::new(), None) };
+        let (tabs, active) = if folder.is_none() { self.saved_tabs(cx) } else { (Vec::new(), None) };
         SavedWindow {
             folder,
             bounds: saved_bounds(window),
@@ -274,7 +290,7 @@ impl Workbench {
 
     fn remember(&self, window: &Window, cx: &mut App) {
         let snapshot = self.window_snapshot(window, cx);
-        let workspace = self.workspace_snapshot();
+        let workspace = self.workspace_snapshot(cx);
         let width = self.side_bar_width(cx);
         let id = window.window_handle().window_id();
         update_store(cx, |store| store.remember(id, snapshot, workspace, width));
@@ -298,7 +314,7 @@ impl Workbench {
 
     /// The repository is being left: its state, for when it opens again.
     pub(super) fn save_workspace(&self, cx: &mut App) {
-        let Some((root, workspace)) = self.workspace_snapshot() else {
+        let Some((root, workspace)) = self.workspace_snapshot(cx) else {
             return;
         };
         let width = self.side_bar_width(cx);

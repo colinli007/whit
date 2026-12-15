@@ -73,6 +73,7 @@ pub(super) fn row_of(
         | TabKey::Revision { .. }
         | TabKey::Commit { .. }
         | TabKey::Settings
+        | TabKey::ReplacePreview(_)
         | TabKey::Output(_) => {
             return None;
         }

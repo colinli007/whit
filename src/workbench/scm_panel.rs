@@ -18,7 +18,6 @@ use super::{
     editor_group::TabKey,
     paths_of, scm_actions,
     scm_open::row_of,
-    scm_selection::Row,
 };
 use crate::{
     AbortRebase, Checkout, Commit, CommitAmend, CommitAndPush, CommitAndSync,
@@ -48,6 +47,22 @@ pub(super) const TITLE_ACTION_SIZE: f32 = 22.;
 const ROW_ACTION_SIZE: f32 = 20.;
 /// The button under the message field as the user's VS Code draws it.
 const TEXT_BUTTON_HEIGHT: f32 = 24.;
+
+/// One row of the changes list: the group headers and the files under the
+/// open groups.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) enum Row {
+    Group(ChangeGroup),
+    File(ChangeGroup, SharedString),
+}
+
+impl Row {
+    pub(super) fn group(&self) -> ChangeGroup {
+        match self {
+            Row::Group(group) | Row::File(group, _) => *group,
+        }
+    }
+}
 
 impl ChangeGroup {
     fn title(self) -> &'static str {
@@ -374,7 +389,7 @@ impl Workbench {
             .border_r_1()
             .border_color(sidebar_border)
             .child(title)
-            .when(repository.is_busy(), |this| this.child(progress_bar()))
+            .when(repository.is_busy(), |this| this.child(progress_bar("scm-progress", 35.)))
             .child(message)
             .child(action_button)
             .child(
@@ -768,7 +783,13 @@ impl Workbench {
         let rows = repository.scm_row_keys();
         repository
             .scm_selection
-            .targets(clicked, &rows)
+            // As VS Code passes a command the selected resources of the clicked
+            // one's group.
+            .targets(
+                clicked,
+                rows.iter()
+                    .filter(|row| matches!(row, Row::File(..)) && row.group() == clicked.group()),
+            )
             .iter()
             .filter_map(|row| match row {
                 Row::File(group, path) => repository.file(*group, path).cloned(),
@@ -795,7 +816,9 @@ impl Workbench {
                     repository.scroll_to_row(&row);
                 }
             }
-            ("a", _) if modifiers.platform => repository.scm_selection.select_all(&rows),
+            ("a", _) if modifiers.platform => repository
+                .scm_selection
+                .select_all(rows.iter().filter(|row| matches!(row, Row::File(..))).cloned()),
             ("enter", Some(Row::File(group, path))) => {
                 let Some(changed) = repository.file(group, &path).cloned() else {
                     return;
@@ -918,12 +941,13 @@ impl Workbench {
 /// 2 pixels tall, a bit 2% wide crossing it every 4 seconds, stretched to
 /// three times its width halfway (its `@keyframes progress`). Laid over the
 /// view, so it moves nothing.
-fn progress_bar() -> impl IntoElement {
+/// `top` is where the view has it.
+pub(super) fn progress_bar(id: &'static str, top: f32) -> impl IntoElement {
     div()
-        .id("scm-progress")
+        .id(id)
         .test_support()
         .absolute()
-        .top(px(35.))
+        .top(px(top))
         .left_0()
         .w_full()
         .h(px(2.))

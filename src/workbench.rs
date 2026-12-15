@@ -18,25 +18,37 @@ mod file_buffer;
 mod git_blame;
 mod image_diff;
 mod image_preview;
+mod list_selection;
+mod markdown_links;
+mod markdown_preview;
+mod markdown_style;
+mod markdown_tabs;
 mod notices;
 mod output_tab;
 mod outside_files;
 mod quick_input;
 mod recent_picker;
 mod relative_time;
+mod replace_preview;
 mod revision;
 mod save_conflict;
 mod save_failure;
 mod scm_actions;
 mod scm_open;
 mod scm_panel;
-mod scm_selection;
+mod search_field;
+mod search_list;
+mod search_panel;
+mod search_replace;
+mod search_results;
+mod search_view;
 mod tab_actions;
 mod tab_menu;
 mod session;
 mod settings_editor;
 mod side_bar;
 mod status_bar;
+mod text_patch;
 mod user_settings;
 mod welcome;
 
@@ -77,7 +89,8 @@ use crate::{
         revision::RevisionView,
         git_blame::{BlameStore, GitBlame},
         explorer::{Decorations, Explorer},
-        file_buffer::{FileBuffer, FileBufferEvent, SaveError, SaveOptions},
+        list_selection::ListSelection,
+        file_buffer::{FileBuffer, FileBufferEvent, Reveal, SaveError, SaveOptions},
     },
     recent::RecentFolders,
     settings::SettingsStore,
@@ -85,6 +98,9 @@ use crate::{
     watcher::{self, Batch},
 };
 
+pub use explorer_panel::EXPLORER_CONTEXT;
+pub use markdown_preview::markdown_preview_key_bindings;
+pub use search_panel::search_key_bindings;
 pub use quick_input::{AcceptPick, CancelPick, NavigateNext, NavigatePrevious, QUICK_NAVIGATE_CONTEXT};
 pub use session::restore_or_open;
 pub use settings_editor::{SETTINGS_EDITOR_CONTEXT, SETTINGS_SEARCH_CONTEXT};
@@ -191,6 +207,7 @@ enum OpenFrom {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SideView {
     Explorer,
+    Search,
     SourceControl,
 }
 
@@ -217,9 +234,11 @@ struct Repository {
     message: Entity<TextareaState>,
     load_state: LoadState,
     snapshot: Option<Snapshot>,
+    search: Entity<search_panel::SearchPanel>,
+    _search_subscriptions: [Subscription; 2],
     collapsed_groups: Vec<ChangeGroup>,
     /// The changes list's selection, its own as in VS Code.
-    scm_selection: scm_selection::ScmSelection,
+    scm_selection: ListSelection<scm_panel::Row>,
     /// The changes list's scrolling, which brings a selected row into view.
     scm_scroll: ScrollHandle,
     /// The active tab the list last followed: VS Code's `scm.autoReveal`
@@ -302,6 +321,8 @@ struct Editors {
     trimmed: HashMap<TabKey, Trimmed>,
     /// What each 「解决保存冲突」 tab compares, by its file.
     conflicts: HashMap<Arc<Path>, save_conflict::SaveConflictView>,
+    /// What each 「Replace Preview」 tab is waiting for, by its file.
+    previews: HashMap<Arc<Path>, replace_preview::ReplacePreviewView>,
     /// What each comparison tab shows, by its tab.
     compares: HashMap<TabKey, compare::CompareView>,
     _diff_observation: Subscription,
@@ -373,6 +394,7 @@ impl Editors {
             diff_views: HashMap::new(),
             trimmed: HashMap::new(),
             conflicts: HashMap::new(),
+            previews: HashMap::new(),
             _diff_observation: diff_observation,
         }
     }
@@ -474,6 +496,7 @@ impl Editors {
             | TabKey::Compare { .. }
             | TabKey::Settings
             | TabKey::SaveConflict(_)
+            | TabKey::ReplacePreview(_)
             | TabKey::Output(_) => None,
         }
     }
@@ -512,6 +535,10 @@ impl Editors {
             }
             TabKey::SaveConflict(path) => {
                 self.conflicts.remove(path);
+                self.diff_views.remove(key);
+            }
+            TabKey::ReplacePreview(path) => {
+                self.previews.remove(path);
                 self.diff_views.remove(key);
             }
             TabKey::Compare { .. } => {
@@ -636,6 +663,7 @@ impl Repository {
             | TabKey::Compare { .. }
             | TabKey::Settings
             | TabKey::SaveConflict(_)
+            | TabKey::ReplacePreview(_)
             | TabKey::Output(_) => None,
         }
     }
@@ -695,6 +723,7 @@ impl Repository {
                     | TabKey::Compare { .. }
                     | TabKey::Settings
                     | TabKey::SaveConflict(_)
+                    | TabKey::ReplacePreview(_)
                     | TabKey::Output(_)
             )
         ) {
@@ -1205,6 +1234,7 @@ impl Workbench {
             cx,
         );
         self.compares_changed(|path| everything || files.contains(path), cx);
+        self.search_files_changed((!everything).then_some(&files), cx);
         // Folders on screen are read again; ones read before but folded away
         // are forgotten, to be read when expanded.
         let Some(repository) = self.repository.as_mut() else {
@@ -1259,7 +1289,7 @@ impl Workbench {
 
     /// Closes the open repository's tabs: its diffs and its files. The
     /// tabs of other files and the settings stay.
-    fn leave_repository(&mut self, cx: &mut Context<Self>) {
+    fn leave_repository(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // Its state for when it opens again.
         self.save_workspace(cx);
         let Some(mut repository) = self.repository.take() else {
@@ -1269,7 +1299,11 @@ impl Workbench {
             images.release(cx);
         }
         let of_repository = |key: &TabKey| match key {
-            TabKey::Diff { .. } | TabKey::Revision { .. } | TabKey::Commit { .. } | TabKey::Compare { .. } => true,
+            TabKey::Diff { .. }
+            | TabKey::Revision { .. }
+            | TabKey::Commit { .. }
+            | TabKey::Compare { .. }
+            | TabKey::ReplacePreview(_) => true,
             TabKey::File(path) | TabKey::SaveConflict(path) => path.starts_with(&repository.root),
             // Git's output belongs to the window.
             TabKey::Settings | TabKey::Output(_) => false,
@@ -1289,6 +1323,9 @@ impl Workbench {
         self.editors.group.forget_closed(of_repository);
         self.editors.clear_diff(cx);
         self.show_active_tab(cx);
+        // The side bar and these tabs are gone, the keyboard with them if it
+        // was there: the tab that takes over gets it, as when one closes.
+        self.focus_active_tab(window, cx);
     }
 
     /// Shows the repository at `root`, as it was left if `saved`: its tabs
@@ -1300,7 +1337,7 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.leave_repository(cx);
+        self.leave_repository(window, cx);
         cx.update_global::<RecentFolders, _>(|recent, _| recent.record(&root));
         let message = cx.new(|cx| {
             TextareaState::new(window, cx)
@@ -1310,6 +1347,8 @@ impl Workbench {
         let log = self.git_log.clone();
         let blame_store = cx.new(|cx| BlameStore::new(root.as_path().into(), log, cx));
         let watching = self.watch(root.clone(), window, cx);
+        let saved_search = saved.as_ref().map(|saved| saved.search.clone()).unwrap_or_default();
+        let (search, search_subscriptions) = search_view::search_panel(&root, saved_search, window, cx);
         self.repository = Some(Repository {
             root,
             side_view: saved.as_ref().map_or(SideView::SourceControl, |saved| saved.side_view.into()),
@@ -1324,8 +1363,10 @@ impl Workbench {
             message,
             load_state: LoadState::Loading,
             snapshot: None,
+            search,
+            _search_subscriptions: search_subscriptions,
             collapsed_groups: Vec::new(),
-            scm_selection: scm_selection::ScmSelection::default(),
+            scm_selection: ListSelection::default(),
             scm_scroll: ScrollHandle::new(),
             revealed_tab: None,
             operation: None,
@@ -1339,6 +1380,7 @@ impl Workbench {
             _watching: watching,
         });
         self.open_error = None;
+        self.sync_search_visible(cx);
         self.sync_menu_check(window, cx);
         // Files that were outside the old repository may be inside this one.
         self.follow_outside_files(window, cx);
@@ -1355,7 +1397,7 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.leave_repository(cx);
+        self.leave_repository(window, cx);
         self.sync_menu_check(window, cx);
         self.follow_outside_files(window, cx);
         self.open_error = Some(message);
@@ -1368,7 +1410,7 @@ impl Workbench {
         }
         self.after_unsaved_files(
             |this, window, cx| {
-                this.leave_repository(cx);
+                this.leave_repository(window, cx);
                 this.sync_menu_check(window, cx);
                 this.follow_outside_files(window, cx);
                 this.open_error = None;
@@ -1511,6 +1553,9 @@ impl Workbench {
         if let Some(TabKey::SaveConflict(path)) = &active {
             self.show_save_conflict(path, cx);
         }
+        if let Some(TabKey::ReplacePreview(path)) = &active {
+            self.show_replace_preview(path, cx);
+        }
         let trimmed = self.trimmed_diff(cx);
         if let Some(key @ TabKey::Compare { .. }) = &active {
             self.show_compare(key, trimmed, cx);
@@ -1532,6 +1577,7 @@ impl Workbench {
         self.sync_image_diff(cx);
         self.editors.scroll_to_active();
         self.sync_blame(cx);
+        self.sync_search_tabs(cx);
     }
 
     /// The patch tab `key` shows and its file, which a trimmed comparison
@@ -1651,7 +1697,7 @@ impl Workbench {
     }
 
     /// The active file tab's editor, path, HEAD and staged patch, when it
-    /// takes blame: a text file git tracks, in a repository with commits,
+    /// takes blame: a text file git tracks showing its source, in a repository with commits,
     /// with the line-end or the status bar blame turned on.
     fn blame_target(&self, cx: &App) -> Option<BlameTarget> {
         let values = SettingsStore::global(cx).values();
@@ -1671,7 +1717,7 @@ impl Workbench {
         if untracked || snapshot.is_ignored(&path) {
             return None;
         }
-        let editor = self.editors.active_buffer()?.read(cx).editor()?.clone();
+        let editor = self.editors.active_buffer()?.read(cx).visible_editor()?.clone();
         let staged = repository
             .file(ChangeGroup::Staged, &path)
             .map(|changed| changed.patch.clone());
@@ -1715,7 +1761,7 @@ impl Workbench {
         {
             let buffer = open.buffer.clone();
             if let Some(position) = position {
-                buffer.update(cx, |buffer, cx| buffer.reveal(position, cx));
+                buffer.update(cx, |buffer, cx| buffer.reveal(Reveal::Diff(position), window, cx));
             }
         }
     }
@@ -1864,6 +1910,9 @@ impl Workbench {
                     FileBufferEvent::Synced => {
                         window.remove_notification1::<notices::SaveNotice>(notice.clone(), cx)
                     }
+                    // The search view follows it.
+                    FileBufferEvent::Edited => {}
+                    FileBufferEvent::OpenLink(target) => this.open_link(target.clone(), window, cx),
                 }),
             ];
             self.editors.buffers.insert(
@@ -1926,7 +1975,13 @@ impl Workbench {
                     editor.update(cx, |editor, cx| editor.focus(window, cx));
                 }
             }
-            Some(TabKey::Diff { .. } | TabKey::Commit { .. } | TabKey::Compare { .. } | TabKey::SaveConflict(_))
+            Some(
+                TabKey::Diff { .. }
+                | TabKey::Commit { .. }
+                | TabKey::Compare { .. }
+                | TabKey::SaveConflict(_)
+                | TabKey::ReplacePreview(_),
+            )
             | None => window.focus(&self.focus_handle, cx),
         }
     }
@@ -2094,6 +2149,7 @@ impl Workbench {
             | TabKey::Compare { .. }
             | TabKey::Settings
             | TabKey::SaveConflict(_)
+            | TabKey::ReplacePreview(_)
             | TabKey::Output(_) => None,
         };
         let Some(path) = dirty else {
@@ -2127,6 +2183,7 @@ impl Workbench {
                 | TabKey::Compare { .. }
                 | TabKey::Settings
                 | TabKey::SaveConflict(_)
+                | TabKey::ReplacePreview(_)
                 | TabKey::Output(_) => None,
             })
             .filter(|path| within.is_none_or(|within| path.starts_with(within)))
@@ -2613,6 +2670,7 @@ impl Workbench {
             SideView::Explorer => self
                 .render_explorer(repository, window, cx)
                 .into_any_element(),
+            SideView::Search => self.render_search(repository, cx).into_any_element(),
             SideView::SourceControl => self
                 .render_scm_panel(repository, window, cx)
                 .into_any_element(),
@@ -2698,8 +2756,18 @@ impl Render for Workbench {
                 this.on_action(cx.listener(Self::close_folder))
                     .on_action(cx.listener(Self::toggle_side_bar))
                     .on_action(cx.listener(Self::focus_side_bar))
+                    .on_action(cx.listener(Self::find_in_files))
+                    .on_action(cx.listener(Self::replace_in_files))
+                    .on_action(cx.listener(Self::show_search))
+            })
+            .when(self.has_search_results(cx), |this| {
+                this.on_action(cx.listener(Self::focus_next_search_result))
+                    .on_action(cx.listener(Self::focus_previous_search_result))
             })
             .on_action(cx.listener(Self::focus_editor))
+            .when(self.can_preview_active(cx), |this| {
+                this.on_action(cx.listener(Self::open_active_preview))
+            })
             .when(self.editors.active_buffer().is_some(), |this| {
                 this.on_action(cx.listener(Self::save))
             })

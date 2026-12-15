@@ -197,7 +197,7 @@ fn the_menu_bar() {
     // AppKit appends AutoFill, Dictation and Emoji & Symbols to the edit
     // menu, as it does to VS Code's, in the bundle's language.
     let edit = &mut menus[2];
-    let ours = "粘贴 ⌘V → paste:";
+    let ours = "在文件中替换 ⇧⌘H";
     let appended = edit.find(ours).map(|start| edit.split_off(start + ours.len()));
     let appended = appended.expect("our edit items");
     assert!(appended.contains("startDictation:") && appended.contains("orderFrontCharacterPalette:"), "{appended}");
@@ -210,9 +210,9 @@ fn the_menu_bar() {
     let expected = [
         "Whit ▸ [关于 Whit, -, 首选项 ▸ [设置 ⌘,], -, 服务 ▸ [], -, 隐藏 Whit ⌘H, 隐藏其他 ⌥⌘H, 全部显示, -, 退出 Whit ⌘Q]",
         "文件 ▸ [新建窗口 ⇧⌘N, -, 打开... ⌘O, 打开文件夹..., 打开最近的文件 ▸ [重新打开已关闭的编辑器 ⇧⌘T, -, 更多... ⌃R, -, 清除最近打开的…], -, 保存 ⌘S, 全部保存 ⌥⌘S, -, 关闭编辑器 ⌘W, 关闭文件夹 [⌘K F], 关闭窗口 ⇧⌘W]",
-        "编辑 ▸ [撤消 ⌘Z, 恢复 ⇧⌘Z, -, 剪切 ⌘X → cut:, 复制 ⌘C → copy:, 粘贴 ⌘V → paste:]",
+        "编辑 ▸ [撤消 ⌘Z, 恢复 ⇧⌘Z, -, 剪切 ⌘X → cut:, 复制 ⌘C → copy:, 粘贴 ⌘V → paste:, -, 在文件中查找 ⇧⌘F, 在文件中替换 ⇧⌘H]",
         "选择 ▸ [全选 ⌘A → selectAll:]",
-        "查看 ▸ [外观 ▸ [主侧边栏 ⌘B], -, 资源管理器 ⇧⌘E, 源代码管理 ⌃⇧G]",
+        "查看 ▸ [外观 ▸ [主侧边栏 ⌘B], -, 资源管理器 ⇧⌘E, 搜索 ⇧⌘F, 源代码管理 ⌃⇧G]",
         "转到 ▸ [切换编辑器 ▸ [下一个编辑器 ⌥⌘→, 上一个编辑器 ⌥⌘←]]",
         "窗口 ▸ [最小化 ⌘M → performMiniaturize:, 缩放 → performZoom:, -, 全部置于顶层 → arrangeInFront:]",
     ];

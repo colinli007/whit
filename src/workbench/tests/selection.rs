@@ -1,7 +1,7 @@
 //! The changes list's own selection and keys (`source-control`「改动列表的
 //! 选择与键盘」).
 use super::*;
-use scm_selection::Row;
+use scm_panel::Row;
 
 fn file(group: ChangeGroup, path: &str) -> Row {
     Row::File(group, path.to_owned().into())

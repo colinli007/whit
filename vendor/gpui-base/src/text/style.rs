@@ -1,8 +1,22 @@
+// Modified by Whit; its patches/ folder holds the changes.
 use std::sync::Arc;
 
 use gpui::{HighlightStyle, Hsla, Rems, StyleRefinement, rems};
 
+use super::DocumentLayout;
 use crate::ColorTokens;
+
+/// When links are underlined.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LinkUnderline {
+    /// Never; links show by their color alone.
+    Never,
+    /// A hairline in a translucent link color, under every link.
+    #[default]
+    Always,
+    /// A line in the link color, under the link the pointer is on.
+    Hover,
+}
 
 /// TextViewStyle used to customize the style for [`super::TextView`].
 ///
@@ -27,6 +41,10 @@ pub struct TextViewStyle {
     inline_code: HighlightStyle,
     /// Explicit inline code refinements, applied after theme and surface colors.
     inline_code_style: StyleRefinement,
+    /// The refinements of `<kbd>`, or those of inline code when `None`.
+    keyboard_style: Option<StyleRefinement>,
+    /// The color of bold text, when it has one of its own.
+    strong: Option<Hsla>,
     /// Explicit list marker refinements, applied after theme and surface colors.
     list_style: StyleRefinement,
     /// Explicit blockquote refinements, applied after theme and surface colors.
@@ -39,6 +57,8 @@ pub struct TextViewStyle {
     /// when `None`.
     table_row_hover: Option<Hsla>,
     is_dark: bool,
+    link_underline: LinkUnderline,
+    document_layout: Option<Arc<DocumentLayout>>,
 }
 
 impl PartialEq for TextViewStyle {
@@ -58,11 +78,15 @@ impl PartialEq for TextViewStyle {
             && self.table_cell == other.table_cell
             && self.inline_code == other.inline_code
             && self.inline_code_style == other.inline_code_style
+            && self.keyboard_style == other.keyboard_style
+            && self.strong == other.strong
             && self.list_style == other.list_style
             && self.blockquote_style == other.blockquote_style
             && self.table_background == other.table_background
             && self.table_row_hover == other.table_row_hover
             && self.is_dark == other.is_dark
+            && self.link_underline == other.link_underline
+            && self.document_layout == other.document_layout
     }
 }
 
@@ -105,11 +129,15 @@ impl TextViewStyle {
                 ..Default::default()
             },
             inline_code_style: StyleRefinement::default(),
+            keyboard_style: None,
+            strong: None,
             list_style: StyleRefinement::default(),
             blockquote_style: StyleRefinement::default(),
             table_background: None,
             table_row_hover: None,
             is_dark,
+            link_underline: LinkUnderline::Always,
+            document_layout: None,
         }
     }
 
@@ -202,6 +230,20 @@ impl TextViewStyle {
         self
     }
 
+    /// Gives bold text a color of its own, as many style sheets do.
+    pub fn with_strong(mut self, color: Hsla) -> Self {
+        self.strong = Some(color);
+        self
+    }
+
+    /// Gives keys (`<kbd>`) a look of their own, in what
+    /// [`Self::with_inline_code_style`] supports. They show as inline code
+    /// otherwise.
+    pub fn with_keyboard_style(mut self, style: StyleRefinement) -> Self {
+        self.keyboard_style = Some(normalize_inline_code_style(style));
+        self
+    }
+
     /// Refines the marker of a bullet or numbered list item.
     ///
     /// Applied to the marker column after its defaults: the muted text color,
@@ -272,6 +314,36 @@ impl TextViewStyle {
     pub fn with_dark(mut self, is_dark: bool) -> Self {
         self.is_dark = is_dark;
         self
+    }
+
+    /// Sets when links are underlined. Defaults to always.
+    pub fn with_link_underline(mut self, underline: LinkUnderline) -> Self {
+        self.link_underline = underline;
+        self
+    }
+
+    /// Lays the blocks out as a browser does, with the lengths of a style
+    /// sheet, instead of by [`Self::with_paragraph_gap`] and the gaps
+    /// proportional to the text.
+    ///
+    /// Headings, quotes and list markers take their look from their
+    /// refinements alone, a code block shows no language, and a table is as
+    /// wide as its content, with no lines between its columns and its cells
+    /// centered in their row. An image that cannot be loaded shows its
+    /// alternative text.
+    pub fn with_document_layout(mut self, layout: DocumentLayout) -> Self {
+        self.document_layout = Some(Arc::new(layout));
+        self
+    }
+
+    /// When links are underlined.
+    pub fn link_underline(&self) -> LinkUnderline {
+        self.link_underline
+    }
+
+    /// The document layout, if the blocks are laid out as a browser does.
+    pub fn document_layout(&self) -> Option<&DocumentLayout> {
+        self.document_layout.as_deref()
     }
 
     /// The default body-text color.
@@ -348,6 +420,18 @@ impl TextViewStyle {
     /// Explicit inline code typography and box refinements.
     pub fn inline_code_style(&self) -> &StyleRefinement {
         &self.inline_code_style
+    }
+
+    /// The color of bold text, when it has one of its own.
+    pub fn strong(&self) -> Option<Hsla> {
+        self.strong
+    }
+
+    /// The refinements of keys (`<kbd>`).
+    pub fn keyboard_style(&self) -> &StyleRefinement {
+        self.keyboard_style
+            .as_ref()
+            .unwrap_or(&self.inline_code_style)
     }
 
     /// Explicit list marker refinements.

@@ -14,6 +14,7 @@ pub(super) enum TabCommand {
     CloseAll,
     CopyPath,
     CopyRelativePath,
+    OpenPreview,
     RevealInFinder,
     RevealInExplorer,
     KeepOpen,
@@ -31,6 +32,7 @@ impl TabCommand {
             Self::CloseAll => "全部关闭",
             Self::CopyPath => "复制路径",
             Self::CopyRelativePath => "复制相对路径",
+            Self::OpenPreview => "打开预览",
             Self::RevealInFinder => "在 Finder 中显示",
             Self::RevealInExplorer => "在资源管理器视图中显示",
             Self::KeepOpen => "保持打开状态",
@@ -61,17 +63,19 @@ pub(super) fn scheme(key: &TabKey) -> Option<Scheme> {
             ChangeGroup::Staged => Scheme::Git,
         }),
         TabKey::Revision { .. } => Some(Scheme::Git),
-        TabKey::Commit { .. } | TabKey::Settings | TabKey::Output(_) => None,
+        TabKey::Commit { .. } | TabKey::Settings | TabKey::Output(_) | TabKey::ReplacePreview(_) => None,
     }
 }
 
 /// The sections of `key`'s menu, each item with whether it is enabled. The
 /// sections sort by VS Code's group names (`1_close`, `1_cutcopypaste`,
-/// `2_files`, `3_preview`), the items by their `order`.
+/// `1_open`, `2_files`, `3_preview`), the items by their `order`. `can_preview`
+/// tells that the tab's file is Markdown on disk, not shown rendered already.
 pub(super) fn tab_menu(
     key: &TabKey,
     group: &EditorGroup,
     enable_preview: bool,
+    can_preview: bool,
 ) -> Vec<Vec<(TabCommand, bool)>> {
     let tabs = group.tabs();
     let last = tabs.last() == Some(key);
@@ -90,6 +94,9 @@ pub(super) fn tab_menu(
             (TabCommand::CopyPath, true),
             (TabCommand::CopyRelativePath, true),
         ]);
+        if can_preview {
+            sections.push(vec![(TabCommand::OpenPreview, true)]);
+        }
         let mut files = Vec::new();
         // `resourceScheme == file`.
         if scheme == Scheme::File {
@@ -144,7 +151,7 @@ mod tests {
         let mut group = EditorGroup::default();
         group.open(file("a.rs"), false);
         group.open(file("b.rs"), false);
-        let menu = tab_menu(&file("b.rs"), &group, false);
+        let menu = tab_menu(&file("b.rs"), &group, false, false);
         assert_eq!(
             commands(&menu),
             [
@@ -156,7 +163,7 @@ mod tests {
         );
         assert!(!enabled(&menu, CloseRight), "the last tab");
         assert!(enabled(&menu, CloseOthers));
-        assert!(enabled(&tab_menu(&file("a.rs"), &group, false), CloseRight));
+        assert!(enabled(&tab_menu(&file("a.rs"), &group, false, false), CloseRight));
     }
 
     #[test]
@@ -172,13 +179,32 @@ mod tests {
         }
         // A file on disk: 在 Finder 中显示 too.
         for key in [&changes, &merge, &conflict] {
-            assert_eq!(commands(&tab_menu(key, &group, false))[2], [RevealInFinder, RevealInExplorer]);
+            assert_eq!(commands(&tab_menu(key, &group, false, false))[2], [RevealInFinder, RevealInExplorer]);
         }
         // A `git:` file: not in Finder.
         for key in [&staged, &head] {
-            let menu = commands(&tab_menu(key, &group, false));
+            let menu = commands(&tab_menu(key, &group, false, false));
             assert_eq!(menu[1], [CopyPath, CopyRelativePath]);
             assert_eq!(menu[2], [RevealInExplorer]);
+        }
+    }
+
+    /// `markdown-preview`「从右键菜单打开预览」.
+    #[test]
+    fn a_markdown_file_can_show_rendered() {
+        let mut group = EditorGroup::default();
+        let changes = TabKey::Diff { group: ChangeGroup::Changes, path: "a.md".into() };
+        for key in [&file("a.md"), &changes] {
+            group.open(key.clone(), false);
+            let menu = tab_menu(key, &group, false, true);
+            assert_eq!(
+                commands(&menu)[1..4],
+                [
+                    vec![CopyPath, CopyRelativePath],
+                    vec![OpenPreview],
+                    vec![RevealInFinder, RevealInExplorer],
+                ]
+            );
         }
     }
 
@@ -186,13 +212,13 @@ mod tests {
     fn the_settings_page_has_no_file_items() {
         let mut group = EditorGroup::default();
         group.open(TabKey::Settings, false);
-        let menu = tab_menu(&TabKey::Settings, &group, false);
+        let menu = tab_menu(&TabKey::Settings, &group, false, false);
         assert_eq!(commands(&menu), [CLOSE.to_vec(), vec![Pin]]);
         assert!(!enabled(&menu, CloseOthers), "the only tab");
         assert!(!enabled(&menu, CloseRight));
         let commit = TabKey::Commit { hash: "945f4be".into() };
         group.open(commit.clone(), false);
-        assert_eq!(commands(&tab_menu(&commit, &group, false)), [CLOSE.to_vec(), vec![Pin]]);
+        assert_eq!(commands(&tab_menu(&commit, &group, false, false)), [CLOSE.to_vec(), vec![Pin]]);
     }
 
     #[test]
@@ -200,13 +226,13 @@ mod tests {
         let mut group = EditorGroup::default();
         group.open(file("a.rs"), false);
         group.open(file("b.rs"), true);
-        let menu = tab_menu(&file("b.rs"), &group, true);
+        let menu = tab_menu(&file("b.rs"), &group, true, false);
         assert_eq!(menu.last().unwrap(), &[(KeepOpen, true), (Pin, true)]);
         // On a tab that is no preview, there but disabled.
-        let menu = tab_menu(&file("a.rs"), &group, true);
+        let menu = tab_menu(&file("a.rs"), &group, true, false);
         assert_eq!(menu.last().unwrap(), &[(KeepOpen, false), (Pin, true)]);
         group.stick(&file("a.rs"));
-        let menu = tab_menu(&file("a.rs"), &group, true);
+        let menu = tab_menu(&file("a.rs"), &group, true, false);
         assert_eq!(menu.last().unwrap(), &[(KeepOpen, false), (Unpin, true)]);
     }
 }

@@ -3,7 +3,7 @@
 //! 冲突标签」): a notice offering to compare or overwrite, and the
 //! 「解决保存冲突」 tab, the file on disk against the editor's text, with
 //! buttons to keep either.
-use std::{fs, path::Path, sync::Arc, time::Duration};
+use std::{fs, path::Path, sync::Arc};
 
 use gpui_kit::component::{WindowExt as _, diff::DiffFile, notification::Notification};
 use gpui_kit::*;
@@ -14,12 +14,9 @@ use super::{
     file_name,
     editor_group::TabKey,
     notices::{NoticeButton, SaveNotice, with_buttons},
+    text_patch::text_patch,
 };
-use crate::{APP_NAME, git};
-
-/// Past this a comparison of large files settles for coarser blocks, as a
-/// reload does.
-const COMPARE_TIMEOUT: Duration = Duration::from_millis(500);
+use crate::APP_NAME;
 
 /// A 「解决保存冲突」 tab: the buffer whose text it compares, kept even once
 /// the file's own tab closes, as VS Code's diff holds the editor model.
@@ -35,25 +32,6 @@ impl SaveConflictView {
     pub(super) fn buffer(&self) -> &Entity<FileBuffer> {
         &self.buffer
     }
-}
-
-/// The patch from the file on disk to the editor's text, named `name`: every
-/// line in one file's hunks, as git's are read with all their context, and
-/// lines only, unchanged both sides when they are the same.
-pub(super) fn conflict_patch(name: &str, disk: &str, editor: &str) -> String {
-    if disk == editor {
-        return git::unchanged_patch(name, disk.as_bytes());
-    }
-    let diff = similar::TextDiff::configure()
-        .timeout(COMPARE_TIMEOUT)
-        .diff_lines(disk, editor);
-    let context = disk.lines().count().max(editor.lines().count());
-    let body = diff
-        .unified_diff()
-        .context_radius(context)
-        .header(&format!("a/{name}"), &format!("b/{name}"))
-        .to_string();
-    format!("diff --git a/{name} b/{name}\n{body}")
 }
 
 /// The tab's title, VS Code's `saveConflictDiffLabel`.
@@ -145,7 +123,7 @@ impl Workbench {
                 Ok(Decoded::Text { text, .. }) => text,
                 Ok(Decoded::Unsupported) | Err(_) => String::new(),
             };
-            conflict_patch(&name, &disk, &editor)
+            text_patch(&name, &disk, &editor)
         });
         view._comparing = cx.spawn(async move |this, cx| {
             let patch: Arc<str> = compare.await.into();
@@ -217,44 +195,8 @@ impl Workbench {
 #[cfg(test)]
 mod tests {
     use core::prelude::v1::test;
-    use gpui_kit::component::diff::DiffFileStatus;
 
     use super::*;
-
-    fn parsed(patch: &str) -> DiffFile {
-        let mut files = DiffFile::parse(patch).expect("a patch the diff reads");
-        assert_eq!(files.len(), 1);
-        files.remove(0)
-    }
-
-    #[test]
-    fn a_difference_shows_with_every_line() {
-        let disk = "one\ntwo\nx\nfour\nfive\nsix\nseven\neight\n";
-        let editor = "one\ntwo\ny\nfour\nfive\nsix\nseven\neight\n";
-        let patch = conflict_patch("a.rs", disk, editor);
-        assert!(patch.starts_with("diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n"));
-        let file = parsed(&patch);
-        assert_eq!(file.status(), DiffFileStatus::Modified);
-        assert_eq!((file.additions(), file.deletions()), (1, 1));
-        // One hunk from the first line to the last, nothing left out.
-        assert!(patch.contains("@@ -1,8 +1,8 @@"), "{patch}");
-    }
-
-    #[test]
-    fn the_same_text_shows_unchanged() {
-        let patch = conflict_patch("a.rs", "one\ntwo\n", "one\ntwo\n");
-        let file = parsed(&patch);
-        assert_eq!((file.additions(), file.deletions()), (0, 0));
-        assert!(patch.contains("@@ -1,2 +1,2 @@\n one\n two\n"), "{patch}");
-    }
-
-    #[test]
-    fn a_last_line_without_a_line_break() {
-        let patch = conflict_patch("a.rs", "one\ntwo", "one\nthree");
-        assert!(patch.contains("\\ No newline at end of file"), "{patch}");
-        let file = parsed(&patch);
-        assert_eq!((file.additions(), file.deletions()), (1, 1));
-    }
 
     #[test]
     fn the_title_is_vs_code_s() {

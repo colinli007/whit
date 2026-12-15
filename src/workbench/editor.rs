@@ -13,7 +13,7 @@ use serde_json::Value;
 use gpui_kit::{TestSupportExt as _, prelude::FluentBuilder as _, *};
 
 use super::{
-    CommitView, LoadState, Repository, Workbench, git_blame, paths_of, save_conflict, tab_actions,
+    CommitView, LoadState, Repository, Workbench, git_blame, paths_of, replace_preview, save_conflict, tab_actions,
     tab_menu::tab_menu,
     editor_group::{OutputTab, Rev, TabKey, display_path, home_dir},
     file_buffer::{Content, FileBuffer, Reopen},
@@ -22,6 +22,7 @@ use super::{
 };
 use crate::{
     CloseAllTabsInGroup, CloseSavedTabs, ConfigureEditors, GoToNextChange, GoToPreviousChange,
+    OpenMarkdownPreview,
     ShowOpenTabs, StageDiffFile, ToggleInlineView, TogglePreviewEditors,
     ToggleUseInlineViewWhenSpaceIsLimited, UnstageDiffFile,
     codicons::Codicon,
@@ -125,6 +126,7 @@ impl Workbench {
                         | TabKey::Compare { .. }
                         | TabKey::Settings
                         | TabKey::SaveConflict(_)
+                        | TabKey::ReplacePreview(_)
                         | TabKey::Output(_),
                     ),
                 ) => None,
@@ -152,7 +154,10 @@ impl Workbench {
             (None, Some(view)) => Some(render_text(view.read(cx).editor(), true)),
             (None, None) => self.editors.active_buffer().map(|buffer| {
                 let buffer = buffer.read(cx);
-                render_content(buffer.content(), buffer.editor(), false, cx)
+                match buffer.preview() {
+                    Some(preview) => preview.clone().into_any_element(),
+                    None => render_content(buffer.content(), buffer.editor(), false, cx),
+                }
             }),
         };
         let image_diff = self.render_image_diff(cx);
@@ -231,7 +236,7 @@ impl Workbench {
             TabKey::Compare { left, right } => format!("{left} ↔ {right}").into(),
             TabKey::Settings => "设置".into(),
             TabKey::Output(output) => output.title().into(),
-            TabKey::File(path) | TabKey::SaveConflict(path) => {
+            TabKey::File(path) | TabKey::SaveConflict(path) | TabKey::ReplacePreview(path) => {
                 let root = self.repository.as_ref().map(|repository| repository.root.as_path());
                 display_path(path, root, home_dir().as_deref()).into()
             }
@@ -280,7 +285,7 @@ impl Workbench {
             TabKey::Settings => Some(render_settings_tools(cx)),
             TabKey::File(_) => self.render_file_tools(cx),
             TabKey::Revision { path, .. } => Some(self.render_revision_tools(path, cx)),
-            TabKey::Output(_) => None,
+            TabKey::Output(_) | TabKey::ReplacePreview(_) => None,
             TabKey::SaveConflict(path) => Some(self.render_save_conflict_tools(path, cx)),
         };
         // Every tab's bar ends with 「更多操作...」.
@@ -409,7 +414,7 @@ impl Workbench {
         let click_key = key.clone();
         let middle_key = key.clone();
         let enable_preview = SettingsStore::global(cx).values().enable_preview;
-        let menu_sections = tab_menu(key, &self.editors.group, enable_preview);
+        let menu_sections = tab_menu(key, &self.editors.group, enable_preview, self.can_preview_tab(key, cx));
         let (menu_target, menu_this, menu_focus) =
             (key.clone(), cx.entity().downgrade(), self.focus_handle.clone());
 
@@ -534,6 +539,7 @@ impl Workbench {
                     format!("{} ↔ {}", name(left), name(right)).into()
                 }
                 TabKey::SaveConflict(path) => save_conflict::title(path).into(),
+                TabKey::ReplacePreview(path) => replace_preview::title(path).into(),
                 TabKey::Diff { group, .. } => {
                     let side = match group {
                         ChangeGroup::Staged => "索引",
@@ -571,6 +577,7 @@ impl Workbench {
             | TabKey::Commit { .. }
             | TabKey::Compare { .. }
             | TabKey::SaveConflict(_)
+            | TabKey::ReplacePreview(_)
             | TabKey::Output(_) => (None, false, false),
             TabKey::File(path) => {
                 let buffer = self.editors.buffers.get(path).map(|open| open.buffer.read(cx));
@@ -828,10 +835,30 @@ impl Workbench {
             })
     }
 
-    /// An SVG tab's switch between the image preview and its source text,
-    /// VS Code's `imagePreview.reopenAsText` and `reopenAsPreview`.
+    /// A file tab's switch between its source and how it shows otherwise: a
+    /// Markdown file's preview (`markdown.showPreview`, `markdown.showSource`),
+    /// or an SVG's image (`imagePreview.reopenAsText`, `reopenAsPreview`).
     fn render_file_tools(&self, cx: &mut Context<Self>) -> Option<Div> {
         let buffer = self.editors.active_buffer()?.clone();
+        if buffer.read(cx).preview().is_some() {
+            return Some(editor_actions().child(
+                title_action("show-source", Codicon::GoToFile, "显示源").on_click(cx.listener(
+                    move |this, _, window, cx| {
+                        buffer.update(cx, |buffer, cx| buffer.show_source(cx));
+                        this.focus_active_tab(window, cx);
+                    },
+                )),
+            ));
+        }
+        if buffer.read(cx).can_preview() {
+            return Some(editor_actions().child(
+                icon_button("open-preview", Codicon::Preview, TITLE_ACTION_SIZE, false)
+                    .tooltip(format!("{} ({})", "打开预览", "⇧⌘V"))
+                    .on_click(cx.listener(
+                    |this, _, window, cx| this.open_active_preview(&OpenMarkdownPreview, window, cx),
+                )),
+            ));
+        }
         let (icon, tooltip) = match buffer.read(cx).can_reopen(cx)? {
             Reopen::AsText => (Codicon::GoToFile, "以源文本形式重新打开"),
             Reopen::AsPreview => (Codicon::Preview, "以图像预览形式重新打开"),
@@ -948,6 +975,7 @@ pub(super) fn tab_id(key: &TabKey) -> SharedString {
         TabKey::Output(OutputTab::GitLog) => "tab-git-log".into(),
         TabKey::Output(OutputTab::CommandOutput(millis)) => format!("tab-git-error-{millis}").into(),
         TabKey::SaveConflict(path) => format!("tab-conflict-{}", path.display()).into(),
+        TabKey::ReplacePreview(path) => format!("tab-replace-{}", path.display()).into(),
     }
 }
 

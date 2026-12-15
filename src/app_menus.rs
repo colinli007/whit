@@ -8,10 +8,11 @@ use gpui_kit::component::input::{Copy, Cut, Paste, Redo, SelectAll, Undo};
 use gpui_kit::*;
 
 use crate::{
-    APP_NAME, About, BringAllToFront, ClearRecent, CloseActiveTab, CloseFolder, CloseWindow, Hide,
+    APP_NAME, About, BringAllToFront, ClearRecent, CloseActiveTab, CloseFolder, CloseWindow,
+    FindInFiles, Hide,
     HideOthers, Minimize, NewWindow, NextTab, OpenFileFolder, OpenFolder, OpenRecent, OpenRecentFolder,
-    OpenSettings, PreviousTab, Quit, RecentFolders, ReopenClosedTab, Save, SaveAll, ShowAll,
-    ShowExplorer, ShowSourceControl, ToggleSideBar, Zoom, recent,
+    OpenSettings, PreviousTab, Quit, RecentFolders, ReopenClosedTab, ReplaceInFiles, Save, SaveAll, ShowAll,
+    ShowExplorer, ShowSearch, ShowSourceControl, ToggleSideBar, Zoom, recent,
 };
 
 /// How many recent folders the 「打开最近的文件」 submenu lists, VS Code's
@@ -152,6 +153,9 @@ pub fn app_menus(cx: &App) -> Vec<Menu> {
             MenuItem::os_action("剪切", Cut, OsAction::Cut),
             MenuItem::os_action("复制", Copy, OsAction::Copy),
             MenuItem::os_action("粘贴", Paste, OsAction::Paste),
+            MenuItem::separator(),
+            MenuItem::action("在文件中查找", FindInFiles),
+            MenuItem::action("在文件中替换", ReplaceInFiles),
         ]),
         Menu::new("选择").items([MenuItem::os_action("全选", SelectAll, OsAction::SelectAll)]),
         Menu::new("查看").items([
@@ -160,6 +164,7 @@ pub fn app_menus(cx: &App) -> Vec<Menu> {
             ])),
             MenuItem::separator(),
             MenuItem::action("资源管理器", ShowExplorer),
+            MenuItem::action("搜索", ShowSearch),
             MenuItem::action("源代码管理", ShowSourceControl),
         ]),
         Menu::new("转到").items([MenuItem::submenu(Menu::new("切换编辑器").items([

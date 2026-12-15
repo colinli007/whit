@@ -10,6 +10,7 @@ const ITEMS: &[&str] = &[
     "在 Finder 中显示",
     "与已选项目进行比较",
     "选择以进行比较",
+    "在文件夹中查找...",
     "复制路径",
     "复制相对路径",
 ];
@@ -80,7 +81,7 @@ async fn files_and_folders_have_their_menus(cx: &mut TestAppContext) {
 
     assert_eq!(
         harness.explorer_menu("src", cx),
-        ["在 Finder 中显示", "-", "复制路径", "复制相对路径"]
+        ["在 Finder 中显示", "-", "在文件夹中查找...", "-", "复制路径", "复制相对路径"]
     );
     assert_eq!(harness.explorer_selected(cx).as_deref(), Some("src"));
 }

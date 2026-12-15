@@ -14,6 +14,7 @@ blame SHALL 只作用于当前标签是文件标签、且该文件是打开的�
 - 文件在仓库外、未跟踪或被忽略。
 - 仓库还没有任何提交。
 - 文件无法在编辑器中显示（二进制或编码不支持）。
+- 文件标签显示着 Markdown 预览（见 `markdown-preview`）。
 
 #### Scenario: 仓库外的文件
 
@@ -29,6 +30,11 @@ blame SHALL 只作用于当前标签是文件标签、且该文件是打开的�
 
 - **WHEN** `a.rs` 文件标签显示着 blame，用户切到「b.rs (工作树)」diff 标签
 - **THEN** 状态栏的 blame 项消失；切回 `a.rs` 后重新出现
+
+#### Scenario: Markdown 预览
+
+- **WHEN** 已跟踪的 `a.md` 显示着 blame，用户打开它的预览
+- **THEN** 预览中没有灰字，状态栏的 blame 项消失；回到源码后重新出现
 
 ### Requirement: blame 信息的来源
 

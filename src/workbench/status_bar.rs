@@ -284,7 +284,7 @@ impl Workbench {
         let cursor = self
             .editors
             .active_buffer()
-            .and_then(|buffer| buffer.read(cx).editor())
+            .and_then(|buffer| buffer.read(cx).visible_editor())
             .map(|editor| {
                 let position = editor.read(cx).cursor_position();
                 let label: SharedString =

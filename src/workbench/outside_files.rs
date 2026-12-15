@@ -40,6 +40,7 @@ impl Workbench {
                 | TabKey::Commit { .. }
                 | TabKey::Compare { .. }
                 | TabKey::Settings
+                | TabKey::ReplacePreview(_)
                 | TabKey::Output(_) => {
                     None
                 }

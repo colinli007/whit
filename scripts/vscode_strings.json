@@ -5,6 +5,12 @@
   "\n\n是否确实要放弃“{}”中的更改?": {
     "git_message": "\n\nAre you sure you want to discard changes in '{0}'?"
   },
+  " (使用 ⇅ 查看历史记录)": {
+    "core": "vs/base/browser/ui/inputbox/inputBox#history.inputbox.hint.suffix.inparens",
+    "args": [
+      "⇅"
+    ]
+  },
   "...1 个其他文件未显示": {
     "core": "vs/platform/dialogs/common/dialogs#moreFile"
   },
@@ -26,11 +32,17 @@
   "{deletions} 行删除{}": {
     "git_message": "{0} deletions{1}"
   },
+  "{files} 文件中有 {matches} 个结果": {
+    "core": "vs/workbench/contrib/search/browser/searchView#search.file.results"
+  },
   "{insertions} 个插入{}": {
     "git_message": "{0} insertion{1}"
   },
   "{insertions} 行插入{}": {
     "git_message": "{0} insertions{1}"
+  },
+  "{matches} 个结果，包含于 {files} 个文件中": {
+    "core": "vs/workbench/contrib/search/browser/searchView#search.file.result"
   },
   "{name} (在文件中) ↔ {name} (在 {APP_NAME} 中) - 解决保存冲突": {
     "core": "vs/workbench/contrib/files/browser/editors/textFileSaveErrorHandler#saveConflictDiffLabel"
@@ -95,6 +107,10 @@
   "{}年{}月{}日 {:02}:{:02}": {
     "whit": "blame 卡片里的日期，VS Code 用 JavaScript 的 toLocaleString 按 zh-CN 格式化，不来自语言包"
   },
+  "“{include}”中未找到任何结果": {
+    "core": "vs/workbench/contrib/search/browser/searchView#noResultsIncludes",
+    "without": " - "
+  },
   "“{name}”分支未被完全合并。是否仍要删除?": {
     "git_message": "The branch \"{0}\" is not fully merged. Delete anyway?"
   },
@@ -128,11 +144,23 @@
   "了解详细信息": {
     "git_message": "Learn More"
   },
+  "仅在打开的文件中搜索": {
+    "core": "vs/workbench/contrib/search/browser/searchView#onlyOpenEditors"
+  },
+  "仅在打开的编辑器中搜索": {
+    "core": "vs/workbench/contrib/search/browser/patternInputWidget#onlySearchInOpenEditors"
+  },
   "从 {remote}/{branch} 拉取 {behind} 个提交": {
     "git_message": "Pull {0} commits from {1}/{2}"
   },
   "从不": {
     "git_message": "Never"
+  },
+  "从搜索中排除文件夹": {
+    "core": "vs/workbench/contrib/search/browser/searchActionsFind#excludeFolderFromSearch"
+  },
+  "从搜索中排除文件类型": {
+    "core": "vs/workbench/contrib/search/browser/searchActionsFind#excludeFileTypeFromSearch"
   },
   "从最近打开中删除": {
     "core": "vs/workbench/browser/actions/windowActions#remove"
@@ -146,8 +174,14 @@
   "以下文件具有未保存的更改；如果继续，则提交内容将不包含这些更改: {}。\n\n你想在提交之前保存它吗?": {
     "git_message": "The following file has unsaved changes which won't be included in the commit if you proceed: {0}.\n\nWould you like to save it before committing?"
   },
+  "以列表形式查看": {
+    "core": "vs/workbench/contrib/search/browser/searchActionsTopBar#ViewAsListAction.label"
+  },
   "以图像预览形式重新打开": {
     "whit": "同上"
+  },
+  "以树形式查看": {
+    "core": "vs/workbench/contrib/search/browser/searchActionsTopBar#ViewAsTreeAction.label"
   },
   "以源文本形式重新打开": {
     "whit": "图片预览的切换按钮，来自工作区里另一个会话未提交的图片预览工作，文字待那份工作对照 VS Code 确认"
@@ -158,8 +192,23 @@
   "以超级用户身份覆盖...": {
     "core": "vs/workbench/contrib/files/browser/editors/textFileSaveErrorHandler#overwriteElevatedSudo"
   },
+  "以递归方式展开": {
+    "core": "vs/workbench/contrib/search/browser/searchActionsFind#search.expandRecursively"
+  },
+  "使用“排除设置”与“忽略文件”": {
+    "core": "vs/workbench/contrib/search/browser/searchView#useExcludesAndIgnoreFilesDescription"
+  },
   "使用所做的更改并覆盖文件内容": {
     "core": "vs/workbench/contrib/files/browser/fileActions.contribution#acceptLocalChanges"
+  },
+  "使用正则表达式": {
+    "core": "vs/base/browser/ui/findinput/findInputToggles#regexDescription"
+  },
+  "例如 *.ts, src/**/exclude": {
+    "core": "vs/workbench/contrib/search/browser/searchView#placeholder.excludes"
+  },
+  "例如 *.ts, src/**/include": {
+    "core": "vs/workbench/contrib/search/browser/searchView#placeholder.includes"
   },
   "保存": {
     "core": "vs/workbench/contrib/files/browser/fileActions.contribution#miSave"
@@ -179,8 +228,14 @@
   "保持打开状态": {
     "core": "vs/workbench/browser/parts/editor/editor.contribution#keepOpen"
   },
+  "保留大小写": {
+    "core": "vs/base/browser/ui/findinput/replaceInput#label.preserveCaseToggle"
+  },
   "储藏并签出": {
     "git_message": "Stash & Checkout"
+  },
+  "全字匹配": {
+    "core": "vs/base/browser/ui/findinput/findInputToggles#wordsDescription"
   },
   "全选": {
     "core": "vs/editor/browser/editorExtensions#miSelectAll"
@@ -191,8 +246,23 @@
   "全部关闭": {
     "core": "vs/workbench/browser/parts/editor/editor.contribution#closeAll"
   },
+  "全部复制": {
+    "core": "vs/workbench/contrib/search/browser/searchActionsCopy#copyAllLabel"
+  },
+  "全部展开": {
+    "core": "vs/workbench/contrib/search/browser/searchActionsTopBar#ExpandAllAction.label"
+  },
+  "全部折叠": {
+    "core": "vs/workbench/contrib/search/browser/searchActionsTopBar#CollapseDeepestExpandedLevelAction.label"
+  },
   "全部显示": {
     "core": "vs/platform/menubar/electron-main/menubar#mShowAll"
+  },
+  "全部替换": {
+    "core": "vs/workbench/contrib/search/browser/searchView#replaceAll.confirmation.title"
+  },
+  "全部替换(提交搜索以启用)": {
+    "core": "vs/workbench/contrib/search/browser/searchWidget#search.action.replaceAll.disabled.label"
   },
   "全部置于顶层": {
     "core": "vs/platform/menubar/electron-main/menubar#mBringToFront"
@@ -227,6 +297,9 @@
   "内联视图": {
     "core": "vs/workbench/browser/parts/editor/editor.contribution#inlineView"
   },
+  "再次搜索": {
+    "core": "vs/workbench/contrib/search/browser/searchView#rerunSearch.message"
+  },
   "分支": {
     "git_message": "branches"
   },
@@ -253,6 +326,12 @@
   },
   "切换折叠未更改的区域": {
     "core": "vs/editor/browser/widget/diffEditor/commands#toggleCollapseUnchangedRegions"
+  },
+  "切换搜索详细信息": {
+    "core": "vs/workbench/contrib/search/browser/searchView#moreSearch"
+  },
+  "切换替换": {
+    "core": "vs/workbench/contrib/search/browser/searchWidget#search.replace.toggle.button.title"
   },
   "切换编辑器": {
     "core": "vs/workbench/browser/parts/editor/editor.contribution#miSwitchEditor"
@@ -292,6 +371,12 @@
   "加载图片出错。": {
     "whit": "图片加载失败的提示，来自另一个会话未提交的图片预览工作，待确认"
   },
+  "包含的文件": {
+    "core": "vs/workbench/contrib/search/browser/searchView#searchScope.includes"
+  },
+  "区分大小写": {
+    "core": "vs/base/browser/ui/findinput/findInputToggles#caseDescription"
+  },
   "发布分支": {
     "git_message": "Publish Branch"
   },
@@ -306,6 +391,9 @@
   },
   "取消固定编辑器": {
     "core": "vs/workbench/browser/parts/editor/editorActions#unpinEditor"
+  },
+  "取消搜索": {
+    "core": "vs/workbench/contrib/search/browser/searchActionsTopBar#CancelSearchAction.label"
   },
   "取消暂存所有更改": {
     "git": "command.unstageAll"
@@ -337,6 +425,9 @@
   "启动": {
     "core": "vs/workbench/contrib/welcomeGettingStarted/browser/gettingStarted#start"
   },
+  "启用": {
+    "core": "vs/workbench/contrib/search/browser/searchView#excludes.enable"
+  },
   "启用后，差异编辑器将忽略前导空格或尾随空格中的更改。": {
     "core": "vs/editor/common/config/editorConfigurationSchema#ignoreTrimWhitespace"
   },
@@ -352,6 +443,10 @@
   "在 {remote}/{branch} 之间拉取 {behind} 个提交并推送 {ahead} 个提交": {
     "git_message": "Pull {0} and push {1} commits between {2}/{3}"
   },
+  "在“{include}”中找不到结果(“{exclude}”除外)": {
+    "core": "vs/workbench/contrib/search/browser/searchView#noResultsIncludesExcludes",
+    "without": " - "
+  },
   "在主侧栏和辅助侧栏的底部显示活动栏。": {
     "core": "vs/workbench/browser/workbench.contribution#workbench.activityBar.location.bottom"
   },
@@ -366,6 +461,24 @@
   },
   "在左侧选择一个文件": {
     "whit": "编辑区没有标签时的提示；同上"
+  },
+  "在所有文件中再次搜索": {
+    "core": "vs/workbench/contrib/search/browser/searchView#rerunSearchInAll.message"
+  },
+  "在找到结果前取消了搜索 - ": {
+    "core": "vs/workbench/contrib/search/browser/searchView#searchCanceled"
+  },
+  "在搜索中包括文件类型": {
+    "core": "vs/workbench/contrib/search/browser/searchActionsFind#includeFileTypeInSearch"
+  },
+  "在文件中替换": {
+    "core": "vs/workbench/contrib/search/browser/searchActionsNav#replaceInFiles"
+  },
+  "在文件中查找": {
+    "core": "vs/workbench/contrib/search/browser/searchActionsFind#findInFiles"
+  },
+  "在文件夹中查找...": {
+    "core": "vs/workbench/contrib/search/browser/searchActionsFind#findInFolder"
   },
   "在查找器中显示": {
     "git": "command.revealFileInOS.mac"
@@ -415,6 +528,9 @@
   "将 {ahead} 个提交推送到 {remote}/{branch}": {
     "git_message": "Push {0} commits to {1}/{2}"
   },
+  "将搜索限制为文件夹": {
+    "core": "vs/workbench/contrib/search/browser/searchActionsFind#restrictResultsToFolder"
+  },
   "将设置复制为 JSON 文本": {
     "core": "vs/workbench/contrib/preferences/browser/settingsTree#copySettingAsJSONLabel"
   },
@@ -456,11 +572,27 @@
   "已存在名为“{name}”的分支": {
     "git_message": "A branch named \"{0}\" already exists"
   },
+  "已将 {files} 个文件中出现的 {matches} 处替换为“{replacement}”。": {
+    "core": "vs/workbench/contrib/search/browser/searchView#replaceAll.occurrences.files.message",
+    "part": true
+  },
+  "已将 {files} 文件中出现的 {matches} 替换为“{replacement}”。": {
+    "core": "vs/workbench/contrib/search/browser/searchView#replaceAll.occurrence.file.message"
+  },
   "已更改": {
     "core": "vs/workbench/contrib/preferences/browser/settingsSearchMenu#modifiedSettingsSearch"
   },
   "已更改 {files} 个文件": {
     "git_message": "{0} files changed"
+  },
+  "已替换 {files} 文件中出现的 {matches}。": {
+    "core": "vs/workbench/contrib/search/browser/searchView#removeAll.occurrence.files.message"
+  },
+  "已替换 {files} 文件中的 {matches} 个匹配项。": {
+    "core": "vs/workbench/contrib/search/browser/searchView#removeAll.occurrence.file.message"
+  },
+  "已禁止排除设置和忽略文件": {
+    "core": "vs/workbench/contrib/search/browser/searchView#useIgnoresAndExcludesDisabled"
   },
   "应用储藏时存在合并冲突。请先解决这些问题，然后再提交更改。": {
     "git_message": "There are merge conflicts while applying the stash. Please resolve them before committing your changes."
@@ -528,6 +660,13 @@
   "找不到 git 命令，请先安装 git": {
     "whit": "git 不在 PATH 里时的错误；VS Code 的 git 扩展此时整个不启用，没有对应提示"
   },
+  "找不到搜索路径: {}": {
+    "core": "vs/workbench/contrib/search/browser/searchView#searchPathNotFoundError"
+  },
+  "找不到结果。请检查配置的排除项，并查看 gitignore 文件": {
+    "core": "vs/workbench/contrib/search/browser/searchView#noResultsFound",
+    "without": " - "
+  },
   "找到 1 个设置": {
     "core": "vs/workbench/contrib/preferences/browser/settingsEditor2#oneResult"
   },
@@ -542,6 +681,9 @@
   },
   "拉取，推送": {
     "git": "submenu.pullpush"
+  },
+  "排除的文件": {
+    "core": "vs/workbench/contrib/search/browser/searchView#searchScope.excludes"
   },
   "控制在编辑器打开时是否使用预览模式。每个编辑器组最多只能有一个预览模式编辑器。此编辑器在其选项卡或标题标签和“打开编辑器”视图中以斜体显示其文件名。其内容将替换为在预览模式下打开的下一个编辑器。在预览模式编辑器中进行更改将保留它，就像双击其标签或其标签上下文菜单中的“保持打开”选项一样。通过双击从资源管理器打开文件会立即保留其编辑器。": {
     "core": "vs/workbench/browser/workbench.contribution#enablePreview"
@@ -587,6 +729,12 @@
   "提交更改": {
     "git_message": "Commit Changes"
   },
+  "搜索": {
+    "core": "vs/workbench/contrib/search/browser/searchActionsBase#search"
+  },
+  "搜索: 键入搜索词，然后按 Enter 进行搜索": {
+    "core": "vs/workbench/contrib/search/browser/searchWidget#label.Search"
+  },
   "搜索设置": {
     "core": "vs/workbench/contrib/preferences/browser/settingsEditor2#SearchSettings.AriaLabel"
   },
@@ -620,8 +768,14 @@
   "文件": {
     "core": "vs/platform/menubar/electron-main/menubar#mFile"
   },
+  "文件不是 UTF-8 编码": {
+    "whit": "替换没有文件标签的文件失败时的原因，列在通知里；VS Code 会用猜测的编码打开再写（search「替换写入文件」）"
+  },
   "文件夹": {
     "core": "vs/workbench/browser/actions/windowActions#folders"
+  },
+  "文件是只读的": {
+    "whit": "全部替换的失败通知里一个文件的原因；VS Code 只弹出第一个错误，文件名和原因是系统的英文原文（search「替换写入文件」）"
   },
   "文本编辑器": {
     "core": "vs/workbench/contrib/preferences/browser/settingsLayout#textEditor"
@@ -661,6 +815,18 @@
   },
   "是": {
     "git_message": "Yes"
+  },
+  "是否将 {files} 个文件中的 {matches} 次匹配替换为“{replacement}”?": {
+    "core": "vs/workbench/contrib/search/browser/searchView#removeAll.occurrences.files.confirmation.message"
+  },
+  "是否将 {files} 文件中出现的 {matches} 替换为“{replacement}”?": {
+    "core": "vs/workbench/contrib/search/browser/searchView#removeAll.occurrence.file.confirmation.message"
+  },
+  "是否替换 {files} 文件中出现的 {matches}?": {
+    "core": "vs/workbench/contrib/search/browser/searchView#replaceAll.occurrence.files.confirmation.message"
+  },
+  "是否替换 {files} 文件中的 {matches} 个匹配项？": {
+    "core": "vs/workbench/contrib/search/browser/searchView#replaceAll.occurrence.file.confirmation.message"
   },
   "是否确定要还原全部 {} 个文件?": {
     "git_message": "Are you sure you want to restore ALL {0} files?"
@@ -731,6 +897,12 @@
   "更改": {
     "git_message": "Changes"
   },
+  "替换": {
+    "core": "vs/workbench/contrib/search/browser/searchView#replaceAll.confirm.button"
+  },
+  "替换: 键入待替换词，然后按 Enter 进行预览": {
+    "core": "vs/workbench/contrib/search/browser/searchWidget#label.Replace"
+  },
   "最小化": {
     "core": "vs/platform/menubar/electron-main/menubar#mMinimize"
   },
@@ -739,6 +911,22 @@
   },
   "服务": {
     "core": "vs/platform/menubar/electron-main/menubar#mServices"
+  },
+  "未在打开的编辑器中找到与“{include}”匹配的结果": {
+    "core": "vs/workbench/contrib/search/browser/searchView#noOpenEditorResultsIncludes",
+    "without": " - "
+  },
+  "未在打开的编辑器中找到与“{include}”匹配的结果(“{exclude}”除外)": {
+    "core": "vs/workbench/contrib/search/browser/searchView#noOpenEditorResultsIncludesExcludes",
+    "without": " - "
+  },
+  "未在打开的编辑器中找到结果(“{exclude}”除外)": {
+    "core": "vs/workbench/contrib/search/browser/searchView#noOpenEditorResultsExcludes",
+    "without": " - "
+  },
+  "未在打开的编辑器中找到结果。请检查配置的排除项，并查看 gitignore 文件": {
+    "core": "vs/workbench/contrib/search/browser/searchView#noOpenEditorResultsFound",
+    "without": " - "
   },
   "未找到设置": {
     "core": "vs/workbench/contrib/preferences/browser/settingsEditor2#noResults"
@@ -764,6 +952,9 @@
       "{0} (",
       ")"
     ]
+  },
+  "权限不足": {
+    "whit": "同「文件是只读的」"
   },
   "查看": {
     "core": "vs/platform/menubar/electron-main/menubar#mView"
@@ -837,11 +1028,17 @@
       "⌘Enter"
     ]
   },
+  "消除": {
+    "core": "vs/workbench/contrib/search/browser/searchActionsRemoveReplace#RemoveAction.label"
+  },
   "添加到 .gitignore": {
     "git": "command.ignore"
   },
   "清除": {
     "core": "vs/platform/workspaces/electron-main/workspacesHistoryMainService#clearButtonLabel"
+  },
+  "清除搜索结果": {
+    "core": "vs/workbench/contrib/search/browser/searchActionsTopBar#ClearSearchResultsAction.label"
   },
   "清除最近打开的…": {
     "core": "vs/workbench/browser/parts/editor/editor.contribution#miClearRecentOpen"
@@ -886,6 +1083,9 @@
   "确定，且不再询问": {
     "git_message": "OK, Don't Ask Again"
   },
+  "禁用": {
+    "core": "vs/workbench/contrib/search/browser/searchView#openEditors.disable"
+  },
   "移动到回收站": {
     "git_message": "Move to Trash"
   },
@@ -923,6 +1123,9 @@
       "{0} (",
       ")"
     ]
+  },
+  "结果集仅包含所有匹配项的子集。请使你的搜索更加具体以减少结果。": {
+    "core": "vs/workbench/contrib/search/browser/searchView#searchMaxResultsWarning"
   },
   "继续": {
     "git_message": "{0} Continue",
@@ -1050,6 +1253,10 @@
   "重试": {
     "core": "vs/workbench/contrib/files/browser/editors/textFileSaveErrorHandler#retry"
   },
+  "除“{exclude}”外，未找到任何结果": {
+    "core": "vs/workbench/contrib/search/browser/searchView#noResultsExcludes",
+    "without": " - "
+  },
   "隐藏 {APP_NAME}": {
     "core": "vs/platform/menubar/electron-main/menubar#mHide"
   },
@@ -1058,5 +1265,11 @@
   },
   "首选项": {
     "core": "vs/platform/menubar/electron-main/menubar#miPreferences"
+  },
+  "打开预览": {
+    "markdown": "markdown.preview.title"
+  },
+  "显示源": {
+    "markdown": "markdown.showSource.title"
   }
 }

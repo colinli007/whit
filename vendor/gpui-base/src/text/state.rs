@@ -1,3 +1,4 @@
+// Modified by Whit; its patches/ folder holds the changes.
 use futures::Stream as _;
 #[cfg(not(target_family = "wasm"))]
 use std::time::Instant;
@@ -32,6 +33,7 @@ use crate::{
             LeafRemap, PendingReveal, RangeHighlightFrame, RenderedIndex, RevealRequest,
         },
         selection_adapter::TextViewSelectionAdapter,
+        source_position::SourceScroll,
         stream_fade::{StreamFadeTracker, TextViewMotion},
     },
     touch_selection::caret_line_box,
@@ -157,9 +159,9 @@ pub struct TextViewState {
     /// The text a `TextView` element last handed over, to recognize the same
     /// string next frame without comparing its bytes.
     element_text: Option<SharedString>,
-    revision: usize,
+    pub(super) revision: usize,
     /// The revision of the update `parsed_content` was committed from.
-    committed_revision: usize,
+    pub(super) committed_revision: usize,
     /// The revision of the last update that replaced the text rather than
     /// appending to it.
     full_update_revision: usize,
@@ -167,6 +169,17 @@ pub struct TextViewState {
     rendered_index: Arc<OnceLock<RenderedIndex>>,
     range_highlights: Option<Arc<RangeHighlightFrame>>,
     pub(super) pending_reveal: Option<PendingReveal>,
+    pub(super) source_scroll: SourceScroll,
+    /// The viewport height the blocks were last rendered for.
+    pub(super) laid_out_height: Pixels,
+    /// Whether the blocks were painted with a selection since theirs was last
+    /// cleared. Each keeps its own part; visiting all of a large document on
+    /// every press, with nothing selected, would hold up the window.
+    blocks_selected: bool,
+    /// See [`Self::lazily_measured`].
+    lazily_measured: bool,
+    /// The number and width of the blocks whose heights were last estimated.
+    estimated: Option<(usize, Pixels)>,
     pub(super) selection_revision: usize,
     compatible_layout_update: bool,
     layout_text_style: Option<(gpui::TextStyle, Pixels)>,
@@ -264,6 +277,11 @@ impl TextViewState {
             rendered_index: Arc::default(),
             range_highlights: None,
             pending_reveal: None,
+            source_scroll: SourceScroll::default(),
+            laid_out_height: px(0.),
+            blocks_selected: false,
+            lazily_measured: false,
+            estimated: None,
             selection_revision: 0,
             compatible_layout_update: false,
             layout_text_style: None,
@@ -306,6 +324,37 @@ impl TextViewState {
     ) {
         self.selection_format = selection_format;
         cx.notify();
+    }
+
+    /// Measures only the blocks in and around the viewport of a scrollable
+    /// view, default false: every block is measured on the first layout and
+    /// after each change of the width, which a long document cannot afford.
+    /// The heights of the others are estimated, so the scrollbar and the
+    /// place of a selection in blocks above them are too.
+    pub fn lazily_measured(mut self) -> Self {
+        self.lazily_measured = true;
+        self.list_state = ListState::new(
+            self.list_state.item_count(),
+            gpui::ListAlignment::Top,
+            px(1000.),
+        );
+        self
+    }
+
+    /// Gives the blocks that were not measured yet a height, after a layout
+    /// that dropped the heights of all of them.
+    fn estimate_heights(&mut self, line_height: Pixels, window: &mut Window) {
+        let key = (self.list_state.item_count(), self.bounds.size.width);
+        if !self.lazily_measured || self.estimated == Some(key) || key.0 == 0 {
+            return;
+        }
+        self.estimated = Some(key);
+        let source = &self.parsed_content.document.source;
+        let lines = source.bytes().filter(|byte| *byte == b'\n').count() + 1;
+        let height = line_height * (lines as f32 / key.0 as f32);
+        _ = self.list_state.clone().with_uniform_item_height(height);
+        // It also forgets which heights were measured.
+        window.request_animation_frame();
     }
 
     /// Set whether the text view scrolls internally, default false.
@@ -394,7 +443,10 @@ impl TextViewState {
         self.stream_fade.set_motion(motion);
     }
 
-    pub(crate) fn set_markdown_extensions(
+    /// Sets what the parser takes besides Markdown, parsing the text again when
+    /// that changed. A `TextView` hands its own over with every frame; set them
+    /// first to parse a long text only once.
+    pub fn set_markdown_extensions(
         &mut self,
         markdown_extensions: Arc<MarkdownExtensions>,
         cx: &mut Context<Self>,
@@ -536,7 +588,7 @@ impl TextViewState {
             // Old native layouts must not project a still-active gesture back
             // into replaced content, including while a large parse is pending.
             self.selection_adapter.clear_copy_projections(cx);
-            self.parsed_content.document.clear_selection();
+            self.clear_selected_blocks();
         }
         let parse_synchronously = !append && text.len() <= MAX_SYNC_FULL_REPLACE_BYTES;
         let update_options = UpdateOptions {
@@ -565,6 +617,7 @@ impl TextViewState {
                         &content.document,
                         Instant::now(),
                     );
+                    self.carry_source_scroll(self.revision);
                     self.parsed_content = content;
                     self.parsed_error = None;
                     self.invalidate_measured_heights();
@@ -632,6 +685,7 @@ impl TextViewState {
                 if parsed_update.revision < self.revision {
                     self.stream_fade.note_extend(content.document.source.len());
                 }
+                self.carry_source_scroll(parsed_update.revision);
                 self.parsed_content = content;
                 self.parsed_error = None;
                 self.compatible_layout_update = parsed_update.selection_compatible;
@@ -870,17 +924,23 @@ impl TextViewState {
         self.auto_scroll.stop();
     }
 
+    fn clear_selected_blocks(&mut self) {
+        if std::mem::take(&mut self.blocks_selected) || self.has_view_selection() {
+            self.parsed_content.document.clear_selection();
+        }
+    }
+
     pub(super) fn reset_selection(&mut self) {
+        // Clear the inline selection state synchronously, so offscreen
+        // (virtualized) views that won't repaint don't leak stale selection
+        // text into a new cross-view copy.
+        self.clear_selected_blocks();
         self.preserve_inline_selection = false;
         self.multi_click_selection = None;
         self.selected_text_override = None;
         self.select_all = false;
         self.is_selecting = false;
         self.auto_scroll.stop();
-        // Clear the inline selection state synchronously, so offscreen
-        // (virtualized) views that won't repaint don't leak stale selection
-        // text into a new cross-view copy.
-        self.parsed_content.document.clear_selection();
     }
 
     fn reset_selection_and_adapter(&mut self, cx: &mut App) {
@@ -1152,7 +1212,23 @@ impl Render for TextViewState {
             foregrounds: Default::default(),
             reveal,
             body_font_size,
+            viewport_height: self.bounds.size.height,
         };
+
+        if self.laid_out_height != self.bounds.size.height {
+            self.laid_out_height = self.bounds.size.height;
+            let has_room_below = self
+                .text_view_style
+                .document_layout()
+                .is_some_and(|layout| layout.scroll_beyond_end.is_some());
+            // The last block's row includes the room to scroll beyond it.
+            if let Some(last) = self.list_state.item_count().checked_sub(1)
+                && has_room_below
+            {
+                self.list_state.remeasure_items(last..last + 1);
+            }
+        }
+        let line_height = window.line_height();
 
         let content = v_flex()
             .w_full()
@@ -1205,6 +1281,7 @@ impl Render for TextViewState {
                     )
                 };
                 let mut revision_changed = false;
+                let height_changed = state.read(cx).bounds().size.height != bounds.size.height;
                 state.update(cx, |state, cx| {
                     revision_changed = state
                         .selection_adapter
@@ -1214,9 +1291,15 @@ impl Render for TextViewState {
                         // retention before inline paint without invalidating rows again.
                         state.preserve_inline_selection = true;
                     }
+                    state.blocks_selected |= has_selection_snapshot || state.has_selection(cx);
                     state.update_bounds(bounds, cx);
                     state.compatible_layout_update = false;
+                    state.estimate_heights(line_height, window);
+                    state.land_source_scroll();
                 });
+                if height_changed && state.read(cx).text_view_style.document_layout().is_some() {
+                    window.request_animation_frame();
+                }
                 if !is_selecting
                     && ((size_changed && selection_involves_view && !compatible_layout_update)
                         || (revision_changed && has_selection_snapshot))
@@ -1229,6 +1312,7 @@ impl Render for TextViewState {
         if let Some(block_ix) = reveal_block {
             self.list_state.scroll_to_reveal_item(block_ix);
         }
+        self.apply_source_scroll(window);
         content
     }
 }

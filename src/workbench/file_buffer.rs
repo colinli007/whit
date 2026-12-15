@@ -18,11 +18,22 @@ use std::{
 
 use gpui_kit::component::{
     diff::{DiffRevealPosition, DiffTextPosition, detected_language},
-    input::{EditorState, InputEvent},
+    input::{
+        EditorState, InputEvent, OverviewRulerDecoration, OverviewRulerDecorationCollection,
+        RangeDecoration, RangeDecorationCollection, RangeDecorationStyle,
+    },
 };
 use gpui_kit::*;
 
-use super::image_preview::{PreviewImage, image_format};
+use super::{
+    image_preview::{PreviewImage, image_format},
+    markdown_links::{LinkBase, LinkTarget, is_markdown},
+    markdown_preview::{MarkdownPreview, MarkdownPreviewEvent, Place},
+};
+use crate::{
+    search::{self, Position},
+    theme::colors,
+};
 
 /// What the editor tab shows.
 pub(crate) enum Content {
@@ -84,9 +95,42 @@ pub(crate) enum FileBufferEvent {
     /// The text went from saved to having unsaved edits; VS Code pins a
     /// preview tab at that moment.
     Dirtied,
+    /// The text changed, by typing or by a reload.
+    Edited,
     /// The text was written to the file or reverted to it, VS Code's
     /// `onDidSave` and `onDidRevert`: a notice about a failed save is done.
     Synced,
+    /// A link of the Markdown preview was clicked that leads out of it.
+    OpenLink(LinkTarget),
+}
+
+/// Where opening a file takes its editor.
+#[derive(Clone, Debug)]
+pub(crate) enum Reveal {
+    /// From a diff: its selection, and its first visible line on top, as VS
+    /// Code's `git.openFile`. Past the end is the last line.
+    Diff(DiffRevealPosition),
+    /// From a search result: the match selected, in the middle unless it is in
+    /// view already (VS Code's `revealInCenterIfOutsideViewport`), its line
+    /// lit until the cursor moves.
+    Match(Range<Position>),
+    /// From a link or a Markdown preview: the cursor at the start of this
+    /// 0-based line, in the middle unless it is in view already.
+    Line(usize),
+}
+
+/// The matches of the search view in this file: all of them lit, the one the
+/// results list is at brighter.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SearchHighlights {
+    pub matches: Vec<Range<Position>>,
+    pub current: Option<Range<Position>>,
+}
+
+/// The editor's decorations for [`SearchHighlights`], made with the first.
+struct SearchDecorations {
+    text: RangeDecorationCollection,
+    ruler: OverviewRulerDecorationCollection,
 }
 
 pub(crate) struct FileBuffer {
@@ -108,12 +152,36 @@ pub(crate) struct FileBuffer {
     deleted: bool,
     /// Replacing it drops a read still in flight: only the latest applies.
     load_task: Task<()>,
-    /// Where to put the selection and the top line once the text is read.
-    pending_reveal: Option<DiffRevealPosition>,
+    /// Where to go once the text is read.
+    pending_reveal: Option<Reveal>,
+    search: SearchHighlights,
+    search_decorations: Option<SearchDecorations>,
+    /// The line a search result was opened at, lit while the selection is
+    /// still the one it was opened with.
+    opened_at: Option<(usize, Range<usize>)>,
+    /// The Markdown file rendered, while the tab shows that in place of the
+    /// editor, which still holds the text.
+    preview: Option<OpenPreview>,
+    /// The preview to show once the text is read.
+    pending_preview: Option<PreviewRequest>,
     _editor_subscriptions: [Subscription; 2],
 }
 
 impl EventEmitter<FileBufferEvent> for FileBuffer {}
+
+struct OpenPreview {
+    view: Entity<MarkdownPreview>,
+    _subscription: Subscription,
+}
+
+/// What a Markdown preview is opened with.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PreviewRequest {
+    /// The open folder, where links starting with `/` start.
+    pub root: Option<PathBuf>,
+    /// The anchor of the heading to go to, instead of the editor's place.
+    pub heading: Option<String>,
+}
 
 const BOM: &str = "\u{feff}";
 /// How much of a file is searched for a NUL byte, as VS Code does.
@@ -135,7 +203,13 @@ impl FileBuffer {
             });
             let subscriptions = [
                 // The tab's dot and the status bar's cursor position.
-                cx.observe(&editor, |_, _, cx| cx.notify()),
+                cx.observe(&editor, |this: &mut Self, editor, cx| {
+                    let selected = editor.read(cx).selected_range();
+                    if this.opened_at.take_if(|(_, opened)| *opened != selected).is_some() {
+                        this.draw_search_highlights(cx);
+                    }
+                    cx.notify()
+                }),
                 cx.subscribe(&editor, |this, _, event, cx| {
                     if matches!(event, InputEvent::Change) {
                         this.edited(cx);
@@ -156,6 +230,11 @@ impl FileBuffer {
                 deleted: false,
                 load_task: Task::ready(()),
                 pending_reveal: None,
+                search: SearchHighlights::default(),
+                search_decorations: None,
+                opened_at: None,
+                preview: None,
+                pending_preview: None,
                 _editor_subscriptions: subscriptions,
             };
             buffer.load(window, cx);
@@ -167,37 +246,245 @@ impl FileBuffer {
         &self.content
     }
 
-    /// The editor, while the content is text.
+    /// The editor, while the content is text. A Markdown preview may be
+    /// showing in its place, see [`Self::visible_editor`].
     pub(crate) fn editor(&self) -> Option<&Entity<EditorState>> {
         matches!(self.content, Content::Text(_)).then_some(&self.editor)
     }
 
-    /// Puts the keyboard focus in the editor, now or once the file is read.
-    pub(crate) fn focus(&self, window: &mut Window, cx: &mut App) {
-        self.editor.update(cx, |editor, cx| editor.focus(window, cx));
+    /// The editor, while it is what the tab shows.
+    pub(crate) fn visible_editor(&self) -> Option<&Entity<EditorState>> {
+        self.editor().filter(|_| self.preview.is_none())
     }
 
-    /// Selects `position`'s selection and scrolls its first visible line to
-    /// the top, now or once the file is read, as VS Code's `git.openFile`
-    /// sets the selection and reveals the range the diff showed. The line
-    /// numbers carry over as they are; past the end is the last line. The
-    /// keyboard stays where it is.
-    pub(crate) fn reveal(&mut self, position: DiffRevealPosition, cx: &mut Context<Self>) {
-        match self.content {
-            Content::Text(_) => self.apply_reveal(position, cx),
-            Content::Loading => self.pending_reveal = Some(position),
+    /// Puts the keyboard focus in what the tab shows, now or once the file is
+    /// read.
+    pub(crate) fn focus(&self, window: &mut Window, cx: &mut App) {
+        match &self.preview {
+            Some(preview) => preview.view.update(cx, |preview, cx| preview.focus(window, cx)),
+            None => self.editor.update(cx, |editor, cx| editor.focus(window, cx)),
+        }
+    }
+
+    /// The Markdown preview, while the tab shows it.
+    pub(crate) fn preview(&self) -> Option<&Entity<MarkdownPreview>> {
+        self.preview.as_ref().map(|preview| &preview.view)
+    }
+
+    /// Whether the tab shows the Markdown preview, or will once the file is
+    /// read.
+    pub(crate) fn previews(&self) -> bool {
+        self.preview.is_some() || self.pending_preview.is_some()
+    }
+
+    /// Whether the tab shows the source of a Markdown file, which can show
+    /// rendered instead.
+    pub(crate) fn can_preview(&self) -> bool {
+        self.visible_editor().is_some() && is_markdown(&self.abs_path)
+    }
+
+    /// Shows a Markdown file rendered in place of its source, now or once it
+    /// is read (`markdown-preview`「打开预览」). One that shows already goes to
+    /// the heading asked for.
+    pub(crate) fn show_preview(&mut self, request: PreviewRequest, window: &mut Window, cx: &mut Context<Self>) {
+        if !is_markdown(&self.abs_path) {
+            return;
+        }
+        match (&self.content, &self.preview) {
+            (Content::Loading, _) => self.pending_preview = Some(request),
+            (Content::Text(_), Some(preview)) => {
+                if let Some(heading) = request.heading {
+                    preview.view.update(cx, |preview, cx| preview.go_to_heading(heading, cx));
+                }
+            }
+            (Content::Text(_), None) => self.open_preview(request, window, cx),
             _ => {}
         }
     }
 
-    fn apply_reveal(&self, position: DiffRevealPosition, cx: &mut App) {
-        self.editor.update(cx, |editor, cx| {
-            let text = editor.value();
-            let (start, end) = position.selection;
-            let range = text_offset(&text, start)..text_offset(&text, end);
-            editor.set_selected_range(range, cx);
-            editor.set_first_visible_line(position.first_visible_line.saturating_sub(1), cx);
+    fn open_preview(&mut self, request: PreviewRequest, window: &mut Window, cx: &mut Context<Self>) {
+        let place = match request.heading {
+            Some(heading) => Place::Heading(heading),
+            None => Place::Offset(self.first_visible_offset(cx)),
+        };
+        let base = LinkBase {
+            directory: self.abs_path.parent().unwrap_or(Path::new("/")).to_owned(),
+            root: request.root,
+        };
+        let editor = self.editor.clone();
+        let view = cx.new(|cx| MarkdownPreview::new(editor, base, place, cx));
+        let subscription = cx.subscribe_in(&view, window, |this, _, event, window, cx| match event {
+            MarkdownPreviewEvent::ShowSource(offset) => this.show_source_at(*offset, window, cx),
+            MarkdownPreviewEvent::Open(target) => cx.emit(FileBufferEvent::OpenLink(target.clone())),
         });
+        // The editor takes the keyboard while the file is read.
+        if self.editor.focus_handle(cx).is_focused(window) {
+            view.update(cx, |preview, cx| preview.focus(window, cx));
+        }
+        self.preview = Some(OpenPreview { view, _subscription: subscription });
+        cx.notify();
+    }
+
+    /// Back to the source, the line on top being that on top of the preview;
+    /// when it was not scrolled, the editor stays as it was left.
+    pub(crate) fn show_source(&mut self, cx: &mut Context<Self>) {
+        self.pending_preview = None;
+        let Some(preview) = self.preview.take() else {
+            return;
+        };
+        if let Some(offset) = preview.view.read(cx).scrolled_to(cx) {
+            let line = self.line_of(offset, cx);
+            self.editor.update(cx, |editor, cx| editor.set_first_visible_line(line, cx));
+        }
+        cx.notify();
+    }
+
+    /// Back to the source with the cursor at `offset`, the start of a line,
+    /// which goes to the middle when it is out of view.
+    fn show_source_at(&mut self, offset: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let line = self.line_of(offset, cx);
+        self.reveal(Reveal::Line(line), window, cx);
+        self.focus(window, cx);
+    }
+
+    /// The offset of the line on top of the editor.
+    fn first_visible_offset(&self, cx: &App) -> usize {
+        let editor = self.editor.read(cx);
+        match editor.visible_row_range() {
+            Some(rows) if rows.start > 0 => LineStarts::of(&editor.value()).line(rows.start).start,
+            _ => 0,
+        }
+    }
+
+    fn line_of(&self, offset: usize, cx: &App) -> usize {
+        let text = self.editor.read(cx).value();
+        let before = &text.as_bytes()[..offset.min(text.len())];
+        before.iter().filter(|byte| **byte == b'\n').count()
+    }
+
+    /// Goes to `target`, now or once the file is read: in the source, which
+    /// takes the place of a Markdown preview. The keyboard stays where it is.
+    pub(crate) fn reveal(&mut self, target: Reveal, window: &mut Window, cx: &mut Context<Self>) {
+        self.pending_preview = None;
+        if self.preview.take().is_some() {
+            cx.notify();
+        }
+        match self.content {
+            Content::Text(_) => self.apply_reveal(target, window, cx),
+            Content::Loading => self.pending_reveal = Some(target),
+            _ => {}
+        }
+    }
+
+    fn apply_reveal(&mut self, target: Reveal, window: &mut Window, cx: &mut Context<Self>) {
+        match target {
+            Reveal::Diff(position) => self.editor.update(cx, |editor, cx| {
+                let text = editor.value();
+                let (start, end) = position.selection;
+                let range = text_offset(&text, start)..text_offset(&text, end);
+                editor.set_selected_range(range, cx);
+                editor.set_first_visible_line(position.first_visible_line.saturating_sub(1), cx);
+            }),
+            Reveal::Line(line) => {
+                self.center_unless_shown(line, 2, window, cx);
+                self.editor.update(cx, |editor, cx| {
+                    let start = LineStarts::of(&editor.value()).line(line).start;
+                    editor.set_selected_range(start..start, cx);
+                });
+            }
+            Reveal::Match(at) => {
+                let line = at.start.line;
+                // How many lines fit is known once the editor was laid out, by
+                // the second frame from now for a file just opened.
+                self.center_unless_shown(line, 2, window, cx);
+                let selected = self.editor.update(cx, |editor, cx| {
+                    let range = LineStarts::of(&editor.value()).range(&at);
+                    editor.set_selected_range(range, cx);
+                    editor.selected_range()
+                });
+                self.opened_at = Some((line, selected));
+                self.draw_search_highlights(cx);
+            }
+        }
+    }
+
+    fn center_unless_shown(&self, line: usize, frames: u8, window: &mut Window, cx: &mut Context<Self>) {
+        match self.editor.read(cx).visible_row_range() {
+            Some(laid_out) => {
+                // One row is cut off at the bottom and one is past it.
+                let shown = laid_out.start..laid_out.end.saturating_sub(2);
+                if !shown.contains(&line) {
+                    let first = line.saturating_sub(shown.len() / 2);
+                    self.editor.update(cx, |editor, cx| editor.set_first_visible_line(first, cx));
+                }
+            }
+            None if frames > 0 => {
+                // The selection alone would scroll only just far enough to show.
+                self.editor.update(cx, |editor, cx| editor.set_first_visible_line(0, cx));
+                cx.on_next_frame(window, move |this, window, cx| {
+                    this.center_unless_shown(line, frames - 1, window, cx)
+                })
+            }
+            // Its tab was left before it ever showed.
+            None => {}
+        }
+    }
+
+    /// Lights the search's matches in this file, or with none puts them out.
+    pub(crate) fn set_search_highlights(&mut self, search: SearchHighlights, cx: &mut Context<Self>) {
+        if self.search == search {
+            return;
+        }
+        if search.matches.is_empty() {
+            self.opened_at = None;
+        }
+        self.search = search;
+        self.draw_search_highlights(cx);
+    }
+
+    fn draw_search_highlights(&mut self, cx: &mut Context<Self>) {
+        if !matches!(self.content, Content::Text(_)) {
+            return;
+        }
+        if self.search.matches.is_empty() && self.search_decorations.is_none() && self.opened_at.is_none() {
+            return;
+        }
+        let text = self.editor.read(cx).value();
+        let starts = LineStarts::of(&text);
+        let fill = |range: Range<usize>, color| {
+            RangeDecoration::new(range).with_style(RangeDecorationStyle::Fill).with_color(color)
+        };
+        // Painted in this order: the line, its matches over it.
+        let line = self.opened_at.as_ref().map(|(line, _)| starts.line(*line));
+        let mut marks: Vec<RangeDecoration> =
+            line.into_iter().map(|line| fill(line, colors::range_highlight())).collect();
+        let mut ruler = Vec::new();
+        for found in &self.search.matches {
+            let color = match self.search.current.as_ref() == Some(found) {
+                true => colors::find_match(),
+                false => colors::find_match_highlight(),
+            };
+            let range = starts.range(found);
+            ruler.push(
+                OverviewRulerDecoration::new(range.clone()).with_color(colors::overview_find_match()),
+            );
+            marks.push(fill(range, color));
+        }
+        let decorations = self.search_decorations.get_or_insert_with(|| {
+            self.editor.update(cx, |editor, cx| SearchDecorations {
+                text: editor.create_range_decorations_collection(Vec::new(), cx),
+                ruler: editor.create_overview_ruler_decorations_collection(Vec::new(), cx),
+            })
+        });
+        decorations.text.set(marks, cx);
+        decorations.ruler.set(ruler, cx);
+    }
+
+    /// The ranges lit in the editor, and the marks on its scrollbar.
+    #[cfg(test)]
+    pub(crate) fn search_marks(&self, cx: &App) -> (Vec<Range<usize>>, Vec<Range<usize>>) {
+        let ranges = |marks: &SearchDecorations| (marks.text.get_ranges(cx), marks.ruler.get_ranges(cx));
+        self.search_decorations.as_ref().map(ranges).unwrap_or_default()
     }
 
     pub(crate) fn is_deleted(&self) -> bool {
@@ -284,8 +571,12 @@ impl FileBuffer {
                 self.content = Content::Text(format);
                 self.synced = Some(stamp);
                 self.deleted = false;
-                if let Some(position) = self.pending_reveal.take() {
-                    self.apply_reveal(position, cx);
+                self.draw_search_highlights(cx);
+                if let Some(target) = self.pending_reveal.take() {
+                    self.apply_reveal(target, window, cx);
+                }
+                if let Some(request) = self.pending_preview.take() {
+                    self.open_preview(request, window, cx);
                 }
             }
             Ok((Read::Text(Decoded::Unsupported), stamp)) => {
@@ -303,11 +594,36 @@ impl FileBuffer {
                 self.content = Content::Failed(error.to_string().into());
             }
         }
+        if !matches!(self.content, Content::Text(_)) {
+            self.preview = None;
+            self.pending_preview = None;
+        }
         cx.notify();
+    }
+
+    /// Writes over `places` in the editor, one step to undo.
+    pub(crate) fn replace_places(
+        &mut self,
+        places: &[(Range<Position>, String)],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.editor.update(cx, |editor, cx| {
+            let text = editor.value();
+            let starts = LineStarts::of(&text);
+            let mut edits: Vec<(Range<usize>, String)> =
+                places.iter().map(|(range, text)| (starts.range(range), text.clone())).collect();
+            // In text changed since the search, two places may have become one.
+            edits.sort_by_key(|(range, _)| (range.start, range.end));
+            edits.dedup_by(|next, before| next.0.start < before.0.end);
+            editor.break_undo_coalescing();
+            editor.apply_edits(&edits, window, cx);
+        });
     }
 
     /// Emits `Dirtied` for the edit that made the text differ from the file.
     fn edited(&mut self, cx: &mut Context<Self>) {
+        cx.emit(FileBufferEvent::Edited);
         if self.is_dirty(cx) {
             cx.emit(FileBufferEvent::Dirtied);
         }
@@ -435,6 +751,9 @@ impl FileBuffer {
                     editor.apply_edits(&edits, window, cx);
                     editor.version()
                 });
+                if let Some(preview) = &self.preview {
+                    preview.view.update(cx, |preview, cx| preview.follow(Some(&edits), cx));
+                }
                 self.content = Content::Text(format);
                 self.synced = Some(on_disk);
             }
@@ -534,6 +853,20 @@ fn save_bytes(path: &Path, bytes: &[u8], synced: Option<Stamp>, options: SaveOpt
     })
 }
 
+/// Changes a file no tab has open: `change` gets its text as it is written and
+/// gives what to write. Returns that. What opening and saving it would refuse
+/// is refused here.
+pub(crate) fn rewrite(path: &Path, change: impl FnOnce(&str) -> String) -> Result<String, SaveError> {
+    let bytes = fs::read(path).map_err(|error| SaveError::Other(error.to_string()))?;
+    let Ok(text) = String::from_utf8(bytes) else {
+        return Err(SaveError::Other("文件不是 UTF-8 编码".into()));
+    };
+    let text = change(&text);
+    let options = SaveOptions { overwrite: true, ..SaveOptions::default() };
+    save_bytes(path, text.as_bytes(), None, options)?;
+    Ok(text)
+}
+
 /// Writes `bytes` over the file with an administrator's rights: they go to a
 /// file of our own, which a shell run with macOS's administrator prompt
 /// copies over the file, as VS Code's `sudo-prompt` does.
@@ -589,6 +922,38 @@ fn text_offset(text: &str, position: DiffTextPosition) -> usize {
     let line_end = text[start..].find('\n').map_or(text.len(), |end| start + end);
     let line_end = if text[..line_end].ends_with('\r') { line_end - 1 } else { line_end };
     (start + position.offset).min(line_end)
+}
+
+/// Where each line of a text starts, to turn a search's places into offsets.
+struct LineStarts<'a> {
+    text: &'a str,
+    starts: Vec<usize>,
+}
+
+impl<'a> LineStarts<'a> {
+    fn of(text: &'a str) -> Self {
+        let breaks = text.match_indices('\n').map(|(ix, _)| ix + 1);
+        Self { text, starts: std::iter::once(0).chain(breaks).collect() }
+    }
+
+    /// The line without its line break; past the end, nothing at the end.
+    fn line(&self, line: usize) -> Range<usize> {
+        let Some(&start) = self.starts.get(line) else {
+            return self.text.len()..self.text.len();
+        };
+        let end = self.starts.get(line + 1).map_or(self.text.len(), |next| next - 1);
+        start..end
+    }
+
+    /// The nearest range the text has, as the text may have changed since the
+    /// search (VS Code's `validateRange`).
+    fn range(&self, range: &Range<Position>) -> Range<usize> {
+        let offset = |position: Position| {
+            let line = self.line(position.line);
+            line.start + search::clamp(&self.text[line], position.column)
+        };
+        offset(range.start)..offset(range.end)
+    }
 }
 
 /// Text when the bytes are UTF-8 without a NUL near the start, as the editor

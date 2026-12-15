@@ -1,3 +1,4 @@
+// Modified by Whit; its patches/ folder holds the changes.
 use std::{
     cell::RefCell,
     ops::Range,
@@ -20,7 +21,7 @@ use crate::text::text_view::{LinkClickHandlerFn, handle_link_click};
 use super::{
     inline::{Inline, InlineHighlight, InlineState, code_insets, text_runs, text_size_ranges},
     inline_object::{InlineObject, MeasuredInlineObject},
-    node::LinkMark,
+    node::{LinkMark, image_fallback},
     range_highlight::RevealAt,
 };
 
@@ -68,7 +69,8 @@ pub(super) enum InlineFlowItem {
     Image {
         source: ImageSource,
         link: Option<LinkMark>,
-        title: String,
+        /// Shown in place of an image that fails to load.
+        alt: SharedString,
         width: Option<DefiniteLength>,
         height: Option<DefiniteLength>,
     },
@@ -224,6 +226,7 @@ enum MeasureItem {
     },
     Image {
         source: ImageSource,
+        alt: SharedString,
         width: Option<DefiniteLength>,
         height: Option<DefiniteLength>,
     },
@@ -299,13 +302,19 @@ impl InlineFlow {
         ix: usize,
         source: &ImageSource,
         link: &Option<LinkMark>,
-        _title: &str,
+        alt: &SharedString,
         size: Size<Pixels>,
         link_click_handler: Option<Arc<LinkClickHandlerFn>>,
+        cx: &App,
     ) -> AnyElement {
+        let link_color = link
+            .as_ref()
+            .and_then(|_| crate::GlobalState::global(cx).text_view_state())
+            .map(|view| view.read(cx).text_view_style.link());
         img(source.clone())
             .id(ix)
             .object_fit(ObjectFit::Contain)
+            .with_fallback(image_fallback(alt.clone(), link_color))
             .max_w(relative(1.))
             .w(size.width)
             .h(size.height)
@@ -386,11 +395,13 @@ impl Element for InlineFlow {
             .map(|(ix, item)| match item {
                 MeasureItem::Image {
                     source,
+                    alt,
                     width,
                     height,
                 } => Some(measure_image_size(
                     ix,
                     source,
+                    alt,
                     *width,
                     *height,
                     typography.line_height,
@@ -732,7 +743,7 @@ impl Element for InlineFlow {
                     let InlineFlowItem::Image {
                         source,
                         link,
-                        title,
+                        alt,
                         ..
                     } = &self.items[*item_ix]
                     else {
@@ -745,18 +756,25 @@ impl Element for InlineFlow {
                         elements.len(),
                         source,
                         link,
-                        title.as_str(),
+                        alt,
                         fragment_size,
                         self.link_click_handler.clone(),
-                    );
-                    element.prepaint_as_root(
-                        bounds.origin + origin,
-                        size(
-                            AvailableSpace::Definite(fragment_size.width),
-                            AvailableSpace::Definite(fragment_size.height),
-                        ),
-                        window,
                         cx,
+                    );
+                    // Its alternative text measured with the flow's style.
+                    window.with_text_style(
+                        Some(text_style.subtract(&Default::default())),
+                        |window| {
+                            element.prepaint_as_root(
+                                bounds.origin + origin,
+                                size(
+                                    AvailableSpace::Definite(fragment_size.width),
+                                    AvailableSpace::Definite(fragment_size.height),
+                                ),
+                                window,
+                                cx,
+                            );
+                        },
                     );
                     elements.push(FlowPaintItem {
                         element,
@@ -850,11 +868,13 @@ impl From<&InlineFlowItem> for MeasureItem {
             },
             InlineFlowItem::Image {
                 source,
+                alt,
                 width,
                 height,
                 ..
             } => MeasureItem::Image {
                 source: source.clone(),
+                alt: alt.clone(),
                 width: *width,
                 height: *height,
             },
@@ -914,11 +934,13 @@ pub(super) fn intrinsic_width(
         .map(|(ix, item)| match item {
             MeasureItem::Image {
                 source,
+                alt,
                 width,
                 height,
             } => Some(measure_image_size(
                 ix,
                 source,
+                alt,
                 *width,
                 *height,
                 line_height,
@@ -1113,7 +1135,10 @@ fn layout_measured_flow(
                             shape_line(subtext.clone(), segment_font_size, &runs, window);
                         let is_code = highlights.iter().any(|(_, h)| h.font_size_scale.is_some());
                         let insets = code_insets(&highlights, segment_font_size, window.rem_size());
-                        let width = shaped_line.width() + insets.left + insets.right;
+                        let width = shaped_line.width()
+                            + trimmed_space(&shaped_line, segment_font_size, &runs, window)
+                            + insets.left
+                            + insets.right;
                         // Measure the run by its glyph box. The body strut already
                         // carries the line's leading, so a run only has to fit its
                         // glyphs: leading of its own would make a smaller or
@@ -1521,6 +1546,8 @@ enum ShapedSpan {
         range: Range<usize>,
         line: Box<ShapedLine>,
         padding: Pixels,
+        /// Added at the end of the text, see [`trimmed_space`].
+        trimmed: Pixels,
     },
     Fixed {
         range: Range<usize>,
@@ -1566,12 +1593,14 @@ fn shaped_spans(
                             &runs,
                             window,
                         ));
+                        let trimmed = trimmed_space(&line, font_size * scale, &runs, window);
                         let insets = code_insets(&highlights, font_size * scale, window.rem_size());
                         let padding = insets.left + insets.right;
                         spans.push(ShapedSpan::Text {
                             range: item_start + start..item_start + end,
                             line,
                             padding,
+                            trimmed,
                         });
                     }
                 }
@@ -1604,6 +1633,7 @@ fn spans_width(spans: &[ShapedSpan], range: Range<usize>) -> Pixels {
                 range: span_range,
                 line,
                 padding,
+                trimmed,
             } => {
                 let start = range.start.max(span_range.start);
                 let end = range.end.min(span_range.end);
@@ -1613,6 +1643,11 @@ fn spans_width(spans: &[ShapedSpan], range: Range<usize>) -> Pixels {
                 line.x_for_index(end - span_range.start)
                     - line.x_for_index(start - span_range.start)
                     + *padding
+                    + if end == span_range.end {
+                        *trimmed
+                    } else {
+                        Pixels::ZERO
+                    }
             }
             ShapedSpan::Fixed {
                 range: span_range,
@@ -1701,6 +1736,7 @@ fn push_text_wrap_fragments<'a>(
 fn measure_image_size(
     ix: usize,
     source: &ImageSource,
+    alt: &SharedString,
     width: Option<DefiniteLength>,
     height: Option<DefiniteLength>,
     line_height: Pixels,
@@ -1711,7 +1747,7 @@ fn measure_image_size(
     let intrinsic_size = if width.is_some() && height.is_some() {
         None
     } else {
-        intrinsic_image_size(ix, source, width, height, window, cx)
+        intrinsic_image_size(ix, source, alt, width, height, window, cx)
     };
     image_size(width, height, intrinsic_size, line_height, rem_size)
 }
@@ -1719,6 +1755,7 @@ fn measure_image_size(
 fn intrinsic_image_size(
     ix: usize,
     source: &ImageSource,
+    alt: &SharedString,
     width: Option<DefiniteLength>,
     height: Option<DefiniteLength>,
     window: &mut Window,
@@ -1727,6 +1764,7 @@ fn intrinsic_image_size(
     let mut element = img(source.clone())
         .id(ix)
         .object_fit(ObjectFit::Contain)
+        .with_fallback(image_fallback(alt.clone(), None))
         .max_w(relative(1.))
         .when_some(width, |this, width| this.w(width))
         .when_some(height, |this, height| this.h(height))
@@ -1797,6 +1835,40 @@ fn shape_line(
 /// The line height GPUI's text layout gives a plain line in `text_style`.
 /// Unlike `Window::line_height`, it is not first rounded to a whole logical
 /// pixel, which would make a flow line taller than a plain one.
+/// The space a full-width mark loses at the end of `line`. Core Text trims the
+/// empty half of `、` or `。` that ends a line, but here the line goes on with
+/// the next fragment.
+fn trimmed_space(
+    line: &ShapedLine,
+    font_size: Pixels,
+    runs: &[TextRun],
+    window: &mut Window,
+) -> Pixels {
+    /// Ends the text without drawing anything or taking room.
+    const JOINER: char = '\u{200D}';
+    let ends_with_mark = line.text.ends_with(|c| {
+        matches!(
+            c,
+            '\u{3001}'..='\u{301F}' | '\u{FF01}'..='\u{FF60}' | '\u{2018}'..='\u{201D}'
+        )
+    });
+    let Some((last, before)) = runs.split_last().filter(|_| ends_with_mark) else {
+        return Pixels::ZERO;
+    };
+    let mut runs = before.to_vec();
+    runs.push(TextRun {
+        len: last.len + JOINER.len_utf8(),
+        ..last.clone()
+    });
+    let joined = shape_line(
+        format!("{}{JOINER}", line.text).into(),
+        font_size,
+        &runs,
+        window,
+    );
+    (joined.width() - line.width()).max(Pixels::ZERO)
+}
+
 fn plain_line_height(text_style: &TextStyle, rem_size: Pixels, window: &Window) -> Pixels {
     window.pixel_snap(
         text_style
@@ -2029,6 +2101,7 @@ mod tests {
         };
         let items = vec![MeasureItem::Image {
             source: SharedUri::from("https://example.com/photo.png").into(),
+            alt: SharedString::default(),
             width: None,
             height: None,
         }];
@@ -2091,6 +2164,7 @@ mod tests {
             },
             MeasureItem::Image {
                 source: SharedUri::from("https://example.com/badge.png").into(),
+                alt: SharedString::default(),
                 width: None,
                 height: None,
             },
@@ -2183,6 +2257,7 @@ mod tests {
             let items = vec![
                 MeasureItem::Image {
                     source: SharedUri::from("https://example.com/icon.png").into(),
+                    alt: SharedString::default(),
                     width: None,
                     height: None,
                 },

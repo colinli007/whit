@@ -99,6 +99,68 @@ pub mod colors {
     pub fn action_bar_toggled_background() -> Hsla {
         rgba(0x3655B566).into()
     }
+    /// `inputOption.activeBorder` of Monokai Dimmed, round a toggle that is on.
+    pub fn input_option_active_border() -> Hsla {
+        rgb(0x3655B5).into()
+    }
+    /// `inputOption.activeForeground`, VS Code's dark default.
+    pub fn input_option_active_foreground() -> Hsla {
+        rgb(0xFFFFFF).into()
+    }
+    /// `inputOption.hoverBackground`, VS Code's dark default.
+    pub fn input_option_hover() -> Hsla {
+        rgba(0x5A5D5E80).into()
+    }
+    /// `inputValidation.errorBorder`, VS Code's dark default.
+    pub fn input_error_border() -> Hsla {
+        rgb(0xBE1100).into()
+    }
+    /// `inputValidation.errorBackground`, VS Code's dark default.
+    pub fn input_error_background() -> Hsla {
+        rgb(0x5A1D1D).into()
+    }
+    /// `search.resultsInfoForeground`: the foreground at 65%.
+    pub fn search_results_info() -> Hsla {
+        rgba(0xCCCCCCA6).into()
+    }
+    /// `editor.findMatchHighlightBackground`, VS Code's dark default: every
+    /// match of a search, in the results and in the editor.
+    pub fn find_match_highlight() -> Hsla {
+        rgba(0xEA5C0055).into()
+    }
+    /// `editor.findMatchBackground`, VS Code's dark default: the match the
+    /// editor is at.
+    pub fn find_match() -> Hsla {
+        rgb(0x515C6A).into()
+    }
+    /// `editor.rangeHighlightBackground`, VS Code's dark default: the line a
+    /// result was opened at.
+    pub fn range_highlight() -> Hsla {
+        rgba(0xFFFFFF0B).into()
+    }
+    /// `editorOverviewRuler.findMatchForeground`, VS Code's dark default.
+    pub fn overview_find_match() -> Hsla {
+        rgba(0xD186167E).into()
+    }
+    /// `diffEditor.removedTextBackground`, VS Code's dark default: a match
+    /// about to be replaced, in the results.
+    pub fn replaced_text() -> Hsla {
+        rgba(0xFF000033).into()
+    }
+    /// `diffEditor.insertedTextBackground`, VS Code's dark default: what
+    /// replaces it.
+    pub fn replacement_text() -> Hsla {
+        rgba(0x9CCC2C33).into()
+    }
+    /// `diffEditor.insertedLineBackground`, VS Code's dark default: the
+    /// border round it.
+    pub fn replacement_text_border() -> Hsla {
+        rgba(0x9BB95533).into()
+    }
+    /// `toolbar.hoverBackground`, VS Code's dark default.
+    pub fn toolbar_hover() -> Hsla {
+        rgba(0x5A5D5E50).into()
+    }
     /// `icon.foreground`, VS Code's dark default, which Monokai Dimmed
     /// keeps: the color of every action bar icon.
     pub fn icon_foreground() -> Hsla {
@@ -236,6 +298,42 @@ pub mod colors {
     /// `editorInlayHint.foreground`; Monokai Dimmed sets neither.
     pub fn blame_decoration() -> Hsla {
         rgb(0x969696).into()
+    }
+
+    /// The page of a Markdown preview, from `github-light.css` of the VS Code
+    /// extension Markdown Preview Enhanced: always light, whatever the theme.
+    pub fn markdown_background() -> Hsla {
+        rgb(0xFFFFFF).into()
+    }
+    pub fn markdown_foreground() -> Hsla {
+        rgb(0x333333).into()
+    }
+    /// Headings, bold text and code.
+    pub fn markdown_strong() -> Hsla {
+        rgb(0x000000).into()
+    }
+    /// Quotes and headings of level 6.
+    pub fn markdown_muted_foreground() -> Hsla {
+        rgb(0x5C5C5C).into()
+    }
+    pub fn markdown_link() -> Hsla {
+        rgb(0x0088CC).into()
+    }
+    /// The lines of tables, quotes and rules.
+    pub fn markdown_border() -> Hsla {
+        rgb(0xD6D6D6).into()
+    }
+    /// Behind inline code, keys and quotes.
+    pub fn markdown_code_background() -> Hsla {
+        rgb(0xF0F0F0).into()
+    }
+    /// Behind code blocks, from `prism_theme/github.css` there.
+    pub fn markdown_code_block_background() -> Hsla {
+        rgb(0xF5F5F5).into()
+    }
+    /// Selected text on a light page in Chromium on macOS.
+    pub fn markdown_selection() -> Hsla {
+        rgb(0xB3D7FE).into()
     }
 
     /// The dark squares behind an image, from the image preview's

@@ -116,3 +116,64 @@ async fn the_active_icon_on_top_does_nothing(cx: &mut TestAppContext) {
     assert!(harness.side_bar_shown(cx));
     assert_eq!(cx.update(|cx| SettingsStore::global(cx).values().activity_bar_location), ActivityBarLocation::Top);
 }
+
+/// Leaving a folder takes the side bar and the folder's tabs along: the
+/// keyboard goes to the editor area, so the window's keys go on working
+/// without a click, whatever had it.
+#[gpui_kit::test]
+async fn the_keys_work_after_leaving_a_folder(cx: &mut TestAppContext) {
+    let repository = repository_with_changes(&["a.txt"]);
+    let other = repository_with_changes(&["b.txt"]);
+    let harness = open_window(Some(repository.path().to_path_buf()), cx);
+    harness.wait_for(&[(Changes, "a.txt")], cx).await;
+    for focus in ["ctrl-shift-g", "cmd-shift-e", "cmd-shift-f"] {
+        harness.press(focus, cx);
+        cx.run_until_parked();
+        harness.press("cmd-k", cx);
+        harness.press("f", cx);
+        cx.run_until_parked();
+        assert_eq!(harness.root(cx), None, "{focus}");
+        harness.click(("recent-folder", 0usize), cx);
+        harness.wait_for(&[(Changes, "a.txt")], cx).await;
+        harness.press("cmd-shift-e", cx);
+        assert!(harness.explorer_focused(cx), "{focus}");
+    }
+
+    // From a file of the folder, and straight to another folder.
+    harness.open_file("a.txt", cx);
+    harness.press("cmd-o", cx);
+    let path = other.path().to_path_buf();
+    cx.simulate_path_prompt_response(move |_| Some(vec![path]));
+    harness.wait_for(&[(Changes, "b.txt")], cx).await;
+    harness.press("cmd-shift-e", cx);
+    assert!(harness.explorer_focused(cx), "another folder");
+}
+
+/// A file outside the folder keeps its tab, and the keyboard.
+#[gpui_kit::test]
+async fn leaving_a_folder_keeps_the_keyboard_in_an_outside_file(cx: &mut TestAppContext) {
+    let repository = repository_with_changes(&["a.txt"]);
+    let outside = tempfile::tempdir().expect("temporary directory");
+    write(outside.path(), "notes.txt", "notes\n");
+    let path: Arc<Path> = canonical(outside.path()).join("notes.txt").into();
+    let harness = open_window(Some(repository.path().to_path_buf()), cx);
+    harness.wait_for(&[(Changes, "a.txt")], cx).await;
+    let (view, key) = (harness.view.clone(), TabKey::File(path.clone()));
+    harness.update(cx, |window, cx| {
+        view.update(cx, |view, cx| view.open_tab(key, OpenAs::Open, window, cx))
+    });
+    cx.run_until_parked();
+    harness.press("ctrl-shift-g", cx);
+    harness.press("cmd-k", cx);
+    harness.press("f", cx);
+    cx.run_until_parked();
+    assert_eq!(harness.active_tab(cx), Some(TabKey::File(path.clone())));
+    harness.update(cx, |window, cx| {
+        window.render_frame(cx);
+        window.input("x", cx);
+    });
+    let text = harness.view.read_with(cx, |view, cx| {
+        view.editors.buffers[&path].buffer.read(cx).editor().unwrap().read(cx).value().to_string()
+    });
+    assert_eq!(text, "xnotes\n");
+}

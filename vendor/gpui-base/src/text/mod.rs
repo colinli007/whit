@@ -1,6 +1,8 @@
+// Modified by Whit; its patches/ folder holds the changes.
 #[cfg(test)]
 mod block_surface_tests;
 mod document;
+mod document_layout;
 pub mod editor_host;
 mod editor_seam;
 mod format;
@@ -15,6 +17,7 @@ mod node;
 mod range_highlight;
 pub(crate) mod selection;
 mod selection_adapter;
+mod source_position;
 mod state;
 mod stream_fade;
 mod style;
@@ -22,6 +25,7 @@ mod text_view;
 mod utils;
 
 use gpui::{App, ElementId, IntoElement, RenderOnce, SharedString, Window};
+pub use document_layout::DocumentLayout;
 pub use inline_element::*;
 pub use markdown_ext::*;
 pub use node::{CodeBlock, TableData};
@@ -30,6 +34,7 @@ pub use state::*;
 pub use stream_fade::TextViewMotion;
 pub use style::*;
 pub use text_view::*;
+pub use utils::data_url_image;
 
 pub(crate) fn init(cx: &mut App) {
     inline::init(cx);

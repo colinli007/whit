@@ -17,6 +17,14 @@ async-process = "2.5.0"
 futures-channel = "0.3.34"
 # Syntax highlighting in the diff: the bundled tree-sitter grammars.
 gpui-kit = { version = "=0.9.1", features = ["tree-sitter-languages"] }
+# ripgrep's own libraries: VS Code searches with the `rg` command, and these are
+# what it is made of. PCRE2 is for what Rust's engine cannot do (look-around,
+# back-references), like `rg --engine auto`.
+grep-matcher = "0.1.10"
+grep-pcre2 = "0.1.11"
+grep-regex = "0.1.15"
+grep-searcher = "0.1.18"
+ignore = "0.4.34"
 # settings.json as VS Code reads it (comments, trailing commas), and edited
 # key by key with its comments and layout kept. Zed's `settings_json` does the
 # same but is GPL.
@@ -43,6 +51,8 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = [
 # Tells AppKit which menu is the windows menu (`app_menus`), and reads the menus
 # back in `tests/native_shell.rs`; the version gpui's macOS platform uses.
 objc2 = "0.6.5"
+# The links of a Markdown preview. Already in the tree through gpui.
+percent-encoding = "2.3.2"
 # Line diff for reloading a file changed on disk without moving the cursor.
 similar = "3.2.1"
 # The vscode-icons file icons, embedded in the binary.

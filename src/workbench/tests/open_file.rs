@@ -17,7 +17,7 @@ impl Harness {
 
     /// The file's cursor as a one-based line and a column, and the selected
     /// text.
-    fn file_cursor(&self, path: &str, cx: &mut TestAppContext) -> ((u32, u32), String) {
+    pub(super) fn file_cursor(&self, path: &str, cx: &mut TestAppContext) -> ((u32, u32), String) {
         cx.run_until_parked();
         let editor = self.file_editor(path, cx);
         cx.read(|cx| {
@@ -30,7 +30,7 @@ impl Harness {
     }
 
     /// The file's first line in view, after a frame lays it out.
-    fn file_first_line(&self, path: &str, cx: &mut TestAppContext) -> usize {
+    pub(super) fn file_first_line(&self, path: &str, cx: &mut TestAppContext) -> usize {
         let editor = self.file_editor(path, cx);
         for _ in 0..3 {
             self.update(cx, |window, cx| window.render_frame(cx));

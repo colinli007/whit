@@ -9,6 +9,7 @@ pub mod git_editor;
 mod json_file;
 mod recent;
 mod scm_state;
+mod search;
 mod session;
 mod settings;
 mod settings_search;
@@ -48,6 +49,13 @@ actions!(
         FocusSettingsList,
         ShowSettingMenu,
         ShowExplorer,
+        ShowSearch,
+        FindInFiles,
+        ReplaceInFiles,
+        /// 「在文件夹中查找...」, in the explorer.
+        FindInFolder,
+        FocusNextSearchResult,
+        FocusPreviousSearchResult,
         ShowSourceControl,
         Commit,
         CommitAmend,
@@ -111,6 +119,7 @@ actions!(
         CopyRelativePath,
         RevealInFinder,
         TogglePreviewEditors,
+        OpenMarkdownPreview,
         ConfigureEditors,
         Hide,
         HideOthers,
@@ -254,6 +263,7 @@ pub fn init(cx: &mut App) {
             ShowSettingMenu,
             Some(workbench::SETTINGS_EDITOR_CONTEXT),
         ),
+        KeyBinding::new("shift-cmd-v", OpenMarkdownPreview, None),
         KeyBinding::new("cmd-shift-e", ShowExplorer, None),
         KeyBinding::new("ctrl-shift-g", ShowSourceControl, None),
         // Registered after the text field's own bindings, so in the commit
@@ -265,7 +275,17 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("escape", ClearCommitMessage, Some(workbench::COMMIT_MESSAGE_CONTEXT)),
         KeyBinding::new("up", ShowPreviousCommitMessage, Some(workbench::COMMIT_MESSAGE_CONTEXT)),
         KeyBinding::new("down", ShowNextCommitMessage, Some(workbench::COMMIT_MESSAGE_CONTEXT)),
+        KeyBinding::new("cmd-shift-f", FindInFiles, None),
+        KeyBinding::new("cmd-shift-h", ReplaceInFiles, None),
+        // Never in effect: VS Code's 「查看 → 搜索」 shows the key of 「在文件中
+        // 查找」, though it does less.
+        KeyBinding::new("cmd-shift-f", ShowSearch, Some("Never")),
+        KeyBinding::new("f4", FocusNextSearchResult, None),
+        KeyBinding::new("shift-f4", FocusPreviousSearchResult, None),
+        KeyBinding::new("alt-shift-f", FindInFolder, Some(workbench::EXPLORER_CONTEXT)),
     ]);
+    cx.bind_keys(workbench::search_key_bindings());
+    cx.bind_keys(workbench::markdown_preview_key_bindings());
     app_menus::refresh(cx);
     // The submenu of recent folders follows the list.
     cx.observe_global::<RecentFolders>(app_menus::refresh).detach();

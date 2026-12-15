@@ -48,12 +48,14 @@ async fn each_moment_writes_the_session(cx: &mut TestAppContext) {
                 kind: SavedTabKind::File { path: root.join("a.txt") },
                 preview: false,
                 sticky: true,
+                markdown_preview: false,
                 suffix: None,
             },
             SavedTab {
                 kind: SavedTabKind::Diff { group: ChangeGroup::Changes, path: "b.txt".into() },
                 preview: true,
                 sticky: false,
+                markdown_preview: false,
                 suffix: None,
             },
         ]
@@ -220,7 +222,7 @@ async fn a_deleted_folder_is_left_out(cx: &mut TestAppContext) {
 }
 
 fn tab(kind: SavedTabKind, sticky: bool) -> SavedTab {
-    SavedTab { kind, preview: false, sticky, suffix: None }
+    SavedTab { kind, preview: false, sticky, markdown_preview: false, suffix: None }
 }
 
 /// Writes a repository's state as the last launch left it, with the side
@@ -258,6 +260,7 @@ async fn a_repository_comes_back_as_it_was_left(cx: &mut TestAppContext) {
             active: Some(2),
             side_view: SavedView::Explorer,
             side_bar_visible: false,
+            search: Default::default(),
         },
         Some(240.),
     );
@@ -318,6 +321,7 @@ async fn a_restored_diff_tab_outlives_the_first_snapshot(cx: &mut TestAppContext
             active: Some(0),
             side_view: SavedView::SourceControl,
             side_bar_visible: true,
+            search: Default::default(),
         },
         None,
     );
