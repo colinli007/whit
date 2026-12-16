@@ -14,9 +14,9 @@ git 改动查看与提交工具，布局和交互参照 VS Code 的源代码管�
 - **「…」菜单**（VS Code 的结构）：拉取、推送、签出到...、抓取，以及「提交」「更改」「拉取，推送」「分支」四个子菜单。
 - **分支**：VS Code 式的快速选择框（窗口顶部居中，可输入过滤）。签出分支 / 远程分支 / 标记（远程分支自动建立本地跟踪分支），签出被本地改动挡住时可「储藏并签出 / 迁移更改 / 强制签出」；创建分支、从指定起点创建、签出已分离；重命名、删除本地 / 远程分支；合并、变基，冲突解决并暂存后点「继续」，也可中止合并 / 变基；发布分支（多个远程时选择推到哪个）。
 - **搜索**（⇧⌘F；⇧⌘H 同时展开替换框；在活动栏的资源管理器和源代码管理之间）：VS Code 的搜索视图，支持区分大小写、全字匹配、正则表达式（含环视和反向引用）、包含与排除的文件，结果可按列表或树查看。VS Code 调用 ripgrep 命令，Whit 用的是 ripgrep 的同一套库，所以两者搜到的结果相同；打开的文件按编辑器里的内容搜索。F4 / ⇧F4 依次跳到下一处 / 上一处。可以替换一处、一个文件、一个文件夹或全部，替换前有预览。VS Code 的搜索编辑器还没有做。
-- **Markdown 预览**（⇧⌘V、标签栏右侧的按钮，或资源管理器、标签右键菜单里的「打开预览」）：在同一个标签里把 Markdown 文件显示成排版后的样子，外观同 VS Code 扩展 Markdown Preview Enhanced 默认的浅色页面；点「显示源」或双击回到源码的对应位置。未保存的修改也会显示，文件在磁盘上变化时自动更新。链接可以跳到标题、用标签打开其它文件（Markdown 文件直接显示预览）、用浏览器打开网页；图片只读本地的，不访问网络。和 VS Code 不同的是：VS Code 另开一个预览标签，Whit 在原标签里切换。不渲染数学公式和 Mermaid 图。
+- **Markdown 预览**（⇧⌘V、标签栏右侧的按钮，或资源管理器、标签右键菜单里的「打开预览」）：在同一个标签里把 Markdown 文件显示成排版后的样子，外观同 VS Code 扩展 Markdown Preview Enhanced 默认的浅色页面；打开 Markdown 文件时默认就显示预览，把设置 `markdown.defaultView` 改为 `source` 则默认显示源码；从搜索结果等带位置的地方打开，以及从源代码管理打开有冲突的文件时，总是显示源码。点「显示源」或双击回到源码的对应位置。未保存的修改也会显示，文件在磁盘上变化时自动更新。链接可以跳到标题、用标签打开其它文件（Markdown 文件直接显示预览）、用浏览器打开网页；图片只读本地的，不访问网络。和 VS Code 不同的是：VS Code 另开一个预览标签，Whit 在原标签里切换。不渲染数学公式和 Mermaid 图。
 - **⇧⌘C 打开新的外部终端**：用 Ghostty 新开一个窗口或标签，工作目录是当前仓库根目录，没有仓库时是当前文件所在的文件夹；需要本机装有 Ghostty。
-- **设置**（⌘, 或「Whit → 首选项 → 设置」，没打开文件夹时也能用）：VS Code 的设置编辑器，以标签打开，可搜索（含 `@modified`），只有「用户」页签，`{}` 按钮打开 `settings.json`。只列出 Whit 真正生效的设置：`workbench.activityBar.location`（`default`、`top`、`bottom`、`hidden`；没有活动栏时用 ⇧⌘E、⌃⇧G 切换视图）、`git.confirmSync`、`git.enableSmartCommit`、`git.suggestSmartCommit`，以及 6 个 `git.blame.*` 设置（`git.blame.editorDecoration.enabled` 默认为 `true`，VS Code 默认为 `false`）。
+- **设置**（⌘, 或「Whit → 首选项 → 设置」，没打开文件夹时也能用）：VS Code 的设置编辑器，以标签打开，可搜索（含 `@modified`），只有「用户」页签，`{}` 按钮打开 `settings.json`。只列出 Whit 真正生效的设置：`workbench.activityBar.location`（`default`、`top`、`bottom`、`hidden`；没有活动栏时用 ⇧⌘E、⌃⇧G 切换视图）、`git.confirmSync`、`git.enableSmartCommit`、`git.suggestSmartCommit`、6 个 `git.blame.*` 设置（`git.blame.editorDecoration.enabled` 默认为 `true`，VS Code 默认为 `false`），以及 Whit 自有的 `markdown.defaultView`（`preview`、`source`）。
 
 磁盘上的文件变化、每次写操作之后都会自动刷新，也可以点源代码管理标题栏的刷新按钮（和 VS Code 一样没有快捷键）。
 

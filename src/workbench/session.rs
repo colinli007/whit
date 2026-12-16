@@ -208,10 +208,8 @@ impl Workbench {
             if tab.sticky {
                 self.editors.group.stick(key);
             }
-            if tab.markdown_preview
-                && let TabKey::File(path) = key
-            {
-                self.show_preview_of(path, None, window, cx);
+            if let TabKey::File(path) = key {
+                self.set_previewed(path, tab.markdown_preview, window, cx);
             }
         }
         if let Some(active) = active.filter(|key| self.editors.group.tabs().contains(key)) {

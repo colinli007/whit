@@ -130,7 +130,7 @@ impl Workbench {
     /// 「另存为...」: the text written where the save panel says, and that
     /// file's tab in this one's place; the edits went with it, so this one
     /// closes without asking, as VS Code replaces the editor.
-    fn save_file_as(&mut self, path: Arc<Path>, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn save_file_as(&mut self, path: Arc<Path>, window: &mut Window, cx: &mut Context<Self>) {
         let Some(buffer) = self.buffer_of(&path) else {
             return;
         };
@@ -143,7 +143,12 @@ impl Workbench {
             let writing = buffer.update(cx, |buffer, cx| buffer.save_as(target.clone(), cx));
             let written = writing.await;
             let shown = this.update_in(cx, |this, window, cx| match written {
-                Ok(()) => this.replace_tab(&TabKey::File(path), TabKey::File(target.into()), window, cx),
+                Ok(()) => {
+                    let previewed = buffer.read(cx).previews();
+                    let target: Arc<Path> = target.into();
+                    this.replace_tab(&TabKey::File(path), TabKey::File(target.clone()), window, cx);
+                    this.set_previewed(&target, previewed, window, cx);
+                }
                 Err(error) => {
                     let notice = Notification::error(format!("未能保存“{}”: {error}", file_name(&target)));
                     window.push_notification(notice, cx);

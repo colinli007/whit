@@ -56,7 +56,7 @@ impl Harness {
     /// The table of contents' entries, top to bottom, each with its count
     /// while searching, and the bold one.
     fn toc_rows(&self, cx: &mut TestAppContext) -> (Vec<String>, Option<String>) {
-        let labels = ["文本编辑器", "差异编辑器", "工作台", "外观", "编辑管理", "扩展", "Git"];
+        let labels = ["文本编辑器", "差异编辑器", "工作台", "外观", "编辑管理", "扩展", "Git", "Markdown"];
         self.update(cx, |window, cx| {
             window.render_frame(cx);
             let mut rows: Vec<(Pixels, String)> = Vec::new();
@@ -91,7 +91,7 @@ impl Harness {
                 .filter_map(|item| Some((window.try_find(setting(item.id))?.bounds().origin.y, item.id)))
                 .collect();
             settings.sort_by(|a, b| a.0.partial_cmp(&b.0).expect("a position"));
-            let mut headings: Vec<(Pixels, &'static str)> = ["文本编辑器", "差异编辑器", "工作台", "外观", "编辑管理", "扩展", "Git"]
+            let mut headings: Vec<(Pixels, &'static str)> = ["文本编辑器", "差异编辑器", "工作台", "外观", "编辑管理", "扩展", "Git", "Markdown"]
                 .into_iter()
                 .filter_map(|label| Some((window.try_find(format!("settings-heading-{label}"))?.bounds().origin.y, label)))
                 .collect();
@@ -156,6 +156,11 @@ const GIT: [&str; 9] = [
     "git.enableSmartCommit",
     "git.suggestSmartCommit",
 ];
+
+/// The settings under 扩展.
+fn extensions() -> Vec<&'static str> {
+    [GIT.as_slice(), &["markdown.defaultView"]].concat()
+}
 
 const DIFF: [&str; 4] = [
     "diffEditor.hideUnchangedRegions.enabled",
@@ -236,9 +241,12 @@ async fn a_click_in_the_contents_filters_the_list(cx: &mut TestAppContext) {
     harness.toc("扩展", cx);
     assert_eq!(
         harness.toc_rows(cx),
-        (vec!["文本编辑器".into(), "工作台".into(), "扩展".into(), "Git".into()], Some("扩展".into()))
+        (
+            vec!["文本编辑器".into(), "工作台".into(), "扩展".into(), "Git".into(), "Markdown".into()],
+            Some("扩展".into())
+        )
     );
-    assert_eq!(harness.listed(cx), (GIT.to_vec(), vec!["扩展", "Git"]));
+    assert_eq!(harness.listed(cx), (extensions(), vec!["扩展", "Git", "Markdown"]));
 
     harness.toc("扩展", cx);
     assert_eq!(
@@ -246,12 +254,15 @@ async fn a_click_in_the_contents_filters_the_list(cx: &mut TestAppContext) {
         (vec!["文本编辑器".into(), "工作台".into(), "扩展".into()], Some("扩展".into())),
         "folded, still the filter"
     );
-    assert_eq!(harness.listed(cx).0, GIT.to_vec());
+    assert_eq!(harness.listed(cx).0, extensions());
 
     harness.toc("扩展", cx);
     harness.toc("Git", cx);
     assert_eq!(harness.toc_rows(cx).1.as_deref(), Some("Git"));
     assert_eq!(harness.listed(cx), (GIT.to_vec(), vec!["扩展", "Git"]));
+
+    harness.toc("Markdown", cx);
+    assert_eq!(harness.listed(cx), (vec!["markdown.defaultView"], vec!["扩展", "Markdown"]));
 }
 
 #[gpui_kit::test]
@@ -476,7 +487,7 @@ async fn the_contents_while_searching(cx: &mut TestAppContext) {
     );
     let (all, headings) = harness.listed(cx);
     assert_eq!(all.len(), crate::settings::SETTINGS.len());
-    assert_eq!(headings, ["文本编辑器", "差异编辑器", "工作台", "外观", "编辑管理", "扩展", "Git"]);
+    assert_eq!(headings, ["文本编辑器", "差异编辑器", "工作台", "外观", "编辑管理", "扩展", "Git", "Markdown"]);
 
     harness.reveal(setting("git.suggestSmartCommit"), cx);
     assert_eq!(harness.toc_rows(cx).1, None, "scrolling picks nothing");
@@ -814,9 +825,9 @@ async fn moving_in_the_contents(cx: &mut TestAppContext) {
 
     harness.key_in_page("down", cx);
     assert_eq!(harness.picked(cx).0, Some("扩展"), "the next entry, the list following");
-    assert_eq!(harness.listed(cx).0, GIT.to_vec());
+    assert_eq!(harness.listed(cx).0, extensions());
     harness.key_in_page("right", cx);
-    assert_eq!(harness.toc_rows(cx).0.last().map(String::as_str), Some("Git"), "unfolded");
+    assert_eq!(harness.toc_rows(cx).0.last().map(String::as_str), Some("Markdown"), "unfolded");
     harness.key_in_page("down", cx);
     assert_eq!(harness.picked(cx).0, Some("Git"));
     harness.key_in_page("left", cx);

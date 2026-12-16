@@ -69,7 +69,7 @@
 #### Scenario: 目录顺序
 
 - **WHEN** 用户打开设置页面，再展开目录中的全部分类
-- **THEN** 目录从上到下是「文本编辑器」「差异编辑器」「工作台」「外观」「编辑管理」「扩展」「Git」，打开时选中的是「文本编辑器」
+- **THEN** 目录从上到下是「文本编辑器」「差异编辑器」「工作台」「外观」「编辑管理」「扩展」「Git」「Markdown」，打开时选中的是「文本编辑器」
 
 #### Scenario: 编辑管理目录项
 
@@ -91,7 +91,7 @@
 不搜索时，列表 SHALL 按分类分组，每组以分类名作为标题，组内按下表顺序显示设置项（与 VS Code 一致，按设置 ID 的字母顺序）；搜索时列表是不带分类标题的平铺结果，见「搜索设置」。每项自上而下 SHALL 依次是：
 
 - **标题**：`<类别>: <名称>`，粗体，类别部分稍暗。设置 ID 去掉所在分类的前缀后没有剩余的类别时（如「编辑管理」下的 `workbench.editor.enablePreview`、「差异编辑器」下的四项），只显示名称，没有冒号（VS Code 设置编辑器的 `settingKeyToDisplayFormat`）。 设置 ID 有多级时，类别各级用 ` › ` 连接，如 `Git › Blame › Editor Decoration: Enabled`。
-- **说明**：使用 VS Code 中文语言包的措辞；多行的说明按行显示。
+- **说明**：使用 VS Code 中文语言包的措辞，Whit 自有的设置除外；多行的说明按行显示。
 - **控件**：
   - 枚举类型用 320 像素宽的下拉框，选项为取值本身，展开时显示每个选项的说明。
   - 布尔类型用复选框，放在说明文字左侧，点击说明文字也能切换。
@@ -114,6 +114,7 @@
 | 扩展 > Git | Git: Confirm Sync | 同步 Git 存储库前请先进行确认。 | 复选框 |
 | 扩展 > Git | Git: Enable Smart Commit | 在没有暂存的更改时提交所有更改。 | 复选框 |
 | 扩展 > Git | Git: Suggest Smart Commit | 建议启用智能提交(在无暂存更改时提交所有更改)。 | 复选框 |
+| 扩展 > Markdown | Markdown: Default View | 控制打开 Markdown 文件时默认显示预览还是源码。 | 下拉框：`preview`（显示排版后的预览。）、`source`（显示可以编辑的源码。） |
 
 两个模板设置的说明在第一行之后，SHALL 逐行列出变量，措辞取自语言包：
 
@@ -130,7 +131,7 @@
 #### Scenario: 列表内容
 
 - **WHEN** 用户打开设置页面，`settings.json` 为空
-- **THEN** 列表只显示「文本编辑器」「差异编辑器」两个标题和差异编辑器的四项（Render Side By Side 和 Use Inline View When Space Is Limited 已勾选，另外两项未勾选）；点击目录中的「扩展」后，列表显示「扩展」「Git」两个标题和九项 Git 设置（Editor Decoration: Enabled、Status Bar Item: Enabled、Confirm Sync、Suggest Smart Commit 已勾选；Editor Decoration: Disable Hover、Ignore Whitespace、Enable Smart Commit 未勾选；两个模板输入框分别显示 `${subject}, ${authorName} (${authorDateAgo})` 和 `${authorName} (${authorDateAgo})`）
+- **THEN** 列表只显示「文本编辑器」「差异编辑器」两个标题和差异编辑器的四项（Render Side By Side 和 Use Inline View When Space Is Limited 已勾选，另外两项未勾选）；点击目录中的「扩展」后，列表显示「扩展」「Git」「Markdown」三个标题、Markdown: Default View（下拉框为 `preview`）和九项 Git 设置（Editor Decoration: Enabled、Status Bar Item: Enabled、Confirm Sync、Suggest Smart Commit 已勾选；Editor Decoration: Disable Hover、Ignore Whitespace、Enable Smart Commit 未勾选；两个模板输入框分别显示 `${subject}, ${authorName} (${authorDateAgo})` 和 `${authorName} (${authorDateAgo})`）
 
 #### Scenario: 从 diff 标题栏改的设置
 
@@ -146,6 +147,11 @@
 
 - **WHEN** `settings.json` 中有自定义的 `git.blame.statusBarItem.template`，用户把输入框内容改回 `${authorName} (${authorDateAgo})`
 - **THEN** 停止输入约 1 秒后，`settings.json` 中不再有该键，已修改标记消失
+
+#### Scenario: 切换 Markdown 的默认显示方式
+
+- **WHEN** 用户把 Markdown: Default View 选为 `source`
+- **THEN** `settings.json` 中出现 `"markdown.defaultView": "source"`，之后新打开的 Markdown 文件显示源码；选回 `preview` 时这个键被删除
 
 ### Requirement: 修改与重置
 
@@ -269,8 +275,8 @@
 
 #### Scenario: 同档按目录顺序
 
-- **WHEN** 用户输入 `o`（八个设置都只是 ID 的连续子串命中）
-- **THEN** 列表依次为 Activity Bar: Location、Git › Blame › Editor Decoration: Disable Hover、Git › Blame › Editor Decoration: Enabled、Git › Blame › Editor Decoration: Template、Git › Blame: Ignore Whitespace、Git: Confirm Sync、Git: Enable Smart Commit、Git: Suggest Smart Commit
+- **WHEN** 用户输入 `o`（多数设置是 ID 的连续子串命中）
+- **THEN** 列表依次为差异编辑器的四项、Activity Bar: Location、Enable Preview、Git › Blame › Editor Decoration: Disable Hover、Git › Blame › Editor Decoration: Enabled、Git › Blame › Editor Decoration: Template、Git › Blame: Ignore Whitespace、Git: Confirm Sync、Git: Enable Smart Commit、Git: Suggest Smart Commit、Markdown: Default View，最后是只靠说明命中的 Git › Blame › Status Bar Item: Template
 
 ### Requirement: 目录与分类筛选
 
@@ -284,7 +290,7 @@
 #### Scenario: 点击父分类
 
 - **WHEN** 「扩展」折叠着，用户点击它
-- **THEN** 「扩展」展开并露出「Git」，「扩展」变为粗体，列表回到顶部并只显示扩展下的设置；再点一次「扩展」只把它折叠，筛选不变
+- **THEN** 「扩展」展开并露出「Git」「Markdown」，「扩展」变为粗体，列表回到顶部并只显示扩展下的设置；再点一次「扩展」只把它折叠，筛选不变
 
 #### Scenario: 变窄时保留筛选
 

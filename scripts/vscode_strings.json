@@ -1271,5 +1271,14 @@
   },
   "显示源": {
     "markdown": "markdown.showSource.title"
+  },
+  "控制打开 Markdown 文件时默认显示预览还是源码。": {
+    "whit": "markdown.defaultView 的说明；Whit 自有的设置，VS Code 用 workbench.editorAssociations 把 *.md 关联到预览编辑器（markdown-preview「默认显示方式」）"
+  },
+  "显示排版后的预览。": {
+    "whit": "markdown.defaultView 的取值 preview 的说明；同上"
+  },
+  "显示可以编辑的源码。": {
+    "whit": "markdown.defaultView 的取值 source 的说明；同上"
   }
 }

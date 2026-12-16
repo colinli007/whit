@@ -8,11 +8,15 @@ use gpui_kit::*;
 use super::{
     OpenAs, SideView, Workbench,
     editor_group::TabKey,
-    file_buffer::{Content, PreviewRequest, Reveal},
+    file_buffer::{Content, FileBuffer, PreviewRequest, Reveal},
     markdown_links::{LinkTarget, is_markdown},
     tab_menu::{Scheme, scheme},
 };
-use crate::{OpenMarkdownPreview, git::StatusLetter};
+use crate::{
+    OpenMarkdownPreview, SettingsStore,
+    git::StatusLetter,
+    settings::MarkdownView,
+};
 
 impl Workbench {
     /// Whether the active tab shows the source of a Markdown file.
@@ -73,15 +77,42 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let root = self.repository.as_ref().map(|repository| repository.root.clone());
-        if let Some(open) = self.editors.buffers.get(path) {
-            open.buffer.update(cx, |buffer, cx| {
-                buffer.show_preview(PreviewRequest { root, heading }, window, cx)
-            });
+        let request = self.preview_request(heading);
+        if let Some(buffer) = self.buffer_of(path) {
+            buffer.update(cx, |buffer, cx| buffer.show_preview(request, window, cx));
         }
         // Blame and the status bar follow the source only.
         self.sync_blame(cx);
         cx.notify();
+    }
+
+    /// Reads the file of a tab being opened. A Markdown one shows as
+    /// `markdown.defaultView` says until something asks for a side: a place
+    /// to go to, a restored tab. VS Code looks `workbench.editorAssociations`
+    /// up at the same moment, so a tab open already keeps how it shows.
+    pub(super) fn open_buffer(&self, path: Arc<Path>, window: &mut Window, cx: &mut Context<Self>) -> Entity<FileBuffer> {
+        let buffer = FileBuffer::open(path, window, cx);
+        if SettingsStore::global(cx).values().markdown_default_view == MarkdownView::Preview {
+            let request = self.preview_request(None);
+            buffer.update(cx, |buffer, cx| buffer.show_preview(request, window, cx));
+        }
+        buffer
+    }
+
+    /// What a preview of a file of this window is opened with.
+    fn preview_request(&self, heading: Option<String>) -> PreviewRequest {
+        let root = self.repository.as_ref().map(|repository| repository.root.clone());
+        PreviewRequest { root, heading }
+    }
+
+    /// Has the open tab of `path` show its file rendered or its source,
+    /// whatever `markdown.defaultView` opened it as.
+    pub(super) fn set_previewed(&mut self, path: &Path, previewed: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if previewed {
+            self.show_preview_of(path, None, window, cx);
+        } else if let Some(buffer) = self.buffer_of(path) {
+            buffer.update(cx, |buffer, cx| buffer.show_source(cx));
+        }
     }
 
     /// A link of a preview that leads out of its document.

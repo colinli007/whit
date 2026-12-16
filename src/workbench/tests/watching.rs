@@ -19,7 +19,7 @@ impl Harness {
         cx.run_until_parked();
     }
 
-    fn file_text(&self, path: &str, cx: &mut TestAppContext) -> String {
+    pub(super) fn file_text(&self, path: &str, cx: &mut TestAppContext) -> String {
         self.view.read_with(cx, |view, cx| {
             let buffer = view.editors.buffers[&*self.file_path(path)].buffer.read(cx);
             buffer.editor().expect("text").read(cx).value().to_string()
@@ -105,11 +105,11 @@ async fn a_build_does_not_reread_the_changes(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 async fn saving_brings_the_file_into_the_changes(cx: &mut TestAppContext) {
     let repository = repository_with_changes(&["a.txt"]);
-    write(repository.path(), "README.md", "readme\n");
+    write(repository.path(), "notes.txt", "notes\n");
     commit_all(repository.path());
     let harness = open_window(Some(repository.path().to_path_buf()), cx);
     harness.wait_for(&[], cx).await;
-    harness.open_file("README.md", cx);
+    harness.open_file("notes.txt", cx);
     harness.update(cx, |window, cx| {
         window.render_frame(cx);
         window.input("x", cx);
@@ -118,10 +118,10 @@ async fn saving_brings_the_file_into_the_changes(cx: &mut TestAppContext) {
     cx.run_until_parked();
 
     // The save's own write, as the watcher reports it.
-    harness.changed(&[worktree("README.md")], cx);
-    harness.wait_for(&[(Changes, "README.md")], cx).await;
+    harness.changed(&[worktree("notes.txt")], cx);
+    harness.wait_for(&[(Changes, "notes.txt")], cx).await;
     // It is not taken for someone else's change.
-    assert_eq!(harness.file_text("README.md", cx), "xreadme\n");
+    assert_eq!(harness.file_text("notes.txt", cx), "xnotes\n");
 }
 
 #[gpui_kit::test]

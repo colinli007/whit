@@ -449,6 +449,7 @@ mod tests {
                 "git.confirmSync",
                 "git.enableSmartCommit",
                 "git.suggestSmartCommit",
+                "markdown.defaultView",
                 "git.blame.statusBarItem.template",
             ]
         );

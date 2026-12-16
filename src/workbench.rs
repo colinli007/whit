@@ -1756,6 +1756,7 @@ impl Workbench {
             OpenFrom::TitleBar => OpenAs::Open,
         };
         self.open_tab(key.clone(), open_as, window, cx);
+        self.show_conflict_source(path, window, cx);
         if let TabKey::File(file) = &key
             && let Some(open) = self.editors.buffers.get(file)
         {
@@ -1763,6 +1764,20 @@ impl Workbench {
             if let Some(position) = position {
                 buffer.update(cx, |buffer, cx| buffer.reveal(Reveal::Diff(position), window, cx));
             }
+        }
+    }
+
+    /// A conflicted file opened from source control shows its source, where
+    /// the conflict's marks are: git's `override: false` for such a file,
+    /// which passes `workbench.editorAssociations` over.
+    fn show_conflict_source(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let file = self
+            .repository
+            .as_ref()
+            .filter(|repository| repository.file(ChangeGroup::Merge, path).is_some())
+            .map(|repository| repository.root.join(path));
+        if let Some(file) = file {
+            self.set_previewed(&file, false, window, cx);
         }
     }
 
@@ -1855,7 +1870,8 @@ impl Workbench {
             return;
         };
         let target = scm_open::open_target(changed, &repository.root);
-        self.open_tab_with_suffix(target.key, open_as, target.suffix, window, cx)
+        self.open_tab_with_suffix(target.key, open_as, target.suffix, window, cx);
+        self.show_conflict_source(changed.file.path(), window, cx);
     }
 
     /// [`Self::open_tab`], a new tab titled with `suffix` after its name.
@@ -1889,7 +1905,7 @@ impl Workbench {
             // A 「解决保存冲突」 tab may hold the file's edits.
             let buffer = match self.editors.conflicts.get(path) {
                 Some(view) => view.buffer().clone(),
-                None => FileBuffer::open(path.clone(), window, cx),
+                None => self.open_buffer(path.clone(), window, cx),
             };
             let pinned = key.clone();
             let notice = path.to_string_lossy().into_owned();

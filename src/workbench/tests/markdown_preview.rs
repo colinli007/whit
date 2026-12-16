@@ -120,8 +120,18 @@ fn sections(count: usize) -> String {
     (1..=count).map(|ix| format!("## Section {ix}\n\nText of section {ix}.\n\n")).collect()
 }
 
-/// A repository with `files`, all committed, open in a window.
+/// A repository with `files`, all committed, open in a window whose Markdown
+/// files open as source: what is under test is going from there.
 async fn documents(files: &[(&str, &str)], cx: &mut TestAppContext) -> (TempDir, Harness) {
+    let (repository, harness) = documents_by_default(files, cx).await;
+    harness.write_settings(SOURCE_FIRST, cx);
+    (repository, harness)
+}
+
+const SOURCE_FIRST: &str = r#"{ "markdown.defaultView": "source" }"#;
+
+/// The same, with the settings as they come.
+async fn documents_by_default(files: &[(&str, &str)], cx: &mut TestAppContext) -> (TempDir, Harness) {
     let repository = new_repository();
     for (name, text) in files {
         write(repository.path(), name, text);
@@ -130,6 +140,128 @@ async fn documents(files: &[(&str, &str)], cx: &mut TestAppContext) -> (TempDir,
     let harness = open_window(Some(repository.path().to_path_buf()), cx);
     harness.wait_for(&[], cx).await;
     (repository, harness)
+}
+
+/// 「默认显示预览」「已经打开的标签」「默认显示源码」「重新打开关闭的标签」.
+#[gpui_kit::test]
+async fn a_markdown_file_opens_as_the_setting_says(cx: &mut TestAppContext) {
+    let files = [("a.md", "# A\n"), ("b.md", "# B\n"), ("c.rs", "")];
+    let (_repository, harness) = documents_by_default(&files, cx).await;
+    harness.click("activity-explorer", cx);
+    cx.run_until_parked();
+    harness.click(explorer_row_id("a.md"), cx);
+    harness.settle_frames(cx);
+    assert!(harness.shows("markdown-preview", cx) && harness.shows("show-source", cx));
+    assert!(!harness.preview_focused("a.md", cx), "a click leaves the keyboard in the explorer");
+    harness.open_file("c.rs", cx);
+    assert!(!harness.shows("markdown-preview", cx));
+
+    // Opened for good, the preview takes the keyboard.
+    harness.open_file("b.md", cx);
+    harness.settle_frames(cx);
+    assert!(harness.preview_focused("b.md", cx));
+
+    // A tab keeps what was picked for it, whatever opens it again.
+    harness.click("show-source", cx);
+    harness.click(explorer_row_id("a.md"), cx);
+    harness.click(explorer_row_id("b.md"), cx);
+    harness.settle_frames(cx);
+    assert!(harness.preview_of("b.md", cx).is_none());
+
+    // The setting is for the files opened from then on.
+    harness.write_settings(SOURCE_FIRST, cx);
+    harness.settle_frames(cx);
+    assert!(harness.preview_of("a.md", cx).is_some());
+    let key = harness.file_tab("a.md");
+    harness.update(cx, |window, cx| harness.view.update(cx, |view, cx| view.close_tab(&key, window, cx)));
+    harness.click(explorer_row_id("a.md"), cx);
+    harness.settle_frames(cx);
+    assert!(harness.preview_of("a.md", cx).is_none());
+    assert!(harness.shows("open-preview", cx));
+
+    harness.write_settings("{}", cx);
+    harness.update(cx, |window, cx| harness.view.update(cx, |view, cx| view.close_tab(&key, window, cx)));
+    harness.press("shift-cmd-t", cx);
+    harness.settle_frames(cx);
+    assert!(harness.preview_of("a.md", cx).is_some());
+}
+
+/// 「打开时指定了位置」: a place in a file that was not open is gone to in its
+/// source.
+#[gpui_kit::test]
+async fn a_place_opens_the_source(cx: &mut TestAppContext) {
+    let text = sections(60);
+    let (repository, harness) = documents_by_default(&[("a.md", &text)], cx).await;
+    write(repository.path(), "a.md", text.replace("Text of section 10.", "Changed."));
+    harness.refresh(cx);
+    harness.wait_for(&[(Changes, "a.md")], cx).await;
+    harness.click(file_row_id(Changes, "a.md"), cx);
+    harness.click("open-file", cx);
+    harness.settle_frames(cx);
+    assert_eq!(harness.active_tab(cx), Some(harness.file_tab("a.md")));
+    assert!(!harness.shows("markdown-preview", cx));
+    assert_eq!(harness.file_cursor("a.md", cx).0, (39, 0));
+}
+
+/// 「有冲突的文件」: opened from source control, it shows its source, also when
+/// its tab showed the preview.
+#[gpui_kit::test]
+async fn a_conflicted_file_opens_as_source(cx: &mut TestAppContext) {
+    let repository = new_repository();
+    let path = repository.path();
+    write(path, "a.md", "1\n");
+    commit_all(path);
+    git(path, &["checkout", "--quiet", "-b", "dev"]);
+    write(path, "a.md", "dev\n");
+    commit_all(path);
+    git(path, &["checkout", "--quiet", "main"]);
+    write(path, "a.md", "main\n");
+    commit_all(path);
+    let merge = std::process::Command::new("git")
+        .current_dir(path)
+        .args(["merge", "--quiet", "dev"])
+        .output()
+        .expect("git runs");
+    assert!(!merge.status.success(), "the merge stops on the conflict");
+    let harness = open_window(Some(path.to_path_buf()), cx);
+    harness.wait_for(&[(ChangeGroup::Merge, "a.md")], cx).await;
+
+    harness.click(file_row_id(ChangeGroup::Merge, "a.md"), cx);
+    harness.settle_frames(cx);
+    assert!(!harness.shows("markdown-preview", cx));
+    assert!(harness.file_text("a.md", cx).starts_with("<<<<<<< HEAD\n"));
+
+    harness.click("open-preview", cx);
+    harness.settle_frames(cx);
+    assert!(harness.shows("markdown-preview", cx));
+    harness.click(file_row_id(ChangeGroup::Merge, "a.md"), cx);
+    harness.settle_frames(cx);
+    assert!(!harness.shows("markdown-preview", cx));
+}
+
+/// 「另存为」: the new file shows as the old one did.
+#[gpui_kit::test]
+async fn saving_elsewhere_keeps_the_side(cx: &mut TestAppContext) {
+    let (repository, harness) = documents_by_default(&[("a.md", "# A\n")], cx).await;
+    harness.open_file("a.md", cx);
+    harness.settle_frames(cx);
+    harness.click("show-source", cx);
+    for (from, to, previewed) in [("a.md", "b.md", false), ("b.md", "c.md", true)] {
+        if previewed {
+            harness.click("open-preview", cx);
+            harness.settle_frames(cx);
+        }
+        let target = canonical(repository.path()).join(to);
+        let path = harness.file_path(from);
+        harness.update(cx, |window, cx| {
+            harness.view.update(cx, |view, cx| view.save_file_as(path, window, cx))
+        });
+        cx.run_until_parked();
+        cx.simulate_new_path_selection(move |_| Some(target));
+        harness.settle_frames(cx);
+        assert_eq!(harness.tabs(cx), [harness.file_tab(to)]);
+        assert_eq!(harness.preview_of(to, cx).is_some(), previewed, "{to}");
+    }
 }
 
 /// 「点击按钮」「回到源码」: the same tab, both ways, the edits kept.
@@ -297,7 +429,7 @@ async fn only_a_new_version_is_parsed(cx: &mut TestAppContext) {
     assert!(harness.rendered_text("a.md", cx).starts_with("new"));
 }
 
-/// `workbench-layout`「恢复 Markdown 预览」.
+/// `workbench-layout`「恢复 Markdown 预览」, whichever the setting opens.
 #[gpui_kit::test]
 async fn a_restart_brings_the_preview_back(cx: &mut TestAppContext) {
     let (_repository, harness) = documents(&[("a.md", "# A\n"), ("b.md", "# B\n")], cx).await;
@@ -307,18 +439,21 @@ async fn a_restart_brings_the_preview_back(cx: &mut TestAppContext) {
     let marks: Vec<bool> = saved.tabs.iter().map(|tab| tab.markdown_preview).collect();
     assert_eq!(marks, [true, false]);
 
-    for path in ["a.md", "b.md"] {
-        let key = harness.file_tab(path);
-        harness.update(cx, |window, cx| harness.view.update(cx, |view, cx| view.close_tab(&key, window, cx)));
+    for settings in [SOURCE_FIRST, "{}"] {
+        harness.write_settings(settings, cx);
+        for path in ["a.md", "b.md"] {
+            let key = harness.file_tab(path);
+            harness.update(cx, |window, cx| harness.view.update(cx, |view, cx| view.close_tab(&key, window, cx)));
+        }
+        harness.update(cx, |window, cx| {
+            harness.view.update(cx, |view, cx| view.restore_tabs(&saved.tabs, Some(0), window, cx))
+        });
+        harness.settle_frames(cx);
+        assert!(harness.preview_of("a.md", cx).is_some());
+        assert!(harness.preview_of("b.md", cx).is_none());
+        assert!(harness.preview_focused("a.md", cx));
+        assert_eq!(harness.scroll_top("a.md", cx), px(0.));
     }
-    harness.update(cx, |window, cx| {
-        harness.view.update(cx, |view, cx| view.restore_tabs(&saved.tabs, Some(0), window, cx))
-    });
-    harness.settle_frames(cx);
-    assert!(harness.preview_of("a.md", cx).is_some());
-    assert!(harness.preview_of("b.md", cx).is_none());
-    assert!(harness.preview_focused("a.md", cx));
-    assert_eq!(harness.scroll_top("a.md", cx), px(0.));
 }
 
 const MENU_ITEMS: &[&str] = &[

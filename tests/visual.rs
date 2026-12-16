@@ -911,6 +911,14 @@ fn settings_page() {
         )
     });
 
+    // Whit's own setting, a drop-down.
+    visual.click("settings-toc-Markdown");
+    visual.click("setting-markdown.defaultView-control");
+    visual.wait(Duration::from_millis(300));
+    visual.shot("36c-settings-markdown");
+    visual.press("escape");
+    visual.wait(Duration::from_millis(300));
+
     // The gear's menu: reset, a line, the three copies. The activity bar's
     // location is in the file, so its title's tooltip says Modified.
     visual.click("settings-toc-工作台");
@@ -1741,6 +1749,9 @@ fn markdown_preview() {
 
     let mut visual = Visual::start_sized(Some(path.to_path_buf()), size(px(1140.), px(888.)));
     visual.click("scm-file-changes-preview.md");
+    visual.wait(Duration::from_millis(100));
+    assert!(visual.has("markdown-preview"), "the default");
+    visual.click("show-source");
     visual.hover("open-preview");
     visual.wait(Duration::from_millis(600));
     visual.shot("57-markdown-source");

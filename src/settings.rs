@@ -51,6 +51,31 @@ impl ActivityBarLocation {
     }
 }
 
+/// `markdown.defaultView`, how a Markdown file shows when it is opened.
+/// Whit's own: VS Code picks an editor for a file in the table
+/// `workbench.editorAssociations`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MarkdownView {
+    #[default]
+    Preview,
+    Source,
+}
+
+impl MarkdownView {
+    pub const ALL: [Self; 2] = [Self::Preview, Self::Source];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Preview => "preview",
+            Self::Source => "source",
+        }
+    }
+
+    fn parse(value: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|view| view.as_str() == value)
+    }
+}
+
 /// The settings in effect.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Values {
@@ -81,6 +106,7 @@ pub struct Values {
     pub diff_render_side_by_side: bool,
     /// Inline while the diff is no wider than 900 pixels.
     pub diff_use_inline_view_when_space_is_limited: bool,
+    pub markdown_default_view: MarkdownView,
 }
 
 /// VS Code 1.117's defaults, except three that are the user's own VS Code's:
@@ -107,6 +133,7 @@ impl Default for Values {
             diff_ignore_trim_whitespace: false,
             diff_render_side_by_side: true,
             diff_use_inline_view_when_space_is_limited: true,
+            markdown_default_view: MarkdownView::Preview,
         }
     }
 }
@@ -154,22 +181,25 @@ pub enum Category {
     EditorManagement,
     /// 扩展 > Git
     Git,
+    /// 扩展 > Markdown
+    Markdown,
 }
 
 impl Category {
     /// In the order of VS Code's `settingsLayout`, group by group.
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
         Self::DiffEditor,
         Self::Appearance,
         Self::EditorManagement,
         Self::Git,
+        Self::Markdown,
     ];
 
     pub fn group(self) -> Group {
         match self {
             Self::DiffEditor => Group::TextEditor,
             Self::Appearance | Self::EditorManagement => Group::Workbench,
-            Self::Git => Group::Extensions,
+            Self::Git | Self::Markdown => Group::Extensions,
         }
     }
 
@@ -180,6 +210,7 @@ impl Category {
             Self::Appearance => "外观",
             Self::EditorManagement => "编辑管理",
             Self::Git => "Git",
+            Self::Markdown => "Markdown",
         }
     }
 }
@@ -407,6 +438,24 @@ pub static SETTINGS: &[SettingItem] = &[
         kind: Kind::Bool,
         get: |values| values.suggest_smart_commit.into(),
         set: |values, value| bool_value(value, &mut values.suggest_smart_commit),
+    },
+    SettingItem {
+        id: "markdown.defaultView",
+        category: Category::Markdown,
+        title: ("Markdown", "Default View"),
+        description: "控制打开 Markdown 文件时默认显示预览还是源码。",
+        kind: Kind::Enum(&[
+            ("preview", "显示排版后的预览。"),
+            ("source", "显示可以编辑的源码。"),
+        ]),
+        get: |values| values.markdown_default_view.as_str().into(),
+        set: |values, value| {
+            value
+                .as_str()
+                .and_then(MarkdownView::parse)
+                .map(|view| values.markdown_default_view = view)
+                .is_some()
+        },
     },
 ];
 
@@ -702,7 +751,7 @@ mod tests {
             labels.push(group.label());
             labels.extend(Category::ALL.iter().filter(|category| category.group() == group).map(|category| category.label()));
         }
-        assert_eq!(labels, ["文本编辑器", "差异编辑器", "工作台", "外观", "编辑管理", "扩展", "Git"]);
+        assert_eq!(labels, ["文本编辑器", "差异编辑器", "工作台", "外观", "编辑管理", "扩展", "Git", "Markdown"]);
         // Every category comes after the one before it in its group's order.
         assert!(Category::ALL.windows(2).all(|pair| pair[0].group() <= pair[1].group()));
     }
@@ -740,6 +789,8 @@ mod tests {
                 ("git.confirmSync", Value::from(true)),
                 ("git.enableSmartCommit", Value::from(false)),
                 ("git.suggestSmartCommit", Value::from(true)),
+                // Whit's own.
+                ("markdown.defaultView", Value::from("preview")),
             ]
         );
     }
