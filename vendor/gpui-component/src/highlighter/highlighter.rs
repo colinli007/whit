@@ -55,6 +55,9 @@ pub struct SyntaxHighlighter {
     /// Parsed injection trees.
     /// These are built once in update() and queried multiple times in match_styles().
     injection_layers: Vec<InjectionLayer>,
+    /// The highlight queries of the injected languages `capture_names` met,
+    /// kept from one unrelated text to the next.
+    injection_queries: HashMap<SharedString, Arc<Query>>,
 }
 
 /// A parsed injection layer.
@@ -77,6 +80,8 @@ pub(crate) struct InjectionParseData {
     /// Old injection layers, edited to match the text being parsed, whose
     /// trees are reused as the old trees of the new layers.
     pub(crate) old_layers: Vec<ReusableInjectionLayer>,
+    /// Highlight queries already compiled, besides those of `old_layers`.
+    highlight_queries: HashMap<SharedString, Arc<Query>>,
 }
 
 pub(crate) struct ReusableInjectionLayer {
@@ -411,6 +416,7 @@ impl SyntaxHighlighter {
             parser: Parser::new(),
             tree: None,
             injection_layers: Vec::new(),
+            injection_queries: HashMap::new(),
         }
     }
 
@@ -537,6 +543,7 @@ impl SyntaxHighlighter {
             parser,
             tree: None,
             injection_layers: Vec::new(),
+            injection_queries: HashMap::new(),
         })
     }
 
@@ -708,6 +715,7 @@ impl SyntaxHighlighter {
                     combined: layer.combined,
                 })
                 .collect(),
+            highlight_queries: self.injection_queries.clone(),
         })
     }
 
@@ -811,11 +819,12 @@ impl SyntaxHighlighter {
         // Query objects are relatively expensive. Reuse one Arc per language
         // from the previous parse and compile only languages present in this
         // document, rather than eagerly retaining every registered grammar.
-        let mut highlight_queries: HashMap<SharedString, Arc<Query>> = data
-            .old_layers
-            .iter()
-            .map(|layer| (layer.language_name.clone(), layer.highlight_query.clone()))
-            .collect();
+        let mut highlight_queries = data.highlight_queries;
+        highlight_queries.extend(
+            data.old_layers
+                .iter()
+                .map(|layer| (layer.language_name.clone(), layer.highlight_query.clone())),
+        );
         // Cache raw names as well as canonical queries. Otherwise every fence with the
         // same info string would lock the registry and clone its language configuration.
         let mut resolved_languages: HashMap<SharedString, Option<(SharedString, Arc<Query>)>> =
@@ -1023,26 +1032,21 @@ impl SyntaxHighlighter {
                 .into_iter()
                 .map(ReusableInjectionLayer::from)
                 .collect(),
+            highlight_queries: self.injection_queries.clone(),
         };
         self.injection_layers = Self::compute_injection_layers(data, tree, &self.text);
     }
 
     /// Match the visible ranges of nodes in the Tree for highlighting.
     fn match_styles(&self, range: Range<usize>) -> Vec<HighlightItem> {
-        let mut highlights = vec![];
-        let mut injection_highlights = vec![];
-        let Some(tree) = &self.tree else {
-            return highlights;
+        let (Some(tree), Some(query)) = (&self.tree, &self.query) else {
+            return vec![];
         };
+        let mut highlights = self.captures(query, tree, range.clone());
 
-        let Some(query) = &self.query else {
-            return highlights;
-        };
-
-        let root_node = tree.root_node();
-        let source = &self.text;
-
-        // Query pre-parsed injection layers.
+        // Injected languages are more specific than the host language. Keep
+        // them last so their colors win over broad Markdown captures such as
+        // `fenced_code_block @text.literal`.
         let mut last_layer_start = 0;
         for layer in &self.injection_layers {
             debug_assert!(layer.byte_range.start >= last_layer_start);
@@ -1057,80 +1061,8 @@ impl SyntaxHighlighter {
                 break;
             }
 
-            let query = &layer.highlight_query;
-
-            let mut query_cursor = QueryCursor::new();
-            query_cursor.set_byte_range(range.clone());
-
-            let mut matches =
-                query_cursor.matches(query, layer.tree.root_node(), TextProvider(&self.text));
-
-            let mut last_end = 0usize;
-            while let Some(m) = matches.next() {
-                let allow_overlapping_captures = query
-                    .property_settings(m.pattern_index)
-                    .iter()
-                    .any(|prop| prop.key.as_ref() == "highlight.allow-overlap");
-
-                for cap in m.captures {
-                    let node_range = cap.node.start_byte()..cap.node.end_byte();
-
-                    if !allow_overlapping_captures && node_range.start < last_end {
-                        continue;
-                    }
-
-                    if let Some(highlight_name) = query.capture_names().get(cap.index as usize) {
-                        if !allow_overlapping_captures {
-                            last_end = node_range.end;
-                        }
-                        injection_highlights.push(HighlightItem::new(
-                            node_range,
-                            SharedString::from(highlight_name.to_string()),
-                        ));
-                    }
-                }
-            }
+            highlights.extend(self.captures(&layer.highlight_query, &layer.tree, range.clone()));
         }
-
-        let mut query_cursor = QueryCursor::new();
-        query_cursor.set_byte_range(range.clone());
-
-        let mut matches = query_cursor.matches(query, root_node, TextProvider(source));
-
-        while let Some(query_match) = matches.next() {
-            for cap in query_match.captures {
-                let node = cap.node;
-
-                let Some(highlight_name) = query.capture_names().get(cap.index as usize) else {
-                    continue;
-                };
-
-                let node_range: Range<usize> = node.start_byte()..node.end_byte();
-                let highlight_name = SharedString::from(highlight_name.to_string());
-
-                // Merge near range and same highlight name
-                let last_item = highlights.last();
-                let last_range = last_item.map(|item| &item.range).unwrap_or(&(0..0));
-                let last_highlight_name = last_item.map(|item| item.name.clone());
-
-                if last_range == &node_range {
-                    // case:
-                    // last_range: 213..220, last_highlight_name: Some("property")
-                    // last_range: 213..220, last_highlight_name: Some("string")
-                    highlights.push(HighlightItem::new(
-                        node_range,
-                        last_highlight_name.unwrap_or(highlight_name),
-                    ));
-                } else {
-                    highlights.push(HighlightItem::new(node_range, highlight_name.clone()));
-                }
-            }
-        }
-
-        // Injected languages are more specific than the host language. Keep
-        // them last so their colors win over broad Markdown captures such as
-        // `fenced_code_block @text.literal`.
-        highlights.extend(injection_highlights);
 
         // DO NOT REMOVE THIS PRINT, it's useful for debugging
         // for item in highlights {
@@ -1140,18 +1072,49 @@ impl SyntaxHighlighter {
         highlights
     }
 
+    /// The captures of `query` in one tree, the host's or an injected one, in
+    /// precedence order: those inside another override it, and for one node
+    /// the first pattern wins.
+    fn captures(&self, query: &Query, tree: &Tree, range: Range<usize>) -> Vec<HighlightItem> {
+        let mut highlights: Vec<HighlightItem> = vec![];
+        let mut query_cursor = QueryCursor::new();
+        query_cursor.set_byte_range(range);
+
+        let mut matches = query_cursor.matches(query, tree.root_node(), TextProvider(&self.text));
+        while let Some(query_match) = matches.next() {
+            for cap in query_match.captures {
+                let Some(highlight_name) = query.capture_names().get(cap.index as usize) else {
+                    continue;
+                };
+
+                let node_range = cap.node.byte_range();
+                let name = match highlights.last() {
+                    // case:
+                    // last_range: 213..220, last_highlight_name: Some("property")
+                    // last_range: 213..220, last_highlight_name: Some("string")
+                    Some(last) if last.range == node_range => last.name.clone(),
+                    _ => SharedString::from(highlight_name.to_string()),
+                };
+                highlights.push(HighlightItem::new(node_range, name));
+            }
+        }
+        highlights
+    }
+
     /// Parses `text` without reusing a tree from unrelated text and returns
     /// every capture in precedence order: later captures override earlier ones.
     ///
-    /// Injected languages are skipped: building their layers compiles a query
-    /// on every parse, which dominates the cost of many short fragments.
+    /// Compiling the queries of injected languages dominates the cost of many
+    /// short fragments, so they are kept for the next text.
     pub(crate) fn capture_names(&mut self, text: &Rope) -> Vec<(Range<usize>, SharedString)> {
         self.tree = None;
         self.text = Rope::new();
-        self.injection_layers.clear();
-        let injections_query = self.injections_query.take();
         self.update(None, text, None);
-        self.injections_query = injections_query;
+        self.injection_queries.extend(
+            self.injection_layers
+                .iter()
+                .map(|layer| (layer.language_name.clone(), layer.highlight_query.clone())),
+        );
         self.match_styles(0..text.len())
             .into_iter()
             .map(|item| (item.range, item.name))
@@ -1625,6 +1588,41 @@ console.log(answer);
 
     #[test]
     #[cfg(feature = "tree-sitter-languages")]
+    fn test_capture_names_include_injected_languages() {
+        let mut highlighter = SyntaxHighlighter::new("vue");
+        let mut keyword_query = || {
+            let code = "<script lang=\"ts\">\nconst a = 1;\n</script>\n";
+            let start = code.find("const").unwrap();
+            let captures = highlighter.capture_names(&Rope::from_str(code));
+            assert!(captures.contains(&(start..start + 5, "keyword".into())));
+            // A text without the language must not drop its query.
+            highlighter.capture_names(&Rope::from_str("<template></template>\n"));
+            highlighter.injection_queries["typescript"].clone()
+        };
+        assert!(Arc::ptr_eq(&keyword_query(), &keyword_query()));
+    }
+
+    /// Expressions past the limit on separate injections lose their colors,
+    /// but the script after them must not.
+    #[test]
+    #[cfg(feature = "tree-sitter-languages")]
+    fn test_vue_script_after_a_long_template() {
+        let expressions = "<p>{{ a }}</p>\n".repeat(MAX_NON_COMBINED_INJECTION_PARSES + 1);
+        let code =
+            format!("<template>\n{expressions}</template>\n<script>\nconst b = 1;\n</script>\n");
+        let mut highlighter = SyntaxHighlighter::new("vue");
+        highlighter.update(None, &Rope::from_str(&code), None);
+        let highlights = highlighter.match_styles(0..code.len());
+        assert!(has_highlight_covering(
+            &highlights,
+            &code,
+            "const",
+            "keyword"
+        ));
+    }
+
+    #[test]
+    #[cfg(feature = "tree-sitter-languages")]
     fn test_markdown_fenced_code_injects_captured_language() {
         let markdown = "```rs\nfn first() {}\n```\n\n```rust\nfn second() {}\n```\n";
         let rope = Rope::from_str(markdown);
@@ -1934,7 +1932,7 @@ $x = 1;
 
     #[test]
     #[cfg(feature = "tree-sitter-languages")]
-    fn test_highlight_allow_overlap_property_combines_nested_captures() {
+    fn test_injected_nested_captures_combine() {
         let markdown = "This has **_bold and italic_** and **bold _with_ italic** text.";
         let rope = Rope::from_str(markdown);
         let mut highlighter = SyntaxHighlighter::new("markdown");
@@ -1967,7 +1965,7 @@ $x = 1;
                     && item.range.start <= delimiter_start
                     && item.range.end >= delimiter_end
             }),
-            "overlap-enabled captures should not hide nested delimiter highlights"
+            "a capture should not hide the ones nested in it"
         );
     }
 

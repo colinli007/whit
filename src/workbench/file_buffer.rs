@@ -1067,6 +1067,7 @@ mod tests {
     fn the_language_follows_the_diff() {
         assert_eq!(detected_language("src/main.rs").as_ref(), "rust");
         assert_eq!(detected_language("web/app.tsx").as_ref(), "tsx");
+        assert_eq!(detected_language("web/App.vue").as_ref(), "vue");
     }
 
     #[test]

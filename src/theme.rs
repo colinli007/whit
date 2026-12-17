@@ -481,4 +481,58 @@ mod tests {
             ],
         );
     }
+
+    /// The colors VS Code gives a component with its Vue extension.
+    #[gpui_kit::test]
+    fn vue_is_highlighted_with_its_embedded_languages(cx: &mut TestAppContext) {
+        let code = r#"<script setup lang="ts">
+const toggle = (next: boolean) => `${next}!`;
+</script>
+<template>
+  <MyPanel v-if="count > 3" :title="heading" @close.once="reset(1)">
+    <li v-for="(item, index) in rows" class="line">{{ item.label + 'x' }} plain</li>
+  </MyPanel>
+</template>
+<style lang="scss" scoped>
+.box { width: 10px; }
+</style>
+"#;
+        assert_colors(
+            cx,
+            "vue",
+            code,
+            &[
+                ("<", 0x6089B4),
+                ("script", 0x9872A2),
+                ("lang", 0xD0B344),
+                ("\"ts\"", 0x9AA83A),
+                // TypeScript in the script, as in a `.ts` file.
+                ("const", 0x9872A2),
+                ("toggle", 0xCE6700),
+                ("boolean", 0xC7444A),
+                ("${", 0xD08442),
+                ("template", 0x6089B4),
+                ("MyPanel", 0x6089B4),
+                ("v-if", 0x9872A2),
+                ("=\"count", 0xD0B344),
+                ("\"count", 0x9AA83A),
+                ("count", 0x6089B4),
+                ("> 3", 0x676867),
+                (":title", 0xD0B344),
+                ("heading", 0x6089B4),
+                ("@close", 0xD0B344),
+                ("once", 0xD0B344),
+                ("reset", 0xCE6700),
+                ("(1", 0xD0B344),
+                ("v-for", 0x9872A2),
+                ("in rows", 0x676867),
+                ("\"line\"", 0x9AA83A),
+                ("item.", 0x6089B4),
+                ("label", 0x9872A2),
+                ("'x'", 0x9AA83A),
+                ("style", 0x9872A2),
+                ("10", 0x6089B4),
+            ],
+        );
+    }
 }

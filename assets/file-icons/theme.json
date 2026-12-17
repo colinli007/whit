@@ -2374,6 +2374,7 @@
   "vcxproj.filters": "xml",
   "volt": "html",
   "vsh": "hlsl",
+  "vue": "vue",
   "vuerc": "json",
   "wasm": "wat",
   "wat": "wat",

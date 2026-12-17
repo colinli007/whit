@@ -8,7 +8,8 @@ longest matching extension (`fileExtensions`), the file's language
 `languages` VS Code's built-in extensions contribute: a file name match beats
 the longest extension match, and a later extension overrides an earlier one.
 Other installed extensions and the `files.associations` setting are left out,
-so the table is the same on every machine with the same versions.
+so the table is the same on every machine with the same versions; the languages
+Whit highlights that only such an extension declares are in `ADDED_LANGUAGES`.
 
 Needs VS Code in /Applications and vscode-icons installed. Run it again after
 updating either:
@@ -24,6 +25,9 @@ HOME = Path.home()
 VSCODE_APP = Path("/Applications/Visual Studio Code.app/Contents/Resources/app")
 USER_EXTENSIONS = HOME / ".vscode/extensions"
 OUT = Path(__file__).resolve().parent.parent / "assets/file-icons"
+
+# As the extension that declares it does: Vue - Official (`vue.volar`).
+ADDED_LANGUAGES = [{"id": "vue", "extensions": [".vue"]}]
 
 
 def jsonc(text):
@@ -60,13 +64,14 @@ def latest(pattern):
 
 
 def contributed_languages():
-    """Each built-in extension's `contributes.languages`."""
+    """Each built-in extension's `contributes.languages`, then the added ones."""
     for manifest in sorted((VSCODE_APP / "extensions").glob("*/package.json")):
         try:
             languages = jsonc(manifest.read_text())["contributes"]["languages"]
         except (KeyError, TypeError, ValueError):
             continue
         yield from languages
+    yield from ADDED_LANGUAGES
 
 
 def main():

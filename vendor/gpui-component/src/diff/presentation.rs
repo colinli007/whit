@@ -390,7 +390,7 @@ pub fn detected_language(path: &str) -> SharedString {
                 | "java" | "js" | "json" | "jsonc" | "kt" | "kts" | "lua" | "md"
                 | "mdx" | "php" | "php3" | "php4" | "php5" | "phtml" | "proto" | "py"
                 | "pyi" | "rb" | "rs" | "scala" | "sql" | "svelte" | "swift" | "toml"
-                | "tsx" | "ts" | "yaml" | "yml" | "zig"),
+                | "tsx" | "ts" | "vue" | "yaml" | "yml" | "zig"),
             ) => extension,
             _ => "text",
         },

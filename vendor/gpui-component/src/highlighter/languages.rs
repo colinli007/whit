@@ -75,6 +75,8 @@ pub enum Language {
     Tsx,
     #[cfg(feature = "tree-sitter-typescript")]
     TypeScript,
+    #[cfg(feature = "tree-sitter-vue")]
+    Vue,
     #[cfg(feature = "tree-sitter-yaml")]
     Yaml,
     #[cfg(feature = "tree-sitter-zig")]
@@ -164,6 +166,8 @@ impl Language {
             Self::Tsx => "tsx",
             #[cfg(feature = "tree-sitter-typescript")]
             Self::TypeScript => "typescript",
+            #[cfg(feature = "tree-sitter-vue")]
+            Self::Vue => "vue",
             #[cfg(feature = "tree-sitter-yaml")]
             Self::Yaml => "yaml",
             #[cfg(feature = "tree-sitter-zig")]
@@ -248,6 +252,8 @@ impl Language {
             "tsx" => Some(Self::Tsx),
             #[cfg(feature = "tree-sitter-typescript")]
             "typescript" | "ts" => Some(Self::TypeScript),
+            #[cfg(feature = "tree-sitter-vue")]
+            "vue" => Some(Self::Vue),
             #[cfg(feature = "tree-sitter-yaml")]
             "yaml" | "yml" => Some(Self::Yaml),
             #[cfg(feature = "tree-sitter-zig")]
@@ -357,6 +363,17 @@ impl Language {
                 languages.push("html");
                 #[cfg(feature = "tree-sitter-css")]
                 languages.push("css");
+                #[cfg(feature = "tree-sitter-typescript")]
+                languages.push("typescript");
+            }
+            #[cfg(feature = "tree-sitter-vue")]
+            Self::Vue => {
+                #[cfg(feature = "tree-sitter-css")]
+                languages.push("css");
+                #[cfg(feature = "tree-sitter-javascript")]
+                languages.push("javascript");
+                #[cfg(feature = "tree-sitter-tsx")]
+                languages.push("tsx");
                 #[cfg(feature = "tree-sitter-typescript")]
                 languages.push("typescript");
             }
@@ -614,6 +631,13 @@ impl Language {
                 tree_sitter_svelte_next::HIGHLIGHTS_QUERY,
                 tree_sitter_svelte_next::INJECTIONS_QUERY,
                 tree_sitter_svelte_next::LOCALS_QUERY,
+            ),
+            #[cfg(feature = "tree-sitter-vue")]
+            Self::Vue => (
+                tree_sitter_vue_next::LANGUAGE,
+                include_str!("languages/vue/highlights.scm"),
+                include_str!("languages/vue/injections.scm"),
+                "",
             ),
         };
 

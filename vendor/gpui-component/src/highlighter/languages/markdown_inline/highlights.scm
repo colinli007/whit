@@ -1,3 +1,4 @@
+; Modified by Whit; its patches/ folder holds the changes.
 [
   (code_span)
 ] @text.code.span
@@ -7,11 +8,9 @@
   (code_span_delimiter)
 ] @punctuation.delimiter
 
-((emphasis) @emphasis
-  (#set! highlight.allow-overlap))
+(emphasis) @emphasis
 
-((strong_emphasis) @emphasis.strong
-  (#set! highlight.allow-overlap))
+(strong_emphasis) @emphasis.strong
 
 [
   (link_destination)

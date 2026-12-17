@@ -82,6 +82,8 @@ mod tests {
             icon_for("src/Layer.tsx"),
             "file-icons/file_type_reactts.svg"
         );
+        // A language VS Code itself does not declare.
+        assert_eq!(icon_for("src/App.vue"), "file-icons/file_type_vue.svg");
         // A longer extension wins.
         assert_eq!(
             icon_for("a/types.d.ts"),
