@@ -119,6 +119,14 @@ pub mod colors {
     pub fn input_error_background() -> Hsla {
         rgb(0x5A1D1D).into()
     }
+    /// `inputValidation.warningBorder`, VS Code's dark default.
+    pub fn input_warning_border() -> Hsla {
+        rgb(0xB89500).into()
+    }
+    /// `inputValidation.warningBackground`, VS Code's dark default.
+    pub fn input_warning_background() -> Hsla {
+        rgb(0x352A05).into()
+    }
     /// `search.resultsInfoForeground`: the foreground at 65%.
     pub fn search_results_info() -> Hsla {
         rgba(0xCCCCCCA6).into()

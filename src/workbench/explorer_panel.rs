@@ -63,6 +63,9 @@ pub(super) enum AfterRead {
     Expand(String),
     /// Focus, select and scroll to this path.
     Reveal(String),
+    /// The folder a new entry is being named in was expanded unread: it
+    /// opens as `Expand` does, and the box comes into view.
+    Create(String),
 }
 
 /// A key of the tree, as VS Code's `list.*` commands take them on macOS.
@@ -219,6 +222,22 @@ impl Workbench {
             )
             .when(buttons, |this| {
                 this.child(
+                    section_button("explorer-new-file", Codicon::NewFile, "新建文件...").on_click(cx.listener(
+                        |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.start_creating(false, window, cx)
+                        },
+                    )),
+                )
+                .child(
+                    section_button("explorer-new-folder", Codicon::NewFolder, "新建文件夹...").on_click(cx.listener(
+                        |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.start_creating(true, window, cx)
+                        },
+                    )),
+                )
+                .child(
                     section_button("explorer-refresh", Codicon::Refresh, "刷新资源管理器")
                         .on_click(cx.listener(|this, _, _, cx| {
                             cx.stop_propagation();
@@ -253,7 +272,28 @@ impl Workbench {
                 }))
                 .key_context(EXPLORER_CONTEXT)
                 .on_key_down(cx.listener(Self::explorer_key_down))
+                .on_scroll(cx.listener(|this, _: &ScrollEvent, window, cx| {
+                    this.cancel_creating_out_of_view(window, cx)
+                }))
                 .on_action(cx.listener(|this, _: &FindInFolder, window, cx| this.find_in_focused_folder(window, cx)))
+                // A right click focuses what is under the pointer, nothing on
+                // the blank below the rows, before any menu is built (VS
+                // Code's list `onContextMenu`); a row then takes the focus.
+                .capture_any_mouse_down(cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                    if event.button == MouseButton::Right
+                        && let Some(repository) = this.repository.as_mut()
+                    {
+                        repository.explorer.focus(None);
+                        cx.notify();
+                    }
+                }))
+                // Rows keep their clicks: what comes here is the blank's. A
+                // key's click, space or Enter on the focused tree, is not.
+                .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
+                    if let ClickEvent::Mouse(click) = event {
+                        this.blank_clicked(click.up.click_count, window, cx)
+                    }
+                }))
                 .child(
                     uniform_list(
                         "explorer-rows",
@@ -263,8 +303,15 @@ impl Workbench {
                         }),
                     )
                     .size_full()
+                    // VS Code's `paddingBottom: ITEM_HEIGHT`: a blank row to
+                    // click below the last.
+                    .pb(px(ROW_HEIGHT))
                     .track_scroll(&repository.explorer_scroll),
                 )
+                .context_menu({
+                    let this = cx.entity().downgrade();
+                    move |menu, _, cx| explorer_menu(menu, &this, cx)
+                })
         });
 
         let pane = v_flex()
@@ -309,6 +356,12 @@ impl Workbench {
         range
             .map(|ix| {
                 let row = &rows[ix];
+                if row.is_new {
+                    let indent = ROW_INSET + row.depth as f32 * INDENT;
+                    let guides = self.explorer_guides(ix);
+                    let guides = guide_lines(super::explorer_create::NEW_ENTRY_INPUT, &guides);
+                    return self.render_new_row(row, indent, TWISTIE, guides, cx);
+                }
                 let ignored = repository
                     .snapshot
                     .as_ref()
@@ -402,20 +455,7 @@ impl Workbench {
                         .border_color(colors::list_focus_outline()),
                 )
             })
-            .children(look.guides.iter().enumerate().filter_map(|(level, color)| {
-                let color = (*color)?;
-                Some(
-                    div()
-                        .id(explorer_guide_id(&row.path, level))
-                        .test_support()
-                        .absolute()
-                        .top_0()
-                        .bottom_0()
-                        .left(px(ROW_INSET + level as f32 * INDENT + TWISTIE / 2.))
-                        .w(px(1.))
-                        .bg(color),
-                )
-            }))
+            .children(guide_lines(&row.path, &look.guides))
             .child(
                 div()
                     .w(px(TWISTIE))
@@ -450,6 +490,7 @@ impl Workbench {
             .on_click(cx.listener({
                 let path = path.clone();
                 move |this, event: &ClickEvent, window, cx| {
+                    cx.stop_propagation();
                     window.focus(&this.explorer_focus, cx);
                     this.explorer_clicked(path.clone(), is_dir, event.click_count(), window, cx)
                 }
@@ -567,6 +608,22 @@ impl Workbench {
         cx.notify();
     }
 
+    /// A click below the rows, as VS Code's list `onViewPointer` without an
+    /// element: no focus and no selection, the keyboard in the tree; a double
+    /// click starts a new file there, in the root (`onMouseDblClick`).
+    fn blank_clicked(&mut self, clicks: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(repository) = self.repository.as_mut() else {
+            return;
+        };
+        window.focus(&self.explorer_focus, cx);
+        repository.explorer.focus(None);
+        repository.explorer.select(None);
+        cx.notify();
+        if clicks == 2 {
+            self.start_creating(false, window, cx);
+        }
+    }
+
     fn toggle_folder(&mut self, folder: &str, cx: &mut Context<Self>) {
         let Some(repository) = self.repository.as_mut() else {
             return;
@@ -630,6 +687,12 @@ impl Workbench {
                         }
                     }
                     AfterRead::Reveal(path) => repository.select_in_explorer(&path),
+                    AfterRead::Create(folder) => {
+                        if repository.explorer.is_expanded(&folder) {
+                            repository.explorer.expand(&folder);
+                        }
+                        repository.scroll_to_new_row();
+                    }
                 }
                 cx.notify();
             });
@@ -691,6 +754,10 @@ impl Workbench {
     /// The tree's keys, as in VS Code's lists: arrows and the like move the
     /// focus and leave the selection.
     fn explorer_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // The tree's own keys, not those of the box naming a new entry in it.
+        if !self.explorer_focus.is_focused(window) {
+            return;
+        }
         let Some(key) = ExplorerKey::of(&event.keystroke) else {
             return;
         };
@@ -810,13 +877,23 @@ fn explorer_menu(menu: PopupMenu, this: &WeakEntity<Workbench>, cx: &App) -> Pop
         return menu;
     };
     let explorer = &repository.explorer;
-    let (Some(target), Some(ix)) = (explorer.target(), explorer.focused_ix()) else {
-        return menu;
+    // Without a focused row, the root's, as on the blank below the rows.
+    let (target, is_dir) = match (explorer.target(), explorer.focused_ix()) {
+        (Some(target), Some(ix)) => (target, explorer.rows()[ix].is_dir),
+        _ => ("", true),
     };
-    let is_dir = explorer.rows()[ix].is_dir;
     let relative = target.to_owned();
-    let absolute = repository.root.join(target);
+    // `join("")` would end the root's path with a slash.
+    let absolute = match target {
+        "" => repository.root.clone(),
+        _ => repository.root.join(target),
+    };
     let menu = menu
+        // `navigation`'s first, at orders 4 and 6.
+        .when(is_dir, |menu| {
+            menu.item(menu_item("新建文件...", this, |this, window, cx| this.start_creating(false, window, cx)))
+                .item(menu_item("新建文件夹...", this, |this, window, cx| this.start_creating(true, window, cx)))
+        })
         // Without an `order`, before what has one in `navigation`.
         .when(!is_dir && is_markdown(&absolute), |menu| {
             let absolute: std::sync::Arc<std::path::Path> = absolute.as_path().into();
@@ -882,6 +959,26 @@ fn menu_item(
     })
 }
 
+/// The indent guides of a row, `key` naming their elements, each level's
+/// where it shows.
+fn guide_lines<'a>(key: &'a str, guides: &'a [Option<Hsla>]) -> impl Iterator<Item = AnyElement> + 'a {
+    guides.iter().enumerate().filter_map(move |(level, color)| {
+        let color = (*color)?;
+        Some(
+            div()
+                .id(explorer_guide_id(key, level))
+                .test_support()
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .left(px(ROW_INSET + level as f32 * INDENT + TWISTIE / 2.))
+                .w(px(1.))
+                .bg(color)
+                .into_any_element(),
+        )
+    })
+}
+
 /// A button of the section's title, as the source control view's.
 fn section_button(id: &'static str, icon: Codicon, tooltip: &'static str) -> Button {
     Button::new(id)
@@ -900,6 +997,16 @@ impl Repository {
         if let Some((ix, _)) = self.explorer.row(path) {
             self.explorer_scroll.scroll_to_item(ix, ScrollStrategy::Center);
         }
+    }
+
+    /// Whether any of row `ix` is in the tree's view, VS Code's
+    /// `getRelativeTop` not being `null`.
+    pub(super) fn row_in_view(&self, ix: usize) -> bool {
+        let state = self.explorer_scroll.0.borrow();
+        let handle = &state.base_handle;
+        let (top, height) = (-handle.offset().y, handle.bounds().size.height);
+        let row_top = px(ix as f32 * ROW_HEIGHT);
+        row_top + px(ROW_HEIGHT) > top && row_top < top + height
     }
 
     /// Moves the keyboard to row `ix` and scrolls it into view.

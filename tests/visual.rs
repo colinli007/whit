@@ -58,6 +58,7 @@ fn main() {
         ("explorer_compact_folders", explorer_compact_folders),
         ("explorer_indent_guides", explorer_indent_guides),
         ("explorer_menu_and_compare", explorer_menu_and_compare),
+        ("explorer_create_entries", explorer_create_entries),
         ("status_bar", status_bar),
         ("quick_pick_hover", quick_pick_hover),
         ("search_view", search_view),
@@ -1596,6 +1597,36 @@ fn explorer_menu_and_compare() {
     visual.shot("70-compare-tab");
 }
 
+
+/// `explorer`「新建文件和文件夹」 to 「新建名称的校验」: the section's four
+/// buttons; the box naming a file in `src`, its icon following the name; a
+/// name taken, then one with a blank at its end; the box of a new folder.
+fn explorer_create_entries() {
+    let repository = explorer_repository();
+    let mut visual = Visual::open(repository.path());
+    visual.click("activity-explorer");
+    visual.click("explorer-src");
+    visual.wait_until("the chain is read", |visual| visual.has("explorer-src/main/java/App.java"));
+    visual.click("explorer-README.md");
+    visual.hover("explorer-tree");
+    visual.shot("77-explorer-new-buttons");
+    visual.click("explorer-segment-src/main/java");
+    visual.click("explorer-segment-src/main/java");
+    visual.click("explorer-new-file");
+    visual.type_text("Main.java");
+    visual.shot("78-explorer-new-file");
+    visual.press("cmd-a");
+    visual.type_text("App.java");
+    visual.shot("79-explorer-new-name-taken");
+    visual.press("cmd-a");
+    visual.type_text("notes ");
+    visual.shot("80-explorer-new-name-warning");
+    visual.press("escape");
+    visual.click("explorer-new-folder");
+    visual.shot("81-explorer-new-folder");
+    visual.press("escape");
+    assert!(!visual.has("explorer-new-entry"));
+}
 
 /// The status bar's branch and sync items through the states VS Code marks:
 /// changes and staged changes, a merge in conflict, a detached HEAD on a tag,

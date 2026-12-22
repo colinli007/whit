@@ -13,6 +13,7 @@ mod discard;
 mod dragging;
 mod editor_area;
 mod explorer;
+mod explorer_create;
 mod explorer_menu;
 mod file_buffer;
 mod git_log;

@@ -43,6 +43,9 @@ pub(crate) struct Row {
     pub expanded: bool,
     /// The row of the folder this one is in; `None` for the root's entries.
     pub parent: Option<usize>,
+    /// The row being named, VS Code's `NewExplorerItem`: `path` is the folder
+    /// it goes in, `segments` one empty name, and nothing focuses it.
+    pub is_new: bool,
 }
 
 impl Row {
@@ -69,6 +72,14 @@ impl Row {
     }
 }
 
+/// A file or folder being named in the tree: the folder it goes in, and
+/// which of the two it makes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct NewEntry {
+    pub folder: String,
+    pub is_dir: bool,
+}
+
 /// The tree's state: the folders read and expanded, the rows they make, and
 /// VS Code's three marks on them. The focused row is where the keyboard is
 /// (`getFocus()`), the selected one what the user picked (`getSelection()`);
@@ -88,6 +99,8 @@ pub(crate) struct Explorer {
     /// The segment of the focused chain row commands act on; its last one
     /// when `None`, as VS Code's compressed navigation starts there.
     active_segment: Option<usize>,
+    /// The entry being named, which has a row of its own in its folder.
+    new_entry: Option<NewEntry>,
 }
 
 impl Explorer {
@@ -161,6 +174,24 @@ impl Explorer {
     pub(crate) fn collapse_all(&mut self) {
         self.expanded.clear();
         self.rebuild();
+    }
+
+    /// Puts the row of an entry being named in its folder, or takes it away.
+    /// The folder's row shows it once the folder is read and expanded.
+    pub(crate) fn set_new_entry(&mut self, new_entry: Option<NewEntry>) {
+        if new_entry != self.new_entry {
+            self.new_entry = new_entry;
+            self.rebuild();
+        }
+    }
+
+    pub(crate) fn new_entry(&self) -> Option<&NewEntry> {
+        self.new_entry.as_ref()
+    }
+
+    /// The row of the entry being named, when it is on screen.
+    pub(crate) fn new_row(&self) -> Option<(usize, &Row)> {
+        self.rows.iter().enumerate().find(|(_, row)| row.is_new)
     }
 
     /// Drops what was read of `folder`, which changed while out of sight;
@@ -250,6 +281,7 @@ impl Explorer {
         self.index = rows
             .iter()
             .enumerate()
+            .filter(|(_, row)| !row.is_new)
             .flat_map(|(ix, row)| row.segment_paths().map(move |path| (path.to_owned(), ix)))
             .collect();
         self.rows = rows;
@@ -259,14 +291,29 @@ impl Explorer {
         let Some(entries) = self.children.get(folder) else {
             return;
         };
-        for entry in entries {
+        // The entry being named goes where an empty name sorts: a folder
+        // before every folder, a file after them (VS Code's `default` sort
+        // order, folders first).
+        let new_entry = self.new_entry.as_ref().filter(|new| new.folder == folder);
+        let new_at = new_entry.map(|new| match new.is_dir {
+            true => 0,
+            false => entries.iter().take_while(|entry| entry.is_dir).count(),
+        });
+        for (ix, entry) in entries.iter().enumerate() {
+            if new_at == Some(ix) {
+                push_new_row(folder, new_entry, depth, parent, rows);
+            }
             let mut path = join(folder, &entry.name);
             let mut segments = vec![entry.name.clone()];
             // A folder holding one folder takes it in, both read, as VS
             // Code's `compress` folds every node with a single child that
             // is not `isIncompressible`; the root's entries are, so the
             // chain starts at most at one of them.
+            // Nor does it take in past the folder an entry is being named
+            // in, which then holds two (`isIncompressible` of a
+            // `NewExplorerItem`).
             while entry.is_dir
+                && self.new_entry.as_ref().is_none_or(|new| new.folder != path)
                 && let Some([only]) = self.children.get(&path).map(Vec::as_slice)
                 && only.is_dir
                 && self.is_read(&join(&path, &only.name))
@@ -283,12 +330,28 @@ impl Explorer {
                 is_dir: entry.is_dir,
                 expanded,
                 parent,
+                is_new: false,
             });
             if expanded {
                 self.push_rows(&path, depth + 1, Some(ix), rows);
             }
         }
+        if new_at == Some(entries.len()) {
+            push_new_row(folder, new_entry, depth, parent, rows);
+        }
     }
+}
+
+fn push_new_row(folder: &str, new_entry: Option<&NewEntry>, depth: usize, parent: Option<usize>, rows: &mut Vec<Row>) {
+    rows.push(Row {
+        path: folder.to_owned(),
+        segments: vec![String::new()],
+        depth,
+        is_dir: new_entry.is_some_and(|new| new.is_dir),
+        expanded: false,
+        parent,
+        is_new: true,
+    });
 }
 
 /// Whether typing `word` finds `name`, as VS Code's type navigation does:
@@ -624,6 +687,94 @@ mod tests {
         assert_eq!(explorer.active_levels(), [Some(git), Some(git)]);
         explorer.focus(Some("src".into()));
         assert_eq!(explorer.active_levels(), [Some(0), Some(git)]);
+    }
+
+    fn naming(explorer: &mut Explorer, folder: &str, is_dir: bool) {
+        explorer.set_new_entry(Some(NewEntry { folder: folder.into(), is_dir }));
+    }
+
+    fn shown_with_new(explorer: &Explorer) -> Vec<String> {
+        explorer
+            .rows()
+            .iter()
+            .map(|row| match row.is_new {
+                true => format!("{}<{}>", "  ".repeat(row.depth), if row.is_dir { "dir" } else { "file" }),
+                false => format!("{}{}", "  ".repeat(row.depth), row.name()),
+            })
+            .collect()
+    }
+
+    /// `explorer`「新文件的位置」「新文件夹的位置」: a folder first, a file
+    /// after the folders, in the root or a folder, empty ones too.
+    #[test]
+    fn the_new_row_goes_where_an_empty_name_sorts() {
+        let mut explorer = explorer();
+        naming(&mut explorer, "", false);
+        assert_eq!(shown_with_new(&explorer), ["src", "<file>", "Cargo.toml"]);
+        naming(&mut explorer, "", true);
+        assert_eq!(shown_with_new(&explorer), ["<dir>", "src", "Cargo.toml"]);
+
+        explorer.expand("src");
+        naming(&mut explorer, "src", false);
+        assert_eq!(
+            shown_with_new(&explorer),
+            ["src", "  git", "  <file>", "  main.rs", "Cargo.toml"]
+        );
+        let (ix, row) = explorer.new_row().expect("the new row");
+        assert_eq!((ix, row.path.as_str(), row.parent), (2, "src", Some(0)));
+
+        explorer.set_children("empty", vec![]);
+        explorer.set_children("", vec![dir("empty"), dir("src"), file("Cargo.toml")]);
+        explorer.expand("empty");
+        naming(&mut explorer, "empty", true);
+        assert_eq!(shown_with_new(&explorer)[..2], ["empty", "  <dir>"]);
+
+        // Folded away, the row waits for its folder to open.
+        explorer.collapse("empty");
+        assert!(explorer.new_row().is_none());
+    }
+
+    /// The new row is no row of a path: focus, selection and type navigation
+    /// skip it, and reading the folder again keeps it.
+    #[test]
+    fn the_new_row_stays_out_of_the_index_and_through_reads() {
+        let mut explorer = explorer();
+        explorer.focus_and_select("Cargo.toml");
+        naming(&mut explorer, "", false);
+        assert_eq!(explorer.focused_ix(), Some(2), "the focused row moved down a row");
+        assert_eq!(explorer.row("").map(|(ix, _)| ix), None);
+
+        explorer.set_read(vec![("".into(), vec![dir("src"), file("Cargo.toml"), file("new.rs")])]);
+        assert_eq!(shown_with_new(&explorer), ["src", "<file>", "Cargo.toml", "new.rs"]);
+
+        explorer.set_new_entry(None);
+        assert_eq!(shown_with_new(&explorer), ["src", "Cargo.toml", "new.rs"]);
+    }
+
+    /// `explorer`「在合并行的中间一段新建」: naming in a chain's folder
+    /// splits the chain there; done, it merges again.
+    #[test]
+    fn naming_in_a_chain_splits_it() {
+        let mut explorer = Explorer::default();
+        explorer.set_read(vec![
+            ("".into(), vec![dir("src")]),
+            ("src".into(), vec![dir("main")]),
+            ("src/main".into(), vec![dir("java")]),
+            ("src/main/java".into(), vec![file("App.java")]),
+        ]);
+        explorer.expand("src");
+        assert_eq!(shown(&explorer), ["src/main/java", "  App.java"]);
+
+        naming(&mut explorer, "src/main", false);
+        assert_eq!(
+            shown_with_new(&explorer),
+            ["src/main", "  java", "    App.java", "  <file>"]
+        );
+        naming(&mut explorer, "src", true);
+        assert_eq!(shown_with_new(&explorer), ["src", "  <dir>", "  main/java", "    App.java"]);
+
+        explorer.set_new_entry(None);
+        assert_eq!(shown(&explorer), ["src/main/java", "  App.java"]);
     }
 
     /// `explorer`「打字跳转」's matching.

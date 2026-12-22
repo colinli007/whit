@@ -1280,5 +1280,38 @@
   },
   "显示可以编辑的源码。": {
     "whit": "markdown.defaultView 的取值 source 的说明；同上"
+  },
+  "必须提供文件或文件夹名。": {
+    "core": "vs/workbench/contrib/files/browser/fileActions#emptyFileNameError"
+  },
+  "文件或文件夹名称不能以斜杠开头。": {
+    "core": "vs/workbench/contrib/files/browser/fileActions#fileNameStartsWithSlashError"
+  },
+  "此位置已存在文件或文件夹 **{name}**。请选择其他名称。": {
+    "core": "vs/workbench/contrib/files/browser/fileActions#fileNameExistsError"
+  },
+  "名称 **{shown}** 作为文件或文件夹名无效。请选择其他名称。": {
+    "core": "vs/workbench/contrib/files/browser/fileActions#invalidFileNameError"
+  },
+  "在文件或文件夹名称中检测到的前导或尾随空格。": {
+    "core": "vs/workbench/contrib/files/browser/fileActions#fileNameWhitespaceWarning"
+  },
+  "无法写入文件\"{}\"({reason})": {
+    "core": "vs/platform/files/common/fileService#err.write"
+  },
+  "如果未设置覆盖标记，则无法创建文件“{}”，因为它已存在": {
+    "core": "vs/platform/files/common/fileService#fileExists"
+  },
+  "无法创建已存在但不是目录的文件夹\"{}\"": {
+    "core": "vs/platform/files/common/fileService#mkdirExistsError"
+  },
+  "输入文件名。按 \"Enter\" 键确认或按 \"Esc\" 键取消。": {
+    "core": "vs/workbench/contrib/files/browser/views/explorerViewer#fileInputAriaLabel"
+  },
+  "新建文件...": {
+    "core": "vs/workbench/contrib/files/browser/fileActions#newFile"
+  },
+  "新建文件夹...": {
+    "core": "vs/workbench/contrib/files/browser/fileActions#newFolder"
   }
 }

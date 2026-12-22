@@ -7,6 +7,8 @@ use explorer_panel::{explorer_row_id, explorer_segment_id};
 use tab_actions::RevealedInFinder;
 
 const ITEMS: &[&str] = &[
+    "新建文件...",
+    "新建文件夹...",
     "在 Finder 中显示",
     "与已选项目进行比较",
     "选择以进行比较",
@@ -81,7 +83,7 @@ async fn files_and_folders_have_their_menus(cx: &mut TestAppContext) {
 
     assert_eq!(
         harness.explorer_menu("src", cx),
-        ["在 Finder 中显示", "-", "在文件夹中查找...", "-", "复制路径", "复制相对路径"]
+        ["新建文件...", "新建文件夹...", "在 Finder 中显示", "-", "在文件夹中查找...", "-", "复制路径", "复制相对路径"]
     );
     assert_eq!(harness.explorer_selected(cx).as_deref(), Some("src"));
 }

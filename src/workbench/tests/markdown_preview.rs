@@ -678,7 +678,7 @@ async fn a_double_click_goes_to_the_source(cx: &mut TestAppContext) {
 async fn going_to_a_place_shows_the_source(cx: &mut TestAppContext) {
     let text = sections(60);
     let (repository, harness) = documents(&[("a.md", &text), ("b.rs", "")], cx).await;
-    write(repository.path(), "a.md", &text.replace("Text of section 10.", "Changed."));
+    write(repository.path(), "a.md", text.replace("Text of section 10.", "Changed."));
     harness.refresh(cx);
     harness.wait_for(&[(Changes, "a.md")], cx).await;
     harness.open_preview("a.md", cx);
@@ -846,7 +846,7 @@ async fn images_come_from_the_disk(cx: &mut TestAppContext) {
     assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 0);
 
     // Read again the next time.
-    write(repository.path(), "docs/images/flow.svg", &svg.replace("80", "40"));
+    write(repository.path(), "docs/images/flow.svg", svg.replace("80", "40"));
     harness.click("show-source", cx);
     harness.settle_frames(cx);
     harness.click("open-preview", cx);

@@ -70,6 +70,10 @@ pub(crate) enum Codicon {
     Loading,
     /// A diff's「切换折叠未更改的区域」.
     Map,
+    /// The explorer's 「新建文件...」.
+    NewFile,
+    /// The explorer's 「新建文件夹...」.
+    NewFolder,
     /// A sticky tab's 「取消固定」.
     Pinned,
     /// A sticky tab's 「取消固定」 while its file has unsaved edits.
@@ -146,6 +150,8 @@ impl Codicon {
             Self::ListTree => "list-tree",
             Self::Loading => "loading",
             Self::Map => "map",
+            Self::NewFile => "new-file",
+            Self::NewFolder => "new-folder",
             Self::Pinned => "pinned",
             Self::PinnedDirty => "pinned-dirty",
             Self::PreserveCase => "preserve-case",

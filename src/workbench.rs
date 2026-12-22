@@ -12,6 +12,7 @@ mod discard;
 mod editor;
 mod editor_group;
 mod explorer;
+mod explorer_create;
 mod explorer_panel;
 mod failure;
 mod file_buffer;
@@ -230,6 +231,8 @@ struct Repository {
     /// The file 「选择以进行比较」 picked, relative to the root: the left side
     /// of the next comparison.
     compare_source: Option<String>,
+    /// The box naming a new file or folder in the explorer, while it shows.
+    creating: Option<explorer_create::Creating>,
     /// The git colors of the explorer, from the latest snapshot.
     decorations: Decorations,
     /// The versions of the image the active diff tab shows, or the last one
@@ -1416,6 +1419,7 @@ impl Workbench {
             explorer_scroll: UniformListScrollHandle::new(),
             explorer_collapsed: false,
             compare_source: None,
+            creating: None,
             decorations: Decorations::default(),
             image_diff: None,
             unchanged: HashMap::new(),
