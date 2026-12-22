@@ -193,46 +193,6 @@ impl Workbench {
         });
     }
 
-    /// Opens a `whit://settings/<id>` link, as VS Code's `handleURL` does
-    /// with `vscode://settings/<id>`: the settings page in the frontmost
-    /// window (a new one when there is none), searching for the setting
-    /// when it is one of Whit's.
-    pub fn open_url(url: &str, cx: &mut App) {
-        let Some(path) = url.strip_prefix("whit://settings") else {
-            log::warn!("not a link Whit opens: {url}");
-            return;
-        };
-        let id = path.trim_start_matches('/').split(['/', '?', '#']).next().unwrap_or_default();
-        let query = settings::item(id).map(|item| item.id);
-        let workbench_of = |handle: AnyWindowHandle, cx: &App| -> Option<(AnyWindowHandle, Entity<Self>)> {
-            let root = handle.downcast::<gpui_kit::base::Root>()?;
-            let view = root.read(cx).ok()?.view().clone().downcast::<Self>().ok()?;
-            Some((handle, view))
-        };
-        let frontmost = cx
-            .active_window()
-            .and_then(|handle| workbench_of(handle, cx))
-            .or_else(|| cx.windows().into_iter().rev().find_map(|handle| workbench_of(handle, cx)));
-        let (handle, view) = match frontmost {
-            Some(found) => found,
-            None => match Self::open_window(None, cx) {
-                Ok(opened) => opened,
-                Err(error) => {
-                    log::error!("failed to open a window: {error:#}");
-                    return;
-                }
-            },
-        };
-        let shown = handle.update(cx, |_, window, cx| {
-            window.activate_window();
-            view.update(cx, |this, cx| this.open_settings_with(query, window, cx));
-        });
-        if let Err(error) = shown {
-            log::warn!("window gone before a link was opened in it: {error:#}");
-        }
-        cx.activate(true);
-    }
-
     pub(super) fn show_settings_editor(
         &mut self,
         window: &mut Window,

@@ -68,6 +68,8 @@ cargo run --release -- <repository path>
 
 Started without a path, it shows the welcome page; open a folder with "Open…", cmd-O or a recent project.
 
+`open -a Whit <file>...` opens files in tabs of the installed app: in the window whose repository holds the file, otherwise in the frontmost one. Whit registers no file types, so it never becomes the default app for any.
+
 ## Tests
 
 - `cargo test`: unit tests for git reads and writes, and headless UI tests that drive the whole window on gpui's test platform (clicks, keystrokes and confirmation dialogs are simulated; no window is shown).

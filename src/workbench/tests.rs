@@ -21,6 +21,7 @@ mod markdown_preview;
 mod menus;
 mod opening;
 mod open_file;
+mod open_url;
 mod outside_files;
 mod preview;
 mod replacing;

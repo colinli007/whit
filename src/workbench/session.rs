@@ -133,7 +133,11 @@ pub(super) fn restored_bounds(saved: &SavedWindow, cx: &App) -> Option<(WindowBo
 /// the windows open at the last quit, or the last one closed, those whose
 /// folder is gone left out; otherwise a welcome page. Back to front, so
 /// the window that was in front is again.
-pub fn restore_or_open(cli_folder: Option<PathBuf>, cx: &mut App) {
+///
+/// The windows are up on return, their folders still opening; what is
+/// returned ends once none is, their tabs back.
+pub fn restore_or_open(cli_folder: Option<PathBuf>, cx: &mut App) -> impl Future<Output = ()> + use<> {
+    let (opening, opened_all) = async_channel::bounded(1);
     let saved: Vec<SavedWindow> = match cli_folder {
         Some(_) => Vec::new(),
         None => cx
@@ -146,25 +150,26 @@ pub fn restore_or_open(cli_folder: Option<PathBuf>, cx: &mut App) {
             .collect(),
     };
     let opened = if saved.is_empty() {
-        Workbench::open_window(cli_folder, cx).map(drop)
+        Workbench::open_window_with(cli_folder, None, Some(opening.clone()), cx).map(drop)
     } else {
         saved.iter().try_for_each(|saved| {
-            Workbench::open_window_with(saved.folder.clone(), Some(saved), cx).map(drop)
+            Workbench::open_window_with(saved.folder.clone(), Some(saved), Some(opening.clone()), cx).map(drop)
         })
     };
     if let Err(error) = opened {
         log::error!("failed to open window: {error:#}");
         cx.quit();
     }
+    drop(opening);
+    async move {
+        // Nothing is ever sent: this ends when the last sender is gone.
+        let _ = opened_all.recv().await;
+    }
 }
 
-/// The open windows' ids, back to front: the platform's stacking order
-/// turned over, or the order they opened in where it gives none.
+/// The open windows' ids, back to front.
 fn back_to_front(cx: &App) -> Vec<WindowId> {
-    match cx.window_stack() {
-        Some(stack) => stack.iter().rev().map(AnyWindowHandle::window_id).collect(),
-        None => cx.windows().iter().map(AnyWindowHandle::window_id).collect(),
-    }
+    Workbench::windows_front_to_back(cx).iter().rev().map(AnyWindowHandle::window_id).collect()
 }
 
 /// Changes the store, where there is one (not in every test).

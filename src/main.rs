@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use whit::{
     AppAssets, RecentFolders, ScmState, SessionStore, SettingsStore, git_editor, init,
-    install_app_handlers, open_url, reopen, restore_or_open,
+    install_app_handlers, open_urls, reopen, restore_or_open,
 };
 
 fn main() {
@@ -13,8 +13,9 @@ fn main() {
 
     let app = gpui_kit::application().with_assets(AppAssets);
     app.on_reopen(reopen);
-    // `whit://` links: macOS hands them over outside the app's context, so
-    // they go through a channel to a task that opens them, as Zed's
+    // `whit://` links and the files of `open -a Whit <file>`: macOS hands
+    // them over outside the app's context, as early as before the first
+    // window, so they go through a channel to a task that opens them, as Zed's
     // `OpenListener` does (`crates/zed/src/zed/open_listener.rs`).
     let (links, opened) = async_channel::unbounded::<String>();
     app.on_open_urls(move |urls| {
@@ -25,12 +26,6 @@ fn main() {
         }
     });
     app.run(move |cx| {
-            cx.spawn(async move |cx| {
-                while let Ok(url) = opened.recv().await {
-                    cx.update(|cx| open_url(&url, cx));
-                }
-            })
-            .detach();
             init(cx);
             cx.set_global(SettingsStore::load());
             SettingsStore::watch(cx);
@@ -39,7 +34,8 @@ fn main() {
             cx.set_global(SessionStore::load());
             install_app_handlers(cx);
 
-            restore_or_open(initial_folder, cx);
+            let restored = restore_or_open(initial_folder, cx);
+            open_urls(opened, restored, cx);
             cx.activate(true);
         });
 }

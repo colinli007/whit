@@ -32,18 +32,10 @@ fn remove_button(icon: Codicon, tooltip: &'static str, always_visible: bool, fol
 impl Workbench {
     /// The roots shown by the windows: this one's, and the others'.
     fn shown_roots(&self, window: &Window, cx: &App) -> (Option<PathBuf>, Vec<PathBuf>) {
-        let this = self.repository.as_ref().map(|repository| repository.root.clone());
-        let others = cx
-            .windows()
-            .into_iter()
-            .filter(|handle| *handle != window.window_handle())
-            .filter_map(|handle| {
-                let root = handle.downcast::<base::Root>()?;
-                let view = root.read(cx).ok()?.view().clone().downcast::<Self>().ok()?;
-                Some(view.read(cx).repository.as_ref()?.root.clone())
-            })
+        let others = Self::workbenches(Some(window.window_handle()), cx)
+            .filter_map(|(_, view)| view.read(cx).root().map(ToOwned::to_owned))
             .collect();
-        (this, others)
+        (self.root().map(ToOwned::to_owned), others)
     }
 
     fn recent_list(&self, window: &Window, cx: &App) -> PickList<PathBuf> {

@@ -66,6 +66,7 @@ fn main() {
         cx.spawn(async move |cx| {
             let checks = async {
                 the_window_menu(cx).await;
+                the_window_for_a_file(handle, cx).await;
                 the_last_window(handle, &state, &reopened, cx).await;
             };
             match futures_lite::FutureExt::catch_unwind(AssertUnwindSafe(checks)).await {
@@ -291,6 +292,82 @@ async fn the_window_menu(cx: &mut AsyncApp) {
     }
 }
 
+fn native_windows() -> Vec<*mut AnyObject> {
+    unsafe {
+        let windows: *mut AnyObject = msg_send![app(), windows];
+        let count: usize = msg_send![windows, count];
+        (0..count).map(|ix| msg_send![windows, objectAtIndex: ix]).collect()
+    }
+}
+
+fn is_minimized(window: *mut AnyObject) -> bool {
+    unsafe { msg_send![window, isMiniaturized] }
+}
+
+/// A file from outside every repository, with another app active, as when a
+/// terminal runs `open -a Whit <file>`: it opens in the window stacked on
+/// top, not the last opened, and with every window minimized it opens no
+/// other but brings one back.
+async fn the_window_for_a_file(first: AnyWindowHandle, cx: &mut AsyncApp) {
+    let settle = |cx: &mut AsyncApp| cx.background_executor().timer(Duration::from_millis(1200));
+    let folder = tempfile::tempdir().expect("temporary directory");
+    let folder = folder.path().canonicalize().expect("its real path");
+    let file = |name: &str| {
+        let path = folder.join(name);
+        std::fs::write(&path, "text\n").expect("write the file");
+        format!("file://{}", path.display())
+    };
+    let title = |handle: AnyWindowHandle, cx: &mut AsyncApp| {
+        // The title is set as the window draws, which one unseen does not.
+        handle
+            .update(cx, |_, window, cx| {
+                window.draw(cx).clear(cx);
+                window.window_title()
+            })
+            .expect("the window is open")
+    };
+    // `open_url` activates the app; one that may not be active takes
+    // nothing from whoever is at the keyboard.
+    let policy = |policy: isize| unsafe {
+        let _: Bool = msg_send![app(), setActivationPolicy: policy];
+    };
+    const REGULAR: isize = 0;
+    const PROHIBITED: isize = 2;
+
+    let front = native_windows()[0];
+    let second = cx.update(open_off_screen);
+    policy(PROHIBITED);
+    let _: () = unsafe { msg_send![front, orderFront: std::ptr::null_mut::<AnyObject>()] };
+    settle(cx).await;
+    let active: bool = unsafe { msg_send![app(), isActive] };
+    assert!(!active, "another app is active");
+    assert_eq!(cx.update(|cx| cx.window_stack()), Some(vec![first, second]), "the stacking order");
+    let url = file("stacked.txt");
+    cx.update(|cx| Workbench::open_url(&url, cx));
+    settle(cx).await;
+    assert!(title(first, cx).contains("stacked.txt"), "in the window on top: {}", title(first, cx));
+
+    for window in native_windows() {
+        let _: () = unsafe { msg_send![window, miniaturize: std::ptr::null_mut::<AnyObject>()] };
+    }
+    settle(cx).await;
+    assert!(native_windows().into_iter().all(is_minimized), "minimized");
+    assert_eq!(cx.update(|cx| cx.window_stack()).map(|stack| stack.len()), Some(2), "still in the stacking order");
+    let url = file("minimized.txt");
+    cx.update(|cx| Workbench::open_url(&url, cx));
+    settle(cx).await;
+    assert_eq!(cx.update(|cx| cx.windows().len()), 2, "no other window");
+    let shown = [first, second].into_iter().filter(|handle| title(*handle, cx).contains("minimized.txt")).count();
+    assert_eq!(shown, 1, "opened in one of them");
+    assert_eq!(native_windows().into_iter().filter(|window| !is_minimized(*window)).count(), 1, "which came back");
+
+    // Back to the one window the other checks know.
+    policy(REGULAR);
+    second.update(cx, |_, window, _| window.remove_window()).expect("the second window is open");
+    let _: () = unsafe { msg_send![front, deminiaturize: std::ptr::null_mut::<AnyObject>()] };
+    settle(cx).await;
+}
+
 /// The window, on screen only as far as AppKit is concerned: transparent,
 /// letting the pointer through, and never key. A window never shown has no
 /// frame to read, and one shown far off every display AppKit pulls back
@@ -312,10 +389,7 @@ fn open_off_screen(cx: &mut App) -> AnyWindowHandle {
     .expect("open the off-screen window")
     .0;
     unsafe {
-        let windows: *mut AnyObject = msg_send![app(), windows];
-        let count: usize = msg_send![windows, count];
-        assert_eq!(count, 1, "one window");
-        let window: *mut AnyObject = msg_send![windows, objectAtIndex: 0usize];
+        let window = *native_windows().last().expect("the window");
         let _: () = msg_send![window, setAlphaValue: 0.0f64];
         let _: () = msg_send![window, setIgnoresMouseEvents: Bool::YES];
         let _: () = msg_send![window, orderFront: std::ptr::null_mut::<AnyObject>()];

@@ -24,6 +24,7 @@ mod markdown_preview;
 mod markdown_style;
 mod markdown_tabs;
 mod notices;
+mod open_url;
 mod output_tab;
 mod outside_files;
 mod quick_input;
@@ -57,6 +58,7 @@ mod tests;
 
 use std::{
     collections::HashMap,
+    convert::Infallible,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -193,6 +195,11 @@ pub(crate) enum OpenIn {
     ThisWindow,
     NewWindow,
 }
+
+/// Kept by the opening of a folder until it ends, however it does: the
+/// repository shown, here or by another window, the folder not opened, the
+/// window closed. Whoever holds the other end waits for the last one gone.
+pub(crate) type Opening = async_channel::Sender<Infallible>;
 
 /// Where 「打开文件」 was asked from, which decides where the keyboard goes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -779,14 +786,16 @@ impl Workbench {
     /// is centered on the screen, stepped off any window whose left or top
     /// edge it would share so it does not hide one exactly.
     pub fn open_window(folder: Option<PathBuf>, cx: &mut App) -> Result<(AnyWindowHandle, Entity<Self>)> {
-        Self::open_window_with(folder, None, cx)
+        Self::open_window_with(folder, None, None, cx)
     }
 
     /// Opens a window on `folder`: where `saved` was if it is still on a
-    /// display, otherwise centred off the other windows.
+    /// display, otherwise centred off the other windows. `opening` is kept
+    /// until the folder is open.
     pub(crate) fn open_window_with(
         folder: Option<PathBuf>,
         saved: Option<&SavedWindow>,
+        opening: Option<Opening>,
         cx: &mut App,
     ) -> Result<(AnyWindowHandle, Entity<Self>)> {
         let (window_bounds, display_id) = match saved.and_then(|saved| session::restored_bounds(saved, cx)) {
@@ -805,7 +814,10 @@ impl Workbench {
         let saved_tabs = saved.map(|saved| (saved.tabs.clone(), saved.active));
         gpui_kit::open_window(options, cx, |window, cx| {
             cx.new(|cx| {
-                let mut view = Self::new(folder, window, cx);
+                let mut view = Self::new(None, window, cx);
+                if let Some(folder) = folder {
+                    view.open_folder_in(folder, OpenIn::ThisWindow, opening, window, cx);
+                }
                 if let Some((tabs, active)) = saved_tabs {
                     view.restore_tabs(&tabs, active, window, cx);
                 }
@@ -1032,20 +1044,27 @@ impl Workbench {
     /// Opens `folder` in this window: its repository, once the root is found,
     /// or why it cannot be shown.
     fn open_folder(&mut self, folder: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_folder_in(folder, OpenIn::ThisWindow, window, cx)
+        self.open_folder_in(folder, OpenIn::ThisWindow, None, window, cx)
     }
 
     /// The one way a folder opens (design 6): its repository's root found,
     /// a window already showing that root brought forward, otherwise the
     /// repository shown where `open_in` says, after the unsaved edits here.
-    fn open_folder_in(&mut self, folder: PathBuf, open_in: OpenIn, window: &mut Window, cx: &mut Context<Self>) {
+    fn open_folder_in(
+        &mut self,
+        folder: PathBuf,
+        open_in: OpenIn,
+        opening: Option<Opening>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let resolve_root = spawn_git(cx.background_executor(), &self.git_log, move || {
             git::repository_root(&folder)
         });
         self.opening = cx.spawn_in(window, async move |this, cx| {
             let root = resolve_root.await;
             let shown = this.update_in(cx, |this, window, cx| match root {
-                Ok(root) => this.show_root(root, open_in, window, cx),
+                Ok(root) => this.show_root(root, open_in, opening, window, cx),
                 Err(error) => this.show_open_failure(error.to_string().into(), window, cx),
             });
             if let Err(error) = shown {
@@ -1066,7 +1085,7 @@ impl Workbench {
         self.opening = cx.spawn_in(window, async move |this, cx| {
             let root = resolve_root.await;
             let shown = this.update_in(cx, |this, window, cx| match root {
-                Some(Ok(root)) => this.show_root(root, open_in, window, cx),
+                Some(Ok(root)) => this.show_root(root, open_in, None, window, cx),
                 Some(Err(error)) => this.show_open_failure(error.to_string().into(), window, cx),
                 None => this.forget_missing(folder, window, cx),
             });
@@ -1078,7 +1097,14 @@ impl Workbench {
 
     /// Shows the repository at `root`: a window already showing it comes
     /// forward instead, as VS Code focuses the window that has a folder.
-    fn show_root(&mut self, root: PathBuf, open_in: OpenIn, window: &mut Window, cx: &mut Context<Self>) {
+    fn show_root(
+        &mut self,
+        root: PathBuf,
+        open_in: OpenIn,
+        opening: Option<Opening>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.repository.as_ref().is_some_and(|repository| repository.root == root) {
             return;
         }
@@ -1102,7 +1128,10 @@ impl Workbench {
             let saved = saved.await;
             let shown = this.update_in(cx, |this, window, cx| {
                 this.after_unsaved_files(
-                    move |this, window, cx| this.show_repository(root, saved, window, cx),
+                    move |this, window, cx| {
+                        this.show_repository(root, saved, window, cx);
+                        drop(opening);
+                    },
                     window,
                     cx,
                 )
@@ -1113,16 +1142,46 @@ impl Workbench {
         });
     }
 
-    /// The other window showing the repository at `root`, if one does.
-    fn window_showing(root: &Path, this: AnyWindowHandle, cx: &App) -> Option<AnyWindowHandle> {
-        cx.windows().into_iter().filter(|handle| *handle != this).find(|handle| {
-            let showing = || -> Option<bool> {
+    /// The windows, front to back, whether or not Whit is the active app:
+    /// the platform's stacking order, minimized ones last. The test
+    /// platform gives none: there, the active window, then the last opened
+    /// first.
+    fn windows_front_to_back(cx: &App) -> Vec<AnyWindowHandle> {
+        cx.window_stack().unwrap_or_else(|| {
+            let active = cx.active_window();
+            let mut windows = cx.windows();
+            windows.reverse();
+            windows.sort_by_key(|handle| Some(*handle) != active);
+            windows
+        })
+    }
+
+    /// The windows but `except`, front to back, each with its workbench.
+    /// `except` is the window being updated, which cannot be read.
+    fn workbenches(
+        except: Option<AnyWindowHandle>,
+        cx: &App,
+    ) -> impl Iterator<Item = (AnyWindowHandle, Entity<Self>)> {
+        Self::windows_front_to_back(cx)
+            .into_iter()
+            .filter(move |handle| Some(*handle) != except)
+            .filter_map(|handle| {
                 let shell = handle.downcast::<base::Root>()?;
                 let view = shell.read(cx).ok()?.view().clone().downcast::<Self>().ok()?;
-                Some(view.read(cx).repository.as_ref()?.root == root)
-            };
-            showing().unwrap_or(false)
-        })
+                Some((handle, view))
+            })
+    }
+
+    /// The root of the repository the window shows.
+    fn root(&self) -> Option<&Path> {
+        self.repository.as_ref().map(|repository| repository.root.as_path())
+    }
+
+    /// The other window showing the repository at `root`, if one does.
+    fn window_showing(root: &Path, this: AnyWindowHandle, cx: &App) -> Option<AnyWindowHandle> {
+        Self::workbenches(Some(this), cx)
+            .find(|(_, view)| view.read(cx).root() == Some(root))
+            .map(|(handle, _)| handle)
     }
 
     /// Why the folder cannot be shown, on the welcome page, once this

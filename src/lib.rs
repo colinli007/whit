@@ -20,6 +20,7 @@ mod workbench;
 
 use std::{borrow::Cow, path::PathBuf};
 
+use async_channel::Receiver;
 use gpui_kit::base::actions::Confirm;
 use gpui_kit::*;
 use serde::Deserialize;
@@ -326,9 +327,18 @@ pub fn install_app_handlers(cx: &mut App) {
     cx.set_dock_menu(vec![MenuItem::action("新建窗口", NewWindow)]);
 }
 
-/// Opens a `whit://` link handed to the app.
-pub fn open_url(url: &str, cx: &mut App) {
-    Workbench::open_url(url, cx);
+/// Opens the `whit://` links and `file://` addresses handed to the app, those
+/// that came first once the windows are `restored`: a file's window is found
+/// by its repository, and tabs coming back would take the file's place. VS
+/// Code too hands files to a window once it is ready (`sendWhenReady`).
+pub fn open_urls(urls: Receiver<String>, restored: impl Future<Output = ()> + 'static, cx: &mut App) {
+    cx.spawn(async move |cx| {
+        restored.await;
+        while let Ok(url) = urls.recv().await {
+            cx.update(|cx| Workbench::open_url(&url, cx));
+        }
+    })
+    .detach();
 }
 
 /// The Dock icon clicked with no window shown: a welcome page, as VS Code's

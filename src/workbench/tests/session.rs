@@ -102,7 +102,7 @@ async fn the_last_window_closed_is_kept(cx: &mut TestAppContext) {
     assert_eq!(windows[0].folder.as_deref(), Some(root.as_path()));
 }
 
-fn saved_window(folder: Option<&Path>, x: f32) -> SavedWindow {
+pub(super) fn saved_window(folder: Option<&Path>, x: f32) -> SavedWindow {
     SavedWindow {
         folder: folder.map(Path::to_path_buf),
         bounds: SavedBounds { state: WindowState::Windowed, x, y: 100., width: 900., height: 700. },
@@ -134,7 +134,7 @@ fn leave_session(directory: &Path, windows: &[SavedWindow], last_closed: Option<
 fn launch(directory: &Path, cli_folder: Option<PathBuf>, cx: &mut TestAppContext) -> Vec<(Option<PathBuf>, Bounds<Pixels>)> {
     cx.update(|cx| {
         set_up_app(directory, cx);
-        crate::restore_or_open(cli_folder, cx);
+        drop(crate::restore_or_open(cli_folder, cx));
     });
     cx.run_until_parked();
     cx.update(|cx| {
@@ -221,7 +221,7 @@ async fn a_deleted_folder_is_left_out(cx: &mut TestAppContext) {
     assert_eq!(windows[0].0, None, "a welcome page");
 }
 
-fn tab(kind: SavedTabKind, sticky: bool) -> SavedTab {
+pub(super) fn tab(kind: SavedTabKind, sticky: bool) -> SavedTab {
     SavedTab { kind, preview: false, sticky, markdown_preview: false, suffix: None }
 }
 

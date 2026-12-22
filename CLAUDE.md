@@ -38,6 +38,7 @@ python3 scripts/vscode_strings.py           # 核对界面文字与 VS Code 中�
 
 - `src/main.rs` 只开窗口；其余都在库里（`src/lib.rs`：全部 action、快捷键、菜单、`AppAssets`、`init`），这样截图测试能驱动同一个窗口。新快捷键/菜单项都在 `lib.rs` 的 `init` 里注册，测试也调用它。
 - `src/workbench.rs` 的 `Workbench` 是唯一的根视图，持有全部共享状态：`Repository`（打开的仓库：git 快照、diff、提交信息、正在运行的 `Operation`、刷新任务、文件监听）、`Editors`（编辑区标签，属于窗口而不是仓库）、Quick Input。各区域（`src/workbench/` 下的 `scm_panel`、`explorer_panel`、`editor`、`status_bar`、`activity_bar`、`welcome`、`settings_editor`）各自一个文件渲染，读写的都是这份状态。
+- 系统交来的地址（`whit://settings` 链接、`open -a Whit <文件>` 的 `file://`）都走 `workbench/open_url.rs`；`main.rs` 用 `open_urls` 等窗口恢复完（`restore_or_open` 返回的 future）再处理。要按前后顺序找窗口用 `Workbench::workbenches`，不要用 `cx.active_window()`：Whit 在后台时它可能为空。
 - git：一律调用本机 `git` 命令（不用 gix/git2），所有命令都在 `src/git/mod.rs` 构造：只读命令带 `--no-optional-locks`、关 fsmonitor，不执行仓库配置里的外部程序；写命令（`write.rs`、`branches.rs`）按用户配置跑 hooks 和签名。`LC_ALL=C` 是因为错误分类读 git 的英文信息。`read.rs` 一次刷新产出一个 `Snapshot`（分支状态 + 按「合并更改 / 暂存的更改 / 更改」分组的文件及各自 patch）。
 - 刷新：替换 `refresh_task` 即取消在途刷新，只有最新一次能更新视图；同一时间只跑一个 `Operation`。`src/watcher.rs` 用 notify（FSEvents）攒批次后交给窗口，照 Zed worktree 的做法。
 - diff 展示用 gpui-component 的只读 `Diff` 组件（输入是 unified patch 文本）。所有 diff 标签共用一个 `DiffState`；patch 文本没变就不要重新 `set_files`（会重置滚动、折叠和选区）。`Diff` 必须始终挂载：gpui 在绘制阶段收到的 notify 会被吞，按需挂载会偶发整片空白。
